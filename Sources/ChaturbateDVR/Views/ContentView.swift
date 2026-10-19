@@ -7889,6 +7889,10 @@ struct EditChannelView: View {
     @State private var pattern = ""
     @State private var isLoading = true
     @State private var canEditUsername = true
+    @State private var aliases: [String] = []
+    @State private var mergeTarget = ""
+    @State private var isMerging = false
+    @State private var showingMergeConfirm = false
     
     var body: some View {
         VStack(spacing: 0) {
@@ -7946,6 +7950,43 @@ struct EditChannelView: View {
                                     Text("Username can only be changed when the channel is not currently recording.")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
+                                }
+                            }
+                            .padding(16)
+                            .background(Color(NSColor.controlBackgroundColor))
+                            .cornerRadius(10)
+                        }
+
+                        // Aliases & Merge Section
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Aliases")
+                                .font(.headline)
+                                .foregroundColor(.secondary)
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(aliases.isEmpty
+                                     ? "No former names recorded."
+                                     : "Former names that redirect here: \(aliases.joined(separator: ", "))")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+
+                                Text("Merge into another channel")
+                                    .font(.subheadline)
+                                    .fontWeight(.medium)
+                                    .padding(.top, 4)
+
+                                Text("Use this when this channel is a renamed copy of another. Recording history moves to the target; files stay on disk. This channel is removed.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+
+                                HStack {
+                                    TextField("Target username", text: $mergeTarget)
+                                        .textFieldStyle(.roundedBorder)
+                                        .autocorrectionDisabled()
+                                    Button("Merge\u{2026}") {
+                                        showingMergeConfirm = true
+                                    }
+                                    .disabled(isLoading || isMerging || mergeTargetSanitized.isEmpty)
                                 }
                             }
                             .padding(16)
@@ -8188,6 +8229,12 @@ struct EditChannelView: View {
         .onAppear {
             loadChannelConfig()
         }
+        .alert("Merge \(username) into \(mergeTargetSanitized)?", isPresented: $showingMergeConfirm) {
+            Button("Merge", role: .destructive) { mergeIntoTarget() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("\(username) will be removed and its recording history moved to \(mergeTargetSanitized). Files stay on disk.")
+        }
     }
     
     private func loadChannelConfig() {
@@ -8204,6 +8251,7 @@ struct EditChannelView: View {
                     maxSessionFilesize = config.maxSessionFilesize
                     outputDirectory = config.outputDirectory
                     pattern = config.pattern
+                    aliases = config.aliases
                     canEditUsername = !(channelInfo?.isOnline == true && channelInfo?.isAutoRecordEnabled == true)
                     isLoading = false
                 }
@@ -8244,7 +8292,8 @@ struct EditChannelView: View {
                     maxSessionFilesize: maxSessionFilesize,
                     createdAt: currentConfig.createdAt,
                     lastOnlineAt: currentConfig.lastOnlineAt,
-                    recordingHistory: currentConfig.recordingHistory
+                    recordingHistory: currentConfig.recordingHistory,
+                    aliases: currentConfig.aliases
                 )
                 
                 let resultingUsername = try await manager.updateChannel(username: username, newConfig: updatedConfig)
@@ -8255,6 +8304,31 @@ struct EditChannelView: View {
                 showingError = true
             }
         }
+    }
+
+    private func mergeIntoTarget() {
+        Task { @MainActor in
+            isMerging = true
+            defer { isMerging = false }
+            do {
+                guard let owner = await manager.canonicalUsername(for: mergeTargetSanitized) else {
+                    throw ChaturbateError.networkError("Channel \(mergeTargetSanitized) not found")
+                }
+                if owner == username {
+                    throw ChaturbateError.networkError("Cannot merge a channel into itself")
+                }
+                try await manager.mergeChannel(source: username, into: owner)
+                onRenamed?(owner)
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+                showingError = true
+            }
+        }
+    }
+
+    private var mergeTargetSanitized: String {
+        sanitizeUsername(mergeTarget)
     }
 
     private var sanitizedEditedUsername: String {

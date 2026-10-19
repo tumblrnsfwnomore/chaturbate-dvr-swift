@@ -1363,11 +1363,23 @@ actor Channel {
         config.maxSessionDuration = newConfig.maxSessionDuration
         config.maxSessionFilesize = newConfig.maxSessionFilesize
         config.bioMetadata = newConfig.bioMetadata
+        config.aliases = newConfig.aliases
         
         // If settings changed while recording, log it
         if wasRecording {
             addLog("Settings updated - changes will apply to next recording session")
         }
+    }
+
+    /// Absorbs another channel's identity after a merge. Files stay where they are; history paths are kept so they remain listed.
+    func absorbMergedChannel(aliases: [String], recordingHistory paths: [String]) {
+        config.aliases = ChannelConfig.normalizeAliases(aliases, excluding: config.username)
+        let existing = Set(config.recordingHistory)
+        config.recordingHistory += paths.filter { !existing.contains($0) }
+        if config.recordingHistory.count > 200 {
+            config.recordingHistory.removeFirst(config.recordingHistory.count - 200)
+        }
+        addLog("Merged channel history and aliases")
     }
 
     func renameUsername(to newUsername: String) {

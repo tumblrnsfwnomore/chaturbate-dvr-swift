@@ -59,6 +59,8 @@ swift run
 - `Pause`: Temporarily stop recording (keeps the channel in the list)
 - `Resume`: Continue recording from where you left off
 - `Stop`: Remove channel from the recording list
+- `Edit` → `Aliases`: Former or alternate usernames for a channel. Starting a channel under an alias is blocked, and renaming a channel keeps its old name as an alias.
+- `Edit` → `Merge…`: Folds a duplicate channel (for example, one that was renamed on Chaturbate) into another. Recording history moves to the kept channel and existing files stay in place. The source channel must not be recording.
 
 ## Configuration
 

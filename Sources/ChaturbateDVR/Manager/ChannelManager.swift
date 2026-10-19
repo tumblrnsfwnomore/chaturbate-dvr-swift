@@ -1636,10 +1636,12 @@ class ChannelManager: ObservableObject {
 
         await FileLogger.shared.log("[manager] create channel requested", channel: sanitizedUsername)
 
-        let duplicateUsername = channels.keys.first(where: { $0.lowercased() == sanitizedUsername.lowercased() })
-        guard duplicateUsername == nil else {
+        if let owner = await canonicalUsername(for: sanitizedUsername) {
             await FileLogger.shared.log("[manager] create channel rejected: already exists", channel: sanitizedUsername, level: "WARN")
-            throw ChaturbateError.networkError("Channel \(duplicateUsername ?? sanitizedUsername) already exists")
+            if owner.lowercased() == sanitizedUsername.lowercased() {
+                throw ChaturbateError.networkError("Channel \(owner) already exists")
+            }
+            throw ChaturbateError.networkError("\(sanitizedUsername) is an alias of \(owner)")
         }
 
         let normalizedConfig = ChannelConfig(
@@ -1657,7 +1659,8 @@ class ChannelManager: ObservableObject {
             lastOnlineAt: config.lastOnlineAt,
             recordingHistory: config.recordingHistory,
             isInvalid: config.isInvalid,
-            bioMetadata: config.bioMetadata
+            bioMetadata: config.bioMetadata,
+            aliases: config.aliases
         )
 
         // Validate channel existence (404 means it was deleted/never existed).
@@ -1758,10 +1761,14 @@ class ChannelManager: ObservableObject {
         }
 
         let shouldRename = targetUsername != username
+        let currentAliases = await channel.config.aliases
 
         if shouldRename {
-            if channels[targetUsername] != nil {
-                throw ChaturbateError.networkError("Channel \(targetUsername) already exists")
+            if let owner = await canonicalUsername(for: targetUsername), owner != username {
+                if owner.lowercased() == targetUsername.lowercased() {
+                    throw ChaturbateError.networkError("Channel \(owner) already exists")
+                }
+                throw ChaturbateError.networkError("\(targetUsername) is an alias of \(owner). Use Merge instead")
             }
 
             let info = await channel.getInfo()
@@ -1793,7 +1800,8 @@ class ChannelManager: ObservableObject {
             createdAt: newConfig.createdAt,
             lastOnlineAt: newConfig.lastOnlineAt,
             recordingHistory: newConfig.recordingHistory,
-            isInvalid: newConfig.isInvalid
+            isInvalid: newConfig.isInvalid,
+            aliases: newConfig.aliases + currentAliases + (shouldRename ? [username] : [])
         )
         
         await channel.updateConfig(updatedConfig)
@@ -1817,6 +1825,49 @@ class ChannelManager: ObservableObject {
             .components(separatedBy: allowed.inverted)
             .joined()
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Returns the channel that owns `name`, either as its username or as one of its aliases (case-insensitive).
+    func canonicalUsername(for name: String) async -> String? {
+        let lower = name.lowercased()
+        if let direct = channels.keys.first(where: { $0.lowercased() == lower }) {
+            return direct
+        }
+        for (key, channel) in channels {
+            let config = await channel.config
+            if config.aliases.contains(where: { $0.lowercased() == lower }) {
+                return key
+            }
+        }
+        return nil
+    }
+
+    /// Merges `source` into `target`. Ledger rows and recording history move to `target`; files stay on disk.
+    func mergeChannel(source: String, into target: String) async throws {
+        guard source != target, let sourceChannel = channels[source], let targetChannel = channels[target] else {
+            throw ChaturbateError.networkError("Cannot merge: channel not found")
+        }
+
+        let sourceInfo = await sourceChannel.getInfo()
+        if sourceInfo.isActivelyRecording {
+            throw ChaturbateError.networkError("Cannot merge while \(source) is recording. Pause it first")
+        }
+
+        let sourceConfig = await sourceChannel.config
+        await FileLogger.shared.log("[manager] merging \(source) into \(target)", channel: target)
+
+        await sourceChannel.stopForDeletion()
+        channels.removeValue(forKey: source)
+        await recordingLedger.renameChannel(oldUsername: source, newUsername: target)
+
+        let targetConfig = await targetChannel.config
+        await targetChannel.absorbMergedChannel(
+            aliases: targetConfig.aliases + [source] + sourceConfig.aliases,
+            recordingHistory: sourceConfig.recordingHistory
+        )
+
+        await saveConfig()
+        await FileLogger.shared.log("[manager] merged \(source) into \(target)", channel: target)
     }
     
     func setManualBreakOverride(username: String, enabled: Bool) async {
@@ -2530,12 +2581,11 @@ class ChannelManager: ObservableObject {
             throw error
         }
 
-        let existingLower = Set(channels.keys.map { $0.lowercased() })
         var existing: [String] = []
         var toAdd: [String] = []
 
         for username in usernames {
-            if existingLower.contains(username.lowercased()) {
+            if await canonicalUsername(for: username) != nil {
                 existing.append(username)
             } else {
                 toAdd.append(username)
@@ -2555,8 +2605,7 @@ class ChannelManager: ObservableObject {
         var importedChannels: [Channel] = []
 
         for username in preview.toAdd {
-            let usernameLower = username.lowercased()
-            if channels.keys.contains(where: { $0.lowercased() == usernameLower }) {
+            if await canonicalUsername(for: username) != nil {
                 skipped += 1
                 continue
             }
@@ -2657,8 +2706,7 @@ class ChannelManager: ObservableObject {
                 continue
             }
 
-            let usernameLower = username.lowercased()
-            if channels.keys.contains(where: { $0.lowercased() == usernameLower }) {
+            if await canonicalUsername(for: username) != nil {
                 skipped += 1
                 continue
             }

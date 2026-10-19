@@ -42,6 +42,7 @@ struct ChannelConfig: Codable, Identifiable {
     var recordingHistory: [String]
     var isInvalid: Bool
     var bioMetadata: BioMetadata?
+    var aliases: [String] // former or alternate usernames that redirect to this channel
     
     init(
         isAutoRecordEnabled: Bool = true,
@@ -58,7 +59,8 @@ struct ChannelConfig: Codable, Identifiable {
         lastOnlineAt: Int64? = nil,
         recordingHistory: [String] = [],
         isInvalid: Bool = false,
-        bioMetadata: BioMetadata? = nil
+        bioMetadata: BioMetadata? = nil,
+        aliases: [String] = []
     ) {
         self.isAutoRecordEnabled = isAutoRecordEnabled
         self.username = Self.sanitizeUsername(username)
@@ -75,6 +77,7 @@ struct ChannelConfig: Codable, Identifiable {
         self.recordingHistory = recordingHistory
         self.isInvalid = isInvalid
         self.bioMetadata = bioMetadata
+        self.aliases = Self.normalizeAliases(aliases, excluding: self.username)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -94,6 +97,7 @@ struct ChannelConfig: Codable, Identifiable {
         case recordingHistory
         case isInvalid
         case bioMetadata
+        case aliases
     }
 
     init(from decoder: Decoder) throws {
@@ -122,6 +126,7 @@ struct ChannelConfig: Codable, Identifiable {
         recordingHistory = try container.decodeIfPresent([String].self, forKey: .recordingHistory) ?? []
         isInvalid = try container.decodeIfPresent(Bool.self, forKey: .isInvalid) ?? false
         bioMetadata = try container.decodeIfPresent(BioMetadata.self, forKey: .bioMetadata)
+        aliases = Self.normalizeAliases(try container.decodeIfPresent([String].self, forKey: .aliases) ?? [], excluding: username)
     }
     
     func encode(to encoder: Encoder) throws {
@@ -141,12 +146,25 @@ struct ChannelConfig: Codable, Identifiable {
         try container.encode(recordingHistory, forKey: .recordingHistory)
         try container.encode(isInvalid, forKey: .isInvalid)
         try container.encodeIfPresent(bioMetadata, forKey: .bioMetadata)
+        try container.encode(aliases, forKey: .aliases)
     }
     
     private static func sanitizeUsername(_ username: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-"))
         return username.components(separatedBy: allowed.inverted).joined()
             .trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Sanitizes, de-duplicates (case-insensitively), and drops the canonical username from an alias list.
+    static func normalizeAliases(_ aliases: [String], excluding canonical: String) -> [String] {
+        var seen = Set<String>([canonical.lowercased()])
+        var result: [String] = []
+        for alias in aliases {
+            let cleaned = sanitizeUsername(alias)
+            guard !cleaned.isEmpty, seen.insert(cleaned.lowercased()).inserted else { continue }
+            result.append(cleaned)
+        }
+        return result
     }
 }
 
