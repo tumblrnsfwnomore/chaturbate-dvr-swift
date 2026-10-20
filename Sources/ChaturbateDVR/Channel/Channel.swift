@@ -3,6 +3,33 @@ import AVFoundation
 import AppKit
 import Vision
 
+/// Thread-safe record of files currently being written by a live recorder.
+final class LiveRecordingRegistry: @unchecked Sendable {
+    static let shared = LiveRecordingRegistry()
+
+    private let lock = NSLock()
+    private var paths: Set<String> = []
+
+    static func normalize(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.path
+    }
+
+    func register(_ newPaths: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        paths.formUnion(newPaths.map(Self.normalize))
+    }
+
+    func unregister(_ oldPaths: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        paths.subtract(oldPaths.map(Self.normalize))
+    }
+
+    func contains(_ path: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return paths.contains(Self.normalize(path))
+    }
+}
+
 private struct ProcessResult {
     let status: Int32
     let stdout: String
@@ -946,7 +973,6 @@ actor Channel {
     private static let segmentTimelineMismatchRequiredEvents: Int = 3
     private static let fmp4ForwardDecodeJumpThresholdSeconds: Double = 45
     // A jump caused by skipped segments spans the previous segment plus the skipped gap.
-    private static let skippedGapJumpToleranceSeconds: Double = 10
     /// Seconds without a new segment before a stalled session re-checks channel status.
     private static let stallHealThresholdSeconds: Double = 20
     /// In-place heal attempts allowed per stall burst before the session ends and splits.
@@ -1061,6 +1087,9 @@ actor Channel {
     private let manualRecordingSlotManager: ManualRecordingSlotManager
     private let recordingLedger: RecordingLedger
     private var activeRecordingID: Int64?
+    /// Final and working paths of the file currently being written; repair must never touch these.
+    private var registeredLivePaths: [String] = []
+
     private var activeRecordingStartedAt: Date?
     private var activeRecordingFirstPersonDetectedAt: Date?
     private var currentRecordingTimingSuspect: Bool = false
@@ -1352,6 +1381,7 @@ actor Channel {
     
     func updateConfig(_ newConfig: ChannelConfig) {
         let wasRecording = config.isAutoRecordEnabled && isOnline
+        let previous = config
         
         // Update config fields (keep username as identifier)
         config.outputDirectory = newConfig.outputDirectory
@@ -1365,8 +1395,18 @@ actor Channel {
         config.bioMetadata = newConfig.bioMetadata
         config.aliases = newConfig.aliases
         
-        // If settings changed while recording, log it
-        if wasRecording {
+        // Metadata refreshes call this with unchanged values; only log real changes while recording.
+        let changed = previous.outputDirectory != config.outputDirectory
+            || previous.framerate != config.framerate
+            || previous.resolution != config.resolution
+            || previous.pattern != config.pattern
+            || previous.maxDuration != config.maxDuration
+            || previous.maxFilesize != config.maxFilesize
+            || previous.maxSessionDuration != config.maxSessionDuration
+            || previous.maxSessionFilesize != config.maxSessionFilesize
+            || previous.bioMetadata != config.bioMetadata
+            || previous.aliases != config.aliases
+        if wasRecording && changed {
             addLog("Settings updated - changes will apply to next recording session")
         }
     }
@@ -2143,12 +2183,9 @@ actor Channel {
                             if !stickyActive {
                                 isOnline = false
                             }
-                        } else if !shouldBlockRecordingThisSession {
-                            // Only mark offline if we're not in a manual stop state
-                            isOnline = false
                         }
-                        // If shouldBlockRecordingThisSession is true, keep isOnline at its current
-                        // value (should still be true if the channel is actually online)
+                        // Auto-record exits keep the last known online state. Transient errors such as
+                        // timeouts must not flip the UI to offline; the next status probe decides.
                         closeCurrentFile(resetStats: true)
                         clearRecordingPreviewState(removeTempFile: true)
                     }
@@ -2583,8 +2620,26 @@ actor Channel {
                 lastProgressAt = Date()
             }
             
-            let content = try await withRequestSlot(priority: .high) {
-                try await httpClient.get(playlist.playlistURL)
+            // A transient playlist timeout must not end the session; the file stays open.
+            // Stall healing below still bounds how long we retry.
+            let content: String
+            do {
+                content = try await withRequestSlot(priority: .high) {
+                    try await httpClient.get(playlist.playlistURL)
+                }
+            } catch let error as ChaturbateError {
+                switch error {
+                case .privateStream, .channelOffline:
+                    throw error
+                default:
+                    addLog("Playlist fetch failed (\(error.localizedDescription)); retrying in place")
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    continue
+                }
+            } catch {
+                addLog("Playlist fetch failed (\(error.localizedDescription)); retrying in place")
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                continue
             }
             try await refreshActiveInitSegment(
                 mediaPlaylistContent: content,
@@ -2628,6 +2683,22 @@ actor Channel {
                     )
                     try await handleSegment(data: segmentData, duration: segment.duration)
                 } catch {
+                    // Segment-level offline/private/403 responses are treated like CDN expiry; the playlist
+                    // fetch on the next loop still ends the session if the channel really went private or offline.
+                    if Self.isSegmentUnavailableError(error) {
+                        if let freshData = await refetchExpiredSegmentData(
+                            sequenceNumber: seq,
+                            playlistURL: playlist.playlistURL,
+                            httpClient: httpClient
+                        ) {
+                            addLog("Segment #\(seq) recovered from a refreshed playlist entry")
+                            try await handleSegment(data: freshData, duration: segment.duration)
+                            continue
+                        }
+                        addLog("⚠️ Segment #\(seq) unavailable from CDN (\(error.localizedDescription)); skipping to maintain recording continuity")
+                        pendingSkippedMediaSeconds += segment.duration
+                        continue
+                    }
                     // Check if this is a cache expiration error
                     let errorDesc = error.localizedDescription.lowercased()
                     if errorDesc.contains("cache_expired") || errorDesc.contains("w3:") {
@@ -2814,7 +2885,6 @@ actor Channel {
         priority: RequestPriority = .normal
     ) async throws -> Data {
         var lastError: Error?
-        var cacheExpiredDetected = false
         
         for attempt in 1...maxRetries {
             if Task.isCancelled || (!allowPaused && !isManualRecordingRequest && (!config.isAutoRecordEnabled || shouldBlockRecordingThisSession)) {
@@ -2832,19 +2902,23 @@ actor Channel {
                 if updateStreamHealth {
                     noteSuccessfulSegmentDownload(attempt: attempt)
                 }
-                if cacheExpiredDetected && attempt > 1 {
-                    addLog("Segment recovered after cache expiration")
-                }
                 return data
             } catch {
                 if Task.isCancelled || (!allowPaused && !isManualRecordingRequest && (!config.isAutoRecordEnabled || shouldBlockRecordingThisSession)) {
                     throw ChaturbateError.paused
                 }
                 
-                // Detect cache_expired errors and use longer backoff
+                // Retries never recovered an expired segment in practice and each one
+                // costs ~20s of falling further behind the live edge, so fail fast.
+                // A 403 on a media segment usually means its signed URL expired, not that the
+                // channel went private, so it is surfaced to the caller without retrying.
+                if Self.isSegmentUnavailableError(error) {
+                    throw error
+                }
                 let errorDesc = error.localizedDescription.lowercased()
                 if errorDesc.contains("cache_expired") || errorDesc.contains("w3:") {
-                    cacheExpiredDetected = true
+                    addLog("Segment expired from CDN cache; not retrying")
+                    throw error
                 }
                 
                 lastError = error
@@ -2852,16 +2926,10 @@ actor Channel {
                     degradedRecoveryStartedAt = nil
                 }
                 if updateStreamHealth, attempt < maxRetries {
-                    if cacheExpiredDetected {
-                        addLog("Segment download failed with cache expiration (attempt \(attempt)/\(maxRetries)); waiting 2s before retry")
-                    } else {
-                        addLog("Segment download failed (attempt \(attempt)/\(maxRetries)); retrying")
-                    }
+                    addLog("Segment download failed (attempt \(attempt)/\(maxRetries)); retrying")
                 }
                 
-                // Use longer delay for cache_expired errors to allow CDN/session revalidation
-                let delayNanoseconds: UInt64 = cacheExpiredDetected ? 2_000_000_000 : 600_000_000
-                try? await Task.sleep(nanoseconds: delayNanoseconds)
+                try? await Task.sleep(nanoseconds: 600_000_000)
             }
         }
 
@@ -3379,6 +3447,8 @@ actor Channel {
         lastSyncDiagnosticLogAt = .distantPast
         
         lastRecordingProgressPersistAt = .distantPast
+        registeredLivePaths = [fileURL.path, workingURL.path]
+        LiveRecordingRegistry.shared.register(registeredLivePaths)
         activeRecordingID = await recordingLedger.startRecording(
             channelUsername: config.username,
             filePath: fileURL.path,
@@ -3628,6 +3698,8 @@ actor Channel {
             filesize = 0
             duration = 0
             activeRecordingID = nil
+            LiveRecordingRegistry.shared.unregister(registeredLivePaths)
+            registeredLivePaths = []
             activeRecordingStartedAt = nil
             activeRecordingFirstPersonDetectedAt = nil
             lastRecordingProgressPersistAt = .distantPast
@@ -3712,7 +3784,7 @@ actor Channel {
             addLog("fMP4 decode timeline rewind detected (raw tfdt \(rawDecodeStartTime) < \(previousRaw)); rolling to a new recording file")
         } else if let previousRaw = previousRawSegmentDecodeStartTime,
                   isForwardDecodeTimeJump(rawDecodeStartTime, previousRawDecodeStartTime: previousRaw),
-                  isForwardJumpExplainedBySkippedSegments(rawDecodeStartTime, previousRawDecodeStartTime: previousRaw) {
+                  isForwardJumpExplainedBySkippedSegments() {
             if let timescale = activeFragmentTimescale, timescale > 0 {
                 let deltaSeconds = Double(rawDecodeStartTime - previousRaw) / Double(timescale)
                 addLog(
@@ -3745,16 +3817,21 @@ actor Channel {
         return (data, rawDecodeStartTime)
     }
 
-    private func isForwardJumpExplainedBySkippedSegments(_ rawDecodeStartTime: UInt64, previousRawDecodeStartTime: UInt64) -> Bool {
-        guard pendingSkippedMediaSeconds > 0,
-              let timescale = activeFragmentTimescale,
-              timescale > 0 else {
+    // Any forward jump after skipped segments is treated as a gap, not a discontinuity. The
+    // jump can exceed the skipped segment durations because time spent retrying those segments
+    // also advances the timeline.
+    private func isForwardJumpExplainedBySkippedSegments() -> Bool {
+        pendingSkippedMediaSeconds > 0
+    }
+
+    private static func isSegmentUnavailableError(_ error: Error) -> Bool {
+        guard let cbError = error as? ChaturbateError else { return false }
+        switch cbError {
+        case .privateStream, .channelOffline, .authenticationRequired:
+            return true
+        default:
             return false
         }
-
-        let deltaSeconds = Double(rawDecodeStartTime - previousRawDecodeStartTime) / Double(timescale)
-        let excessSeconds = deltaSeconds - pendingSkippedMediaSeconds
-        return excessSeconds >= 0 && excessSeconds <= Self.skippedGapJumpToleranceSeconds
     }
 
     private func refetchExpiredSegmentData(
@@ -4635,9 +4712,9 @@ actor Channel {
                     return false
                 }
             } catch {
-                // Treat preflight errors conservatively: count as unable-to-verify rather than
+                // Treat transient preflight errors conservatively: count as unable-to-verify rather than
                 // failing open and bypassing the check entirely. This prevents false starts due to
-                // transient errors, authentication issues, or other preflight problems.
+                // transient errors or other preflight problems.
                 addLog("Start gate preflight error (sample \(index): \(error.localizedDescription)); treating as unable-to-analyze")
                 misses += 1
                 if misses >= requiredMisses {

@@ -429,6 +429,46 @@ actor RecordingCoordinator {
 class ChannelManager: ObservableObject {
     nonisolated private static let visibleWorkingFilePrefix = "cbdvr_inprogress_"
 
+    /// Fixed once per process so recovery cutoffs never drift forward past live recordings.
+    private static let processLaunchUnix = Int64(Date().timeIntervalSince1970)
+    private static var startupRecoveryClaimed = false
+
+    /// Returns true only for the first manager created in this process.
+    private static func claimStartupRecovery() -> Bool {
+        guard !startupRecoveryClaimed else { return false }
+        startupRecoveryClaimed = true
+        return true
+    }
+
+    /// Files modified within this window, or held by a live recorder, are never repaired.
+    nonisolated private static let abandonedRecordingQuietSeconds: TimeInterval = 10 * 60
+
+    /// True only when no live recorder owns the file and neither the final file nor its
+    /// in-progress/hidden working copies have been written recently.
+    nonisolated static func isClearlyAbandonedRecording(path: String) -> Bool {
+        if LiveRecordingRegistry.shared.contains(path) {
+            return false
+        }
+        let url = URL(fileURLWithPath: path)
+        let directory = url.deletingLastPathComponent()
+        let name = url.lastPathComponent
+        let candidates = [
+            url.path,
+            directory.appendingPathComponent(visibleWorkingFilePrefix + name).path,
+            directory.appendingPathComponent("." + name).path,
+        ]
+        let now = Date()
+        for candidate in candidates {
+            guard let modified = (try? FileManager.default.attributesOfItem(atPath: candidate))?[.modificationDate] as? Date else {
+                continue
+            }
+            if now.timeIntervalSince(modified) < abandonedRecordingQuietSeconds {
+                return false
+            }
+        }
+        return true
+    }
+
     private static let thumbnailBackfillNoVideoCooldownSeconds: TimeInterval = 10 * 60
 
     private struct MP4RepairCandidate {
@@ -580,11 +620,13 @@ class ChannelManager: ObservableObject {
         manualRecordingSlotManager = ManualRecordingSlotManager()
         statusCheckRateLimiter = StatusCheckRateLimiter()
         recordingLedger = RecordingLedger.shared
-        let launchUnix = Int64(Date().timeIntervalSince1970)
+        let launchUnix = Self.processLaunchUnix
+        let shouldRunStartupRecovery = Self.claimStartupRecovery()
 
         Task {
             await recordingLedger.initialize(appFolder: appFolder)
 
+            guard shouldRunStartupRecovery else { return }
             let recovered = await recordingLedger.recoverAbandonedActiveRecordings(activeBefore: launchUnix)
             if recovered.checked > 0 {
                 await FileLogger.shared.log(
@@ -960,16 +1002,16 @@ class ChannelManager: ObservableObject {
     func startRepairForFlaggedRecordings() {
         guard !isShuttingDown, recordingRepairRunTask == nil else { return }
 
+        // Failed repairs are not retried automatically: a deterministic failure
+        // (e.g. "moov atom not found" on a tiny fragment) would otherwise re-run
+        // on every pass forever. Users can retry explicitly via retryFailedRepair.
         let flaggedPaths = recordingRepairStates
             .filter { _, state in
-                switch state {
-                case .needsRemux, .failed:
-                    return true
-                default:
-                    return false
-                }
+                if case .needsRemux = state { return true }
+                return false
             }
             .map(\.key)
+            .filter { Self.isClearlyAbandonedRecording(path: $0) }
 
         guard !flaggedPaths.isEmpty else { return }
 
@@ -995,10 +1037,7 @@ class ChannelManager: ObservableObject {
                 }
 
                 let currentState = await self.recordingRepairStateRaw(for: path)
-                guard currentState == .needsRemux || {
-                    if case .failed = currentState { return true }
-                    return false
-                }() else {
+                guard currentState == .needsRemux else {
                     continue
                 }
 
@@ -1017,6 +1056,8 @@ class ChannelManager: ObservableObject {
                     await self.setRecordingRepairState(.failed(repairFailure), for: path)
                 } else {
                     await self.markRecordingAsRepaired(path: path)
+                    // Persist success so the ledger no longer reports "completed_invalid" on restart.
+                    await self.recordingLedger.markAutoRepairOutcome(filePath: path, failureReason: nil)
                     await self.setRecordingRepairState(.repaired, for: path)
                 }
             }
@@ -1029,12 +1070,18 @@ class ChannelManager: ObservableObject {
     /// This is useful if a repair failed but the user believes it might succeed on retry
     /// (e.g., after system resources became available).
     func retryFailedRepair(path: String) {
+        guard Self.isClearlyAbandonedRecording(path: path) else {
+            Task { await FileLogger.shared.log("[manager] repair skipped: \(URL(fileURLWithPath: path).lastPathComponent) may still be recording", level: "WARN") }
+            return
+        }
         let currentState = recordingRepairStateRaw(for: path)
         if case .failed = currentState {
             setRecordingRepairState(.needsRemux, for: path)
-            Task {
-                await FileLogger.shared.log("[manager] manually retrying failed repair for \(URL(fileURLWithPath: path).lastPathComponent)")
-            }
+        }
+        let recordingLedger = self.recordingLedger
+        Task {
+            await recordingLedger.requeueInvalidForRepair(filePath: path)
+            await FileLogger.shared.log("[manager] manually retrying failed repair for \(URL(fileURLWithPath: path).lastPathComponent)")
         }
     }
 
@@ -1744,6 +1791,9 @@ class ChannelManager: ObservableObject {
     func remuxRecordingWithAudioSyncCorrection(username: String, fileURL: URL) async throws {
         guard let channel = channels[username] else {
             throw ChaturbateError.networkError("Channel \(username) not found")
+        }
+        guard !LiveRecordingRegistry.shared.contains(fileURL.path) else {
+            throw ChaturbateError.networkError("\(fileURL.lastPathComponent) is still being recorded; stop the recording before repairing it")
         }
         try await channel.remuxWithAudioSyncCorrection(fileURL: fileURL)
         await FileLogger.shared.log("[manager] remux with audio sync correction completed", channel: username)

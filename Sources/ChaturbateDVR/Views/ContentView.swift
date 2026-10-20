@@ -1748,7 +1748,10 @@ struct RecordingsLibraryView: View {
                                                     for: item.path,
                                                     fileExtension: item.fileExtension,
                                                     recordingStatus: item.recordingStatus
-                                                )
+                                                ),
+                                                onRetryRepair: {
+                                                    manager.retryFailedRepair(path: item.path)
+                                                }
                                             )
 
                                             if isCombineMode {
@@ -2744,6 +2747,7 @@ private struct RecordingLibraryCardView: View {
     let item: RecordingLibraryItem
     let hasDurationMismatch: Bool
     let repairState: RecordingRepairState
+    var onRetryRepair: (() -> Void)? = nil
 
     private static let modifiedDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -2804,6 +2808,10 @@ private struct RecordingLibraryCardView: View {
                 }
                 repairBadge
                 Spacer(minLength: 0)
+                if case .failed = repairState {
+                    Button("Retry Repair") { onRetryRepair?() }
+                        .controlSize(.small)
+                }
             }
         }
         .padding(12)
@@ -5057,6 +5065,8 @@ struct RecordingDetailView: View {
     @State private var trimPreviewTimer: Timer?
     @State private var activeTrimTrackInteraction: TrimTrackInteraction?
     @State private var isRemuxing = false
+    @State private var remuxStartedAt: Date?
+    @State private var remuxFileName = ""
     @State private var remuxErrorMessage: String?
     @State private var showingRemuxError = false
 
@@ -5150,6 +5160,34 @@ struct RecordingDetailView: View {
         } message: {
             Text(remuxErrorMessage ?? "Unknown error during remux")
         }
+        .sheet(isPresented: $isRemuxing) {
+            remuxProgressSheet
+                .interactiveDismissDisabled()
+        }
+    }
+
+    private var remuxProgressSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Repairing Audio Sync")
+                .font(.headline)
+            Text(remuxFileName)
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            ProgressView()
+                .progressViewStyle(.linear)
+
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let elapsed = remuxStartedAt.map { context.date.timeIntervalSince($0) } ?? 0
+                Text("Elapsed: \(formatTrimSeconds(elapsed)) · Re-encoding with corrected timestamps. Please keep the app open.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(24)
+        .frame(width: 420)
     }
 
     @ViewBuilder
@@ -5323,24 +5361,10 @@ struct RecordingDetailView: View {
                 Button {
                     startRemuxWithAudioSyncCorrection(detail)
                 } label: {
-                    Label("Remux Sync", systemImage: "waveform.badge.exclamationmark")
+                    Label("Repair", systemImage: "waveform.badge.exclamationmark")
                 }
                 .buttonStyle(.bordered)
                 .disabled(isRemuxing || !detail.fileExists)
-
-                if isRemuxing {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .scaleEffect(0.9)
-                        Text("Remuxing with audio sync correction...")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
-                }
 
                 Button(role: .destructive) {
                     moveRecordingToTrash(detail)
@@ -6482,6 +6506,8 @@ struct RecordingDetailView: View {
             return
         }
 
+        remuxFileName = URL(fileURLWithPath: detail.path).lastPathComponent
+        remuxStartedAt = Date()
         isRemuxing = true
         let fileURL = URL(fileURLWithPath: detail.path)
 
@@ -6493,12 +6519,14 @@ struct RecordingDetailView: View {
                 )
                 await MainActor.run {
                     isRemuxing = false
+                    remuxStartedAt = nil
                 }
                 // Reload the current detail to reflect changes
                 await loadRecordingDetail()
             } catch {
                 await MainActor.run {
                     isRemuxing = false
+                    remuxStartedAt = nil
                     remuxErrorMessage = "Remux with audio sync correction failed: \(error.localizedDescription)"
                     showingRemuxError = true
                 }

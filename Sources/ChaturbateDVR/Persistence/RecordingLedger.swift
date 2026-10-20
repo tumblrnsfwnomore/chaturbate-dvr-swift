@@ -126,6 +126,8 @@ struct RecordingLedgerDetail: Sendable {
 actor RecordingLedger {
     static let shared = RecordingLedger()
     private static let legacyWorkingFilePrefix = "."
+    /// Files modified more recently than this are treated as still being written.
+    private static let liveWriterGraceSeconds: TimeInterval = 120
     private static let workingFilePrefix = ".cbdvr_work_"
     private static let visibleWorkingFilePrefix = "cbdvr_inprogress_"
 
@@ -779,6 +781,16 @@ actor RecordingLedger {
 
             let normalizedWorkingPath = normalizeOptionalPath(row.workingPath)
             let workingExists = normalizedWorkingPath.map { fileManager.fileExists(atPath: $0) } ?? false
+
+            // A file still being written is not abandoned; leave its row and file untouched.
+            let liveCandidatePaths = [finalPath, normalizedWorkingPath].compactMap { $0 }
+            let mostRecentModification = liveCandidatePaths
+                .compactMap { (try? fileManager.attributesOfItem(atPath: $0))?[.modificationDate] as? Date }
+                .max()
+            if let mostRecentModification,
+               Date().timeIntervalSince(mostRecentModification) < Self.liveWriterGraceSeconds {
+                continue
+            }
 
             var resolvedPath: String?
             if finalExists {
@@ -1648,6 +1660,28 @@ actor RecordingLedger {
                 database: database
             )
         }
+    }
+
+    /// Moves a `completed_invalid` row back to `completed_with_remux_warning` so a manual retry
+    /// sticks: ledger status overrides the in-memory repair index on every refresh.
+    func requeueInvalidForRepair(filePath: String) async {
+        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+            return
+        }
+
+        let sql = """
+        UPDATE recordings
+        SET status = 'completed_with_remux_warning',
+            updated_at = ?
+        WHERE file_path = ? AND status = 'completed_invalid'
+        """
+
+        guard let statement = prepare(database: database, sql: sql) else { return }
+        defer { sqlite3_finalize(statement) }
+
+        sqlite3_bind_int64(statement, 1, nowUnix())
+        bindText(statement: statement, index: 2, value: normalizePath(filePath))
+        _ = sqlite3_step(statement)
     }
 
     func markAutoRepairOutcome(filePath: String, failureReason: String?) async {
