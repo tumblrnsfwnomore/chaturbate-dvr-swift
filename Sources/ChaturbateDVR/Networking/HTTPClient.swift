@@ -54,6 +54,17 @@ actor HTTPClient {
         return body
     }
     
+    /// Returns the room slug the username's page redirects to, or nil if it stays put.
+    func redirectedRoomSlug(for username: String) async throws -> String? {
+        guard let url = URL(string: "\(config.domain)\(username)/") else { return nil }
+        let request = await buildRequest(url: url)
+        let (_, httpResponse) = try await execute(request: request)
+        guard let finalURL = httpResponse.url else { return nil }
+        let slug = finalURL.pathComponents.first { $0 != "/" }?.lowercased() ?? ""
+        guard !slug.isEmpty, slug != username.lowercased(), slug != "roomlogin" else { return nil }
+        return slug
+    }
+
     func getData(_ url: String) async throws -> Data {
         let (data, _) = try await getDataWithStatus(url)
         return data

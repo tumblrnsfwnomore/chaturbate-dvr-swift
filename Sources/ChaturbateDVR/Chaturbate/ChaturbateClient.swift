@@ -43,6 +43,10 @@ actor ChaturbateClient {
         }
     }
 
+    func resolveRedirectedUsername(username: String) async -> String? {
+        try? await httpClient.redirectedRoomSlug(for: username)
+    }
+
     func validateChannel(username: String) async throws {
         do {
             _ = try await getStream(username: username)

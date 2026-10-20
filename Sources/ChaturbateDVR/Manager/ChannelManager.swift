@@ -535,6 +535,8 @@ class ChannelManager: ObservableObject {
     }
 
     @Published var channels: [String: Channel] = [:]
+    /// Source channel username -> existing channel its page redirects to. In-memory; rebuilt by periodic checks.
+    @Published private(set) var mergeSuggestions: [String: String] = [:]
     @Published var appConfig = AppConfig()
     @Published var runtimeDiagnostics: RuntimeDiagnostics = .empty
     @Published var isHydratingChannels: Bool = true
@@ -557,6 +559,7 @@ class ChannelManager: ObservableObject {
     private var repairedRecordingIndex: [String: RepairedRecordingIndexEntry] = [:]
     private var auditCache: [String: RecordingAuditCacheEntry] = [:]
     private var pausedStatusCheckTask: Task<Void, Never>?
+    private var redirectCheckTask: Task<Void, Never>?
     private var offlineThumbnailBackfillTask: Task<Void, Never>?
     private var recordingLedgerMaintenanceTask: Task<Void, Never>?
     private var scheduledFollowedImportTask: Task<Void, Never>?
@@ -676,7 +679,8 @@ class ChannelManager: ObservableObject {
         
         loadConfig()
         startPausedStatusChecks()
-        startOfflineThumbnailBackfill()
+        startRedirectChecks()
+
         startRecordingLedgerMaintenance()
         startBackgroundWorkerWatchdog()
         startScheduledFollowedImport()
@@ -697,7 +701,7 @@ class ChannelManager: ObservableObject {
 
     deinit {
         pausedStatusCheckTask?.cancel()
-        offlineThumbnailBackfillTask?.cancel()
+        redirectCheckTask?.cancel()
         recordingLedgerMaintenanceTask?.cancel()
         scheduledFollowedImportTask?.cancel()
         mp4RepairTask?.cancel()
@@ -1908,6 +1912,7 @@ class ChannelManager: ObservableObject {
 
         await sourceChannel.stopForDeletion()
         channels.removeValue(forKey: source)
+        mergeSuggestions.removeValue(forKey: source)
         await recordingLedger.renameChannel(oldUsername: source, newUsername: target)
 
         let targetConfig = await targetChannel.config
@@ -3060,6 +3065,35 @@ class ChannelManager: ObservableObject {
         
         progress(BioBackfillProgress(completed: channelList.count, total: channelList.count, currentChannel: ""))
         await FileLogger.shared.log("[manager] bio metadata backfill complete for all channels")
+    }
+
+    /// Checks each channel's page for a redirect to another tracked channel (renamed copies).
+    func refreshMergeSuggestions() async {
+        let client = ChaturbateClient(config: appConfig)
+        var result: [String: String] = [:]
+        for username in channels.keys.sorted() {
+            guard !Task.isCancelled else { return }
+            if let slug = await client.resolveRedirectedUsername(username: username),
+               let owner = await canonicalUsername(for: slug),
+               owner != username {
+                result[username] = owner
+                await FileLogger.shared.log("[manager] \(username) redirects to \(owner); suggesting merge", channel: username)
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+        mergeSuggestions = result
+    }
+
+    private func startRedirectChecks() {
+        redirectCheckTask?.cancel()
+        redirectCheckTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.refreshMergeSuggestions()
+                try? await Task.sleep(nanoseconds: 6 * 3600 * 1_000_000_000)
+            }
+        }
     }
 
     private func startPausedStatusChecks() {

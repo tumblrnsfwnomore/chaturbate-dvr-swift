@@ -8007,6 +8007,18 @@ struct EditChannelView: View {
                                     .font(.caption)
                                     .foregroundColor(.secondary)
 
+                                if let suggested = manager.mergeSuggestions[username] {
+                                    HStack {
+                                        Text("Chaturbate redirects \(username) to \(suggested).")
+                                            .font(.caption)
+                                        Spacer()
+                                        Button("Use \(suggested)") {
+                                            mergeTarget = suggested
+                                        }
+                                        .font(.caption)
+                                    }
+                                }
+
                                 HStack {
                                     TextField("Target username", text: $mergeTarget)
                                         .textFieldStyle(.roundedBorder)
@@ -8015,6 +8027,19 @@ struct EditChannelView: View {
                                         showingMergeConfirm = true
                                     }
                                     .disabled(isLoading || isMerging || mergeTargetSanitized.isEmpty)
+                                }
+
+                                if !mergeSuggestions.isEmpty {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        ForEach(mergeSuggestions, id: \.self) { name in
+                                            Button(name) {
+                                                mergeTarget = name
+                                            }
+                                            .buttonStyle(.plain)
+                                            .font(.caption)
+                                            .foregroundColor(.accentColor)
+                                        }
+                                    }
                                 }
                             }
                             .padding(16)
@@ -8353,6 +8378,17 @@ struct EditChannelView: View {
                 showingError = true
             }
         }
+    }
+
+    private var mergeSuggestions: [String] {
+        let query = mergeTargetSanitized.lowercased()
+        let currentLower = username.lowercased()
+        let candidates = manager.channels.keys
+            .filter { $0.lowercased() != currentLower }
+            .sorted { $0.lowercased() < $1.lowercased() }
+        guard !query.isEmpty else { return Array(candidates.prefix(6)) }
+        let matches = candidates.filter { $0.lowercased().contains(query) && $0.lowercased() != query }
+        return Array(matches.prefix(6))
     }
 
     private var mergeTargetSanitized: String {
