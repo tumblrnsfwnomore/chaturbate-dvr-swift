@@ -76,6 +76,9 @@ actor HTTPClient {
         }
         let request = await buildRequest(url: url)
         let (data, httpResponse) = try await execute(request: request)
+        if httpResponse.statusCode != 200 {
+            await Self.logNonOKResponse(httpResponse, body: data)
+        }
         let bodyString = String(data: data, encoding: .utf8) ?? ""
 
         // /roomlogin/ can mean password-protected room OR expired auth.
@@ -147,7 +150,14 @@ actor HTTPClient {
     }
 
     private func execute(request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let error as URLError {
+            await FileLogger.shared.log("[http] transport error code=\(error.code.rawValue) (\(error.localizedDescription)) path=\(Self.loggablePath(request.url))", level: "WARN")
+            throw error
+        }
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw ChaturbateError.networkError("Invalid response")
@@ -155,4 +165,22 @@ actor HTTPClient {
 
         return (data, httpResponse)
     }
+
+    /// Path only: query strings carry signed tokens and should not be logged.
+    static func loggablePath(_ url: URL?) -> String {
+        guard let url else { return "nil" }
+        return "\(url.host ?? "")\(url.path)"
+    }
+
+    /// Logs non-200 media responses with the headers that distinguish CDN throttling, expiry, and auth.
+    static func logNonOKResponse(_ httpResponse: HTTPURLResponse, body: Data) async {
+        let server = httpResponse.value(forHTTPHeaderField: "Server") ?? "-"
+        let cfRay = httpResponse.value(forHTTPHeaderField: "CF-RAY") ?? "-"
+        let retryAfter = httpResponse.value(forHTTPHeaderField: "Retry-After") ?? "-"
+        let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? "-"
+        let snippet = String(data: body.prefix(120), encoding: .utf8)?
+            .replacingOccurrences(of: "\n", with: " ") ?? "non-text"
+        await FileLogger.shared.log("[http] status=\(httpResponse.statusCode) path=\(loggablePath(httpResponse.url)) server=\(server) cf-ray=\(cfRay) retry-after=\(retryAfter) content-type=\(contentType) bytes=\(body.count) body=\"\(snippet)\"", level: "WARN")
+    }
+
 }
