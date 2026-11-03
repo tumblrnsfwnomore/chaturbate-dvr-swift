@@ -174,6 +174,10 @@ cat > "$PLIST_PATH" <<'EOF'
 </plist>
 EOF
 
+# Stamp the build so the sidebar shows which build is running.
+BUILD_STAMP="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)-$(date +%Y%m%d-%H%M)"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_STAMP" "$PLIST_PATH"
+
 # Ad-hoc sign so macOS will treat this as an app bundle.
 /usr/bin/codesign --force --deep --sign - "$APP_DIR"
 
