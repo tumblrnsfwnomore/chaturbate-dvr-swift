@@ -35,7 +35,26 @@ struct ActiveRecordingAutoRepairCandidate: Sendable {
     let channelUsername: String
 }
 
+struct SplitGroupMembershipRow: Sendable {
+    let groupID: Int64
+    let channelUsername: String
+    let path: String
+}
+
+/// Recordings that the app split on one channel, ready to combine.
+struct SplitRecordingGroup: Identifiable, Sendable {
+    let id: Int64
+    let channelUsername: String
+    let members: [RecordingLedgerEntry]
+    /// Members that were deleted, moved, or are still recording, so they are excluded.
+    let missingCount: Int
+
+    var paths: [String] { members.map(\.path) }
+    var totalSizeBytes: Int64 { members.reduce(0) { $0 + $1.fileSizeBytes } }
+}
+
 struct RecordingLedgerEntry: Sendable {
+
     let path: String
     let workingFilePath: String?
     let channelUsername: String
@@ -127,8 +146,9 @@ actor RecordingLedger {
     static let shared = RecordingLedger()
     private static let legacyWorkingFilePrefix = "."
     /// Files modified more recently than this are treated as still being written.
-    private static let liveWriterGraceSeconds: TimeInterval = 120
     private static let workingFilePrefix = ".cbdvr_work_"
+    /// Recordings on the same channel that start within this window of the previous one's end are one split group.
+    static let splitGroupGapSeconds: Int64 = 3600
     private static let visibleWorkingFilePrefix = "cbdvr_inprogress_"
 
     private static func isIgnoredInProgressFilename(_ fileName: String) -> Bool {
@@ -136,6 +156,7 @@ actor RecordingLedger {
         return lowerName.hasPrefix(workingFilePrefix)
             || lowerName.hasPrefix(visibleWorkingFilePrefix)
             || lowerName.contains("_finalizing_")
+            || lowerName.contains("_audiosync_")
     }
 
     private struct CatalogEntry {
@@ -228,11 +249,9 @@ actor RecordingLedger {
 
         guard sqlite3_step(statement) == SQLITE_DONE else { return nil }
 
-        if let existingID = recordingID(forPath: filePath, database: database) {
-            return existingID
-        }
-
-        return sqlite3_last_insert_rowid(database)
+        let resultID = recordingID(forPath: filePath, database: database) ?? sqlite3_last_insert_rowid(database)
+        linkSplitRecording(recordingID: resultID, channelID: channelID, startedUnix: startedUnix, database: database)
+        return resultID
     }
 
     func updateRecordingProgress(
@@ -782,13 +801,11 @@ actor RecordingLedger {
             let normalizedWorkingPath = normalizeOptionalPath(row.workingPath)
             let workingExists = normalizedWorkingPath.map { fileManager.fileExists(atPath: $0) } ?? false
 
-            // A file still being written is not abandoned; leave its row and file untouched.
+            // Only a recorder in this process can be writing right now. Rows from a previous
+            // launch must be recovered even if their file was touched moments before quitting,
+            // because this pass runs once per launch and would never revisit them.
             let liveCandidatePaths = [finalPath, normalizedWorkingPath].compactMap { $0 }
-            let mostRecentModification = liveCandidatePaths
-                .compactMap { (try? fileManager.attributesOfItem(atPath: $0))?[.modificationDate] as? Date }
-                .max()
-            if let mostRecentModification,
-               Date().timeIntervalSince(mostRecentModification) < Self.liveWriterGraceSeconds {
+            if liveCandidatePaths.contains(where: { LiveRecordingRegistry.shared.contains($0) }) {
                 continue
             }
 
@@ -1032,6 +1049,48 @@ actor RecordingLedger {
         }
 
         return entries
+    }
+
+    func fetchSplitGroupMembership() async -> [SplitGroupMembershipRow] {
+        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+            return []
+        }
+        let sql = """
+        SELECT r.split_group_id, c.username, r.file_path
+        FROM recordings r
+        JOIN channels c ON c.id = r.channel_id
+        WHERE r.split_group_id IS NOT NULL
+          AND r.status != 'deleted'
+        ORDER BY r.split_group_id, COALESCE(r.started_at, 0)
+        """
+        guard let statement = prepare(database: database, sql: sql) else { return [] }
+        defer { sqlite3_finalize(statement) }
+
+        var rows: [SplitGroupMembershipRow] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let username = columnText(statement: statement, index: 1),
+                  let path = columnText(statement: statement, index: 2), !path.isEmpty else { continue }
+            rows.append(
+                SplitGroupMembershipRow(
+                    groupID: sqlite3_column_int64(statement, 0),
+                    channelUsername: username,
+                    path: path
+                )
+            )
+        }
+        return rows
+    }
+
+    /// Detaches every member of a split group so it no longer shows as a pending combine.
+    func clearSplitGroup(groupID: Int64) async {
+        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()),
+              let statement = prepare(
+                database: database,
+                sql: "UPDATE recordings SET split_group_id = NULL WHERE split_group_id = ?;"
+              ) else { return }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, groupID)
+        _ = sqlite3_step(statement)
     }
 
     func fetchChannelRecordingEntries(
@@ -1856,6 +1915,120 @@ actor RecordingLedger {
         if !columnExists(table: "recordings", column: "media_duration_checked_at", database: database) {
             _ = sqlite3_exec(database, "ALTER TABLE recordings ADD COLUMN media_duration_checked_at INTEGER;", nil, nil, nil)
         }
+        if !columnExists(table: "recordings", column: "split_group_id", database: database) {
+            _ = sqlite3_exec(database, "ALTER TABLE recordings ADD COLUMN split_group_id INTEGER;", nil, nil, nil)
+        }
+    }
+
+    /// Links a newly opened recording to the previous recording on the same channel when the
+    /// previous one ended within `splitGroupGapSeconds`, which means the app split the stream.
+    private func linkSplitRecording(recordingID: Int64, channelID: Int64, startedUnix: Int64, database: OpaquePointer) {
+        guard let previous = previousRecordingRow(
+            channelID: channelID,
+            excludingID: recordingID,
+            startedBefore: startedUnix,
+            database: database
+        ) else { return }
+        guard previous.endUnix >= startedUnix - Self.splitGroupGapSeconds else { return }
+
+        let groupID = previous.splitGroupID ?? previous.id
+        setSplitGroupIfUnset(recordingID: previous.id, groupID: groupID, database: database)
+        setSplitGroup(recordingID: recordingID, groupID: groupID, database: database)
+    }
+
+    private struct PreviousRecordingRow {
+        let id: Int64
+        let splitGroupID: Int64?
+        let endUnix: Int64
+    }
+
+    private func previousRecordingRow(
+        channelID: Int64,
+        excludingID: Int64,
+        startedBefore: Int64,
+        database: OpaquePointer
+    ) -> PreviousRecordingRow? {
+        let sql = """
+        SELECT id, split_group_id, COALESCE(ended_at, updated_at, created_at, 0)
+        FROM recordings
+        WHERE channel_id = ?
+          AND id != ?
+          AND status != 'deleted'
+          AND COALESCE(started_at, 0) <= ?
+        ORDER BY COALESCE(started_at, 0) DESC
+        LIMIT 1
+        """
+        guard let statement = prepare(database: database, sql: sql) else { return nil }
+        defer { sqlite3_finalize(statement) }
+
+        sqlite3_bind_int64(statement, 1, channelID)
+        sqlite3_bind_int64(statement, 2, excludingID)
+        sqlite3_bind_int64(statement, 3, startedBefore)
+
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        let groupID: Int64? = sqlite3_column_type(statement, 1) == SQLITE_NULL ? nil : sqlite3_column_int64(statement, 1)
+        return PreviousRecordingRow(
+            id: sqlite3_column_int64(statement, 0),
+            splitGroupID: groupID,
+            endUnix: sqlite3_column_int64(statement, 2)
+        )
+    }
+
+    private func setSplitGroupIfUnset(recordingID: Int64, groupID: Int64, database: OpaquePointer) {
+        guard let statement = prepare(
+            database: database,
+            sql: "UPDATE recordings SET split_group_id = ? WHERE id = ? AND split_group_id IS NULL;"
+        ) else { return }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, groupID)
+        sqlite3_bind_int64(statement, 2, recordingID)
+        _ = sqlite3_step(statement)
+    }
+
+    private func setSplitGroup(recordingID: Int64, groupID: Int64, database: OpaquePointer) {
+        guard let statement = prepare(
+            database: database,
+            sql: "UPDATE recordings SET split_group_id = ? WHERE id = ?;"
+        ) else { return }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, groupID)
+        sqlite3_bind_int64(statement, 2, recordingID)
+        _ = sqlite3_step(statement)
+    }
+
+    /// Groups recordings that were already split before split tracking existed.
+    private func backfillSplitGroups(database: OpaquePointer) {
+        let sql = """
+        SELECT id, channel_id, COALESCE(started_at, 0), COALESCE(ended_at, updated_at, created_at, 0)
+        FROM recordings
+        WHERE status != 'deleted'
+        ORDER BY channel_id, COALESCE(started_at, 0)
+        """
+        guard let statement = prepare(database: database, sql: sql) else { return }
+
+        var rows: [(id: Int64, channelID: Int64, startUnix: Int64, endUnix: Int64)] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            rows.append((
+                sqlite3_column_int64(statement, 0),
+                sqlite3_column_int64(statement, 1),
+                sqlite3_column_int64(statement, 2),
+                sqlite3_column_int64(statement, 3)
+            ))
+        }
+        sqlite3_finalize(statement)
+
+        var previous: (id: Int64, channelID: Int64, endUnix: Int64, groupID: Int64?)?
+        for row in rows {
+            if let prior = previous, prior.channelID == row.channelID,
+               prior.endUnix >= row.startUnix - Self.splitGroupGapSeconds {
+                let groupID = prior.groupID ?? prior.id
+                setSplitGroupIfUnset(recordingID: prior.id, groupID: groupID, database: database)
+                setSplitGroupIfUnset(recordingID: row.id, groupID: groupID, database: database)
+                previous = (row.id, row.channelID, row.endUnix, groupID)
+            } else {
+                previous = (row.id, row.channelID, row.endUnix, nil)
+            }
+        }
     }
 
     private func applyMigrations(database: OpaquePointer) {
@@ -1889,6 +2062,11 @@ actor RecordingLedger {
                 nil
             )
             setDatabaseUserVersion(database: database, version: 2)
+        }
+
+        if currentVersion < 3 {
+            backfillSplitGroups(database: database)
+            setDatabaseUserVersion(database: database, version: 3)
         }
     }
 

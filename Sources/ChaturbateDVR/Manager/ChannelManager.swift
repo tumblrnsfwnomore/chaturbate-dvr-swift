@@ -605,6 +605,7 @@ class ChannelManager: ObservableObject {
     }
 
     init() {
+        Task { await FileLogger.shared.log("[app] launched \(AppBuildInfo.label)") }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let appFolder = appSupport.appendingPathComponent("ChaturbateDVR")
         try? FileManager.default.createDirectory(at: appFolder, withIntermediateDirectories: true)
@@ -1015,7 +1016,7 @@ class ChannelManager: ObservableObject {
                 return false
             }
             .map(\.key)
-            .filter { Self.isClearlyAbandonedRecording(path: $0) }
+            .filter { !LiveRecordingRegistry.shared.contains($0) }
 
         guard !flaggedPaths.isEmpty else { return }
 
@@ -1046,28 +1047,35 @@ class ChannelManager: ObservableObject {
                 }
 
                 await self.setRecordingRepairState(.queued, for: path)
-                await self.setRecordingRepairCurrentPath(path)
-                await self.setRecordingRepairState(.remuxing, for: path)
-
-                let canonicalPath = Self.canonicalRecordingPath(path)
-                let channelName = URL(fileURLWithPath: canonicalPath)
-                    .deletingLastPathComponent()
-                    .lastPathComponent
-                let repairFailure = await Channel.repairExistingMP4(path: canonicalPath, channel: channelName)
-
-                await self.setRecordingRepairCurrentPath(nil)
-                if let repairFailure {
-                    await self.setRecordingRepairState(.failed(repairFailure), for: path)
-                } else {
-                    await self.markRecordingAsRepaired(path: path)
-                    // Persist success so the ledger no longer reports "completed_invalid" on restart.
-                    await self.recordingLedger.markAutoRepairOutcome(filePath: path, failureReason: nil)
-                    await self.setRecordingRepairState(.repaired, for: path)
-                }
+                _ = await self.performRecordingRepair(path: path)
             }
 
             await self.finishRecordingRepairRun()
         }
+    }
+
+    /// Shared repair path for Repair Flagged and per-recording Repair.
+    /// Returns the failure reason, or nil when the recording was repaired.
+    func performRecordingRepair(path: String) async -> String? {
+        let canonicalPath = Self.canonicalRecordingPath(path)
+        let channelName = URL(fileURLWithPath: canonicalPath)
+            .deletingLastPathComponent()
+            .lastPathComponent
+
+        setRecordingRepairCurrentPath(path)
+        setRecordingRepairState(.remuxing, for: path)
+        let repairFailure = await Channel.repairExistingMP4(path: canonicalPath, channel: channelName)
+        setRecordingRepairCurrentPath(nil)
+
+        if let repairFailure {
+            setRecordingRepairState(.failed(repairFailure), for: path)
+            return repairFailure
+        }
+        markRecordingAsRepaired(path: path)
+        // Persist success so the ledger no longer reports "completed_invalid" on restart.
+        await recordingLedger.markAutoRepairOutcome(filePath: path, failureReason: nil)
+        setRecordingRepairState(.repaired, for: path)
+        return nil
     }
 
     /// Allows manual retry of a failed repair by resetting its state back to .needsRemux.
@@ -1122,6 +1130,7 @@ class ChannelManager: ObservableObject {
                 let lowerName = fileURL.lastPathComponent.lowercased()
                 if lowerName.hasPrefix(Self.visibleWorkingFilePrefix)
                     || lowerName.contains("_finalizing_")
+                    || lowerName.contains("_audiosync_")
                     || lowerName.contains(".sb-") {
                     continue
                 }
@@ -1547,6 +1556,7 @@ class ChannelManager: ObservableObject {
         let pathLooksInProgress = lowercasedPath.contains(".cbdvr_work_")
             || lowercasedPath.contains("cbdvr_inprogress_")
             || lowercasedPath.contains("_finalizing_")
+            || lowercasedPath.contains("_audiosync_")
 
         // In-progress recordings are not repair candidates. Normalize the status and
         // also guard against transient temp-file naming before the ledger state is updated.
@@ -1793,14 +1803,16 @@ class ChannelManager: ObservableObject {
     }
     
     func remuxRecordingWithAudioSyncCorrection(username: String, fileURL: URL) async throws {
-        guard let channel = channels[username] else {
+        guard channels[username] != nil else {
             throw ChaturbateError.networkError("Channel \(username) not found")
         }
         guard !LiveRecordingRegistry.shared.contains(fileURL.path) else {
             throw ChaturbateError.networkError("\(fileURL.lastPathComponent) is still being recorded; stop the recording before repairing it")
         }
-        try await channel.remuxWithAudioSyncCorrection(fileURL: fileURL)
-        await FileLogger.shared.log("[manager] remux with audio sync correction completed", channel: username)
+        if let failure = await performRecordingRepair(path: fileURL.path) {
+            throw ChaturbateError.fileError(failure)
+        }
+        await FileLogger.shared.log("[manager] repair completed", channel: username)
     }
     
     func updateChannel(username: String, newConfig: ChannelConfig) async throws -> String {
@@ -1999,6 +2011,41 @@ class ChannelManager: ObservableObject {
     }
 
     func trimRecording(path: String, startSeconds: Double, endSeconds: Double, saveAsNewFile: Bool = false) async throws -> String {
+        try await runTrackedEdit(kind: .trim, path: path) {
+            try await self.performTrimRecording(path: path, startSeconds: startSeconds, endSeconds: endSeconds, saveAsNewFile: saveAsNewFile)
+        }
+    }
+
+    func splitRecording(path: String, startSeconds: Double, endSeconds: Double, saveAsNewFile: Bool = true) async throws -> String {
+        try await runTrackedEdit(kind: .split, path: path) {
+            try await self.performTrimRecording(path: path, startSeconds: startSeconds, endSeconds: endSeconds, saveAsNewFile: saveAsNewFile)
+        }
+    }
+
+    /// Records a trim, split, or combine on the Tasks view for its whole run, including ledger updates.
+    private func runTrackedEdit(kind: MaintenanceTaskCenter.Kind, path: String, operation: () async throws -> String) async throws -> String {
+        let normalizedPath = (path as NSString).expandingTildeInPath
+        let taskID = "\(kind.rawValue):\(UUID().uuidString)"
+        let center = MaintenanceTaskCenter.shared
+        center.track(
+            id: taskID,
+            fileName: URL(fileURLWithPath: normalizedPath).lastPathComponent,
+            channel: URL(fileURLWithPath: normalizedPath).deletingLastPathComponent().lastPathComponent,
+            kind: kind
+        )
+        center.markStarted(path: taskID, attempt: 1)
+        center.setStage(path: taskID, "Running ffmpeg")
+        do {
+            let result = try await operation()
+            center.finish(path: taskID, outcome: .succeeded)
+            return result
+        } catch {
+            center.finish(path: taskID, outcome: .failed(error.localizedDescription))
+            throw error
+        }
+    }
+
+    private func performTrimRecording(path: String, startSeconds: Double, endSeconds: Double, saveAsNewFile: Bool) async throws -> String {
         let normalizedPath = (path as NSString).expandingTildeInPath
         guard startSeconds >= 0, endSeconds > startSeconds else {
             throw RecordingEditError.invalidTrimRange
@@ -2055,11 +2102,42 @@ class ChannelManager: ObservableObject {
         return trimResult.outputPath
     }
 
-    func splitRecording(path: String, startSeconds: Double, endSeconds: Double, saveAsNewFile: Bool = true) async throws -> String {
-        try await trimRecording(path: path, startSeconds: startSeconds, endSeconds: endSeconds, saveAsNewFile: saveAsNewFile)
+    func combineRecordings(
+        paths: [String],
+        outputPath: String? = nil,
+        keepOriginals: Bool = true,
+        moveOriginalsToTrash: Bool = false,
+        progress: ((Double, String) -> Void)? = nil
+    ) async throws -> String {
+        let center = MaintenanceTaskCenter.shared
+        let taskID = "combine:\(UUID().uuidString)"
+        let normalizedPaths = paths.map { ($0 as NSString).expandingTildeInPath }.filter { !$0.isEmpty }
+        let fileName = outputPath.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath).lastPathComponent }
+            ?? "\(normalizedPaths.count) recordings"
+        let channel = normalizedPaths.first.map { URL(fileURLWithPath: $0).deletingLastPathComponent().lastPathComponent } ?? ""
+        center.track(id: taskID, fileName: fileName, channel: channel, kind: .combine)
+        center.markStarted(path: taskID, attempt: 1)
+        do {
+            let result = try await performCombineRecordings(
+                paths: paths,
+                outputPath: outputPath,
+                keepOriginals: keepOriginals,
+                moveOriginalsToTrash: moveOriginalsToTrash,
+                progress: { fraction, message in
+                    progress?(fraction, message)
+                    center.setStage(path: taskID, message)
+                    center.setProgress(path: taskID, fraction: fraction)
+                }
+            )
+            center.finish(path: taskID, outcome: .succeeded)
+            return result
+        } catch {
+            center.finish(path: taskID, outcome: .failed(error.localizedDescription))
+            throw error
+        }
     }
 
-    func combineRecordings(
+    private func performCombineRecordings(
         paths: [String],
         outputPath: String? = nil,
         keepOriginals: Bool = true,
@@ -2446,6 +2524,55 @@ class ChannelManager: ObservableObject {
             username: username,
             includeMissing: includeMissing
         )
+    }
+
+    /// Returns split groups that still have at least two combinable files on disk, newest first.
+    func getSplitRecordingGroups() async -> [SplitRecordingGroup] {
+        let rows = await recordingLedger.fetchSplitGroupMembership()
+        guard !rows.isEmpty else { return [] }
+
+        var lookupByChannel: [String: [String: RecordingLedgerEntry]] = [:]
+        for channel in Set(rows.map(\.channelUsername)) {
+            let entries = await recordingLedger.fetchChannelRecordingEntries(username: channel, includeMissing: true)
+            lookupByChannel[channel] = Dictionary(entries.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+
+        var rowsByGroup: [Int64: [SplitGroupMembershipRow]] = [:]
+        for row in rows {
+            rowsByGroup[row.groupID, default: []].append(row)
+        }
+
+        var groups: [SplitRecordingGroup] = []
+        for (groupID, groupRows) in rowsByGroup {
+            guard let channel = groupRows.first?.channelUsername else { continue }
+            let lookup = lookupByChannel[channel] ?? [:]
+            var members: [RecordingLedgerEntry] = []
+            var missingCount = 0
+            for row in groupRows {
+                if let entry = lookup[row.path], entry.fileExists,
+                   !entry.isActive, !entry.isFinalizing, !entry.isDiscarded {
+                    members.append(entry)
+                } else {
+                    missingCount += 1
+                }
+            }
+            guard members.count >= 2 else { continue }
+            members.sort { ($0.startedAt ?? $0.modifiedAt) < ($1.startedAt ?? $1.modifiedAt) }
+            groups.append(
+                SplitRecordingGroup(
+                    id: groupID,
+                    channelUsername: channel,
+                    members: members,
+                    missingCount: missingCount
+                )
+            )
+        }
+
+        return groups.sorted { ($0.members.first?.startedAt ?? .distantPast) > ($1.members.first?.startedAt ?? .distantPast) }
+    }
+
+    func clearSplitGroup(groupID: Int64) async {
+        await recordingLedger.clearSplitGroup(groupID: groupID)
     }
 
     func refreshLiveStreamURL(username: String) async -> String? {

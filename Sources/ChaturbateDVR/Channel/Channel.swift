@@ -75,6 +75,8 @@ private final class FinalizerProcessRegistry {
 }
 
 private actor MP4Finalizer {
+    static let shared = MP4Finalizer()
+
     static func buildRetimedAudioFilter(
         audioInputIndex: Int,
         tempoAdjustment: Double? = nil,
@@ -226,6 +228,21 @@ private actor MP4Finalizer {
             queuedAt: Date(),
             onCompletion: onCompletion
         ))
+
+        let kind: MaintenanceTaskCenter.Kind = preferRetimingOnFailure ? .repair : .finalize
+        let retry: @Sendable () -> Void = {
+            Task {
+                await MP4Finalizer.shared.enqueue(
+                    sourcePath: canonicalSourcePath,
+                    audioSourcePath: canonicalAudioSourcePath,
+                    destinationPath: canonicalDestinationPath,
+                    channel: channel,
+                    preferRetimingOnFailure: preferRetimingOnFailure,
+                    audioDelaySeconds: audioDelaySeconds
+                )
+            }
+        }
+        MaintenanceTaskCenter.post { $0.track(path: canonicalSourcePath, channel: channel, kind: kind, retry: retry) }
         startNextJobsIfPossible()
     }
 
@@ -244,12 +261,19 @@ private actor MP4Finalizer {
             inFlightPaths.remove(canonicalPath)
         }
 
-        return await finalize(
-            sourcePath: canonicalPath,
-            destinationPath: canonicalPath,
-            channel: channel,
-            preferRetimingOnFailure: true
-        )
+        let retry: @Sendable () -> Void = {
+            Task { _ = await Channel.repairExistingMP4(path: canonicalPath, channel: channel) }
+        }
+        MaintenanceTaskCenter.post { $0.track(path: canonicalPath, channel: channel, kind: .repair, retry: retry) }
+
+        return await runTrackedAttempts(sourcePath: canonicalPath, channel: channel) {
+            await self.finalize(
+                sourcePath: canonicalPath,
+                destinationPath: canonicalPath,
+                channel: channel,
+                preferRetimingOnFailure: true
+            )
+        }
     }
 
     func repairAudioSync(path: String, channel: String, detectedAudioDelaySeconds: Double? = nil) async -> RepairOutcome {
@@ -262,12 +286,67 @@ private actor MP4Finalizer {
             inFlightPaths.remove(canonicalPath)
         }
 
-        return await finalizeWithForceRetime(
-            sourcePath: canonicalPath,
-            destinationPath: canonicalPath,
-            channel: channel,
-            audioDelaySeconds: detectedAudioDelaySeconds
-        )
+        MaintenanceTaskCenter.post { $0.track(path: canonicalPath, channel: channel, kind: .audioSync) }
+
+        return await runTrackedAttempts(sourcePath: canonicalPath, channel: channel) {
+            await self.finalizeWithForceRetime(
+                sourcePath: canonicalPath,
+                destinationPath: canonicalPath,
+                channel: channel,
+                audioDelaySeconds: detectedAudioDelaySeconds
+            )
+        }
+    }
+
+    private static let maxAutomaticAttempts = MaintenanceTaskCenter.maxAttempts
+
+    private static func isRetryableFailure(_ reason: String) -> Bool {
+        reason != "source file missing" && reason != "repair already in progress"
+    }
+
+    /// Runs `attempt` with automatic retries for transient failures and reports each step to `MaintenanceTaskCenter`.
+    private func runTrackedAttempts(
+        sourcePath: String,
+        channel: String,
+        _ attempt: () async -> RepairOutcome
+    ) async -> RepairOutcome {
+        let path = ChannelManager.canonicalRecordingPath(sourcePath)
+        var outcome: RepairOutcome = .skipped("source file missing")
+
+        for attemptNumber in 1...Self.maxAutomaticAttempts {
+            MaintenanceTaskCenter.post { $0.markStarted(path: path, attempt: attemptNumber) }
+            outcome = await attempt()
+
+            guard case .skipped(let reason) = outcome,
+                  Self.isRetryableFailure(reason),
+                  attemptNumber < Self.maxAutomaticAttempts,
+                  FileManager.default.fileExists(atPath: path),
+                  !Task.isCancelled else {
+                break
+            }
+
+            let delaySeconds = attemptNumber * 2
+            MaintenanceTaskCenter.post { $0.markRetrying(path: path, error: reason, delaySeconds: delaySeconds) }
+            await FileLogger.shared.log(
+                "[recording] mp4 finalization attempt \(attemptNumber) failed, retrying in \(delaySeconds)s: \(reason)",
+                channel: channel,
+                level: "WARN"
+            )
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
+            if Task.isCancelled { break }
+        }
+
+        let taskOutcome: MaintenanceTaskCenter.Outcome
+        switch outcome {
+        case .succeeded:
+            taskOutcome = .succeeded
+        case .skipped(let reason) where reason == "source file missing" || reason == "repair already in progress":
+            taskOutcome = .skipped(reason)
+        case .skipped(let reason):
+            taskOutcome = .failed(reason)
+        }
+        MaintenanceTaskCenter.post { $0.finish(path: path, outcome: taskOutcome) }
+        return outcome
     }
 
     private func finalize(
@@ -302,11 +381,13 @@ private actor MP4Finalizer {
             var finalizedWithRetiming = false
 
             do {
+                MaintenanceTaskCenter.post { $0.setStage(path: sourceURL.path, "Exporting (stream copy)") }
                 try await exportPassthrough(
                     sourceURL: sourceURL,
                     audioSourceURL: hasAudioSidecar ? audioSourceURL : nil,
                     destinationURL: tempURL
                 )
+                MaintenanceTaskCenter.post { $0.setStage(path: sourceURL.path, "Validating export") }
                 let exportedMetrics = try await loadMediaMetrics(for: tempURL)
                 try validateExport(source: sourceMetrics, exported: exportedMetrics)
             } catch {
@@ -320,6 +401,7 @@ private actor MP4Finalizer {
                     throw ChaturbateError.fileError("ffmpeg is required for retime fallback")
                 }
 
+                MaintenanceTaskCenter.post { $0.setStage(path: sourceURL.path, "Retiming with ffmpeg (fallback)") }
                 let fps = await detectSourceFPS(for: sourceURL)
                 try await retimeWithFFMPEG(
                     ffmpegPath: ffmpegPath,
@@ -516,6 +598,8 @@ private actor MP4Finalizer {
     private func remuxWithFFMPEG(ffmpegPath: String, sourceURL: URL, audioSourceURL: URL? = nil, destinationURL: URL) async throws {
         var arguments: [String] = [
             "-nostdin",
+            "-progress", "pipe:1",
+            "-nostats",
             "-hide_banner",
             "-loglevel", "error",
             "-y",
@@ -541,7 +625,14 @@ private actor MP4Finalizer {
             ]
         }
 
-        let result = await runProcess(executablePath: ffmpegPath, arguments: arguments, sourcePath: sourceURL.path)
+        let durationSeconds = (try? await loadMediaMetrics(for: sourceURL))?.durationSeconds
+        MaintenanceTaskCenter.post { $0.setStage(path: sourceURL.path, "Remuxing (ffmpeg)") }
+        let result = await runProcess(
+            executablePath: ffmpegPath,
+            arguments: arguments,
+            sourcePath: sourceURL.path,
+            progressDurationSeconds: durationSeconds
+        )
 
         guard result.status == 0 else {
             let details = result.stderr.isEmpty ? result.stdout : result.stderr
@@ -565,6 +656,8 @@ private actor MP4Finalizer {
         let fpsText = String(format: "%.6f", fps)
         var arguments: [String] = [
             "-nostdin",
+            "-progress", "pipe:1",
+            "-nostats",
             "-hide_banner",
             "-loglevel", "error",
             "-y",
@@ -622,7 +715,14 @@ private actor MP4Finalizer {
             ]
         }
 
-        let result = await runProcess(executablePath: ffmpegPath, arguments: arguments, sourcePath: sourceURL.path)
+        let durationSeconds = (try? await loadMediaMetrics(for: sourceURL))?.durationSeconds
+        MaintenanceTaskCenter.post { $0.setStage(path: sourceURL.path, "Retiming (ffmpeg)") }
+        let result = await runProcess(
+            executablePath: ffmpegPath,
+            arguments: arguments,
+            sourcePath: sourceURL.path,
+            progressDurationSeconds: durationSeconds
+        )
         guard result.status == 0 else {
             let details = result.stderr.isEmpty ? result.stdout : result.stderr
             let trimmed = details.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -794,7 +894,12 @@ private actor MP4Finalizer {
         return fps
     }
 
-    private func runProcess(executablePath: String, arguments: [String], sourcePath: String? = nil) async -> ProcessResult {
+    private func runProcess(
+        executablePath: String,
+        arguments: [String],
+        sourcePath: String? = nil,
+        progressDurationSeconds: Double? = nil
+    ) async -> ProcessResult {
         // Run process on utility queue with proper continuation resume on main thread
         // IMPORTANT: Must resume on main thread to maintain actor isolation invariants
         return await withCheckedContinuation { continuation in
@@ -811,17 +916,34 @@ private actor MP4Finalizer {
                 process.standardOutput = stdoutPipe
                 process.standardError = stderrPipe
 
+                let stdoutCollector = ProcessOutputCollector()
+                if let sourcePath, let progressDurationSeconds {
+                    stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+                        let data = handle.availableData
+                        guard !data.isEmpty else { return }
+                        for line in stdoutCollector.append(data) {
+                            guard let fraction = FFmpegProgressParser.fraction(
+                                fromLine: line,
+                                durationSeconds: progressDurationSeconds
+                            ) else { continue }
+                            MaintenanceTaskCenter.post { $0.setProgress(path: sourcePath, fraction: fraction) }
+                        }
+                    }
+                }
+
                 let result: ProcessResult
                 do {
                     try process.run()
                     process.waitUntilExit()
 
-                    let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                    let remainingStdout = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    _ = stdoutCollector.append(remainingStdout)
                     let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
 
                     result = ProcessResult(
                         status: process.terminationStatus,
-                        stdout: String(decoding: stdoutData, as: UTF8.self),
+                        stdout: String(decoding: stdoutCollector.output, as: UTF8.self),
                         stderr: String(decoding: stderrData, as: UTF8.self)
                     )
                 } catch {
@@ -859,6 +981,7 @@ private actor MP4Finalizer {
         activeJobs.removeAll(keepingCapacity: true)
         inFlightPaths.removeAll(keepingCapacity: true)
         idleWaiters.removeAll(keepingCapacity: true)
+        MaintenanceTaskCenter.post { $0.cancelActive(reason: "Cancelled") }
     }
 
     func waitUntilIdle() async {
@@ -884,14 +1007,16 @@ private actor MP4Finalizer {
             )
 
             let task: Task<RepairOutcome, Never> = Task(priority: .utility) { [self] in
-                let outcome = await finalize(
-                    sourcePath: job.sourcePath,
-                    audioSourcePath: job.audioSourcePath,
-                    destinationPath: job.destinationPath,
-                    channel: job.channel,
-                    preferRetimingOnFailure: job.preferRetimingOnFailure,
-                    audioDelaySeconds: job.audioDelaySeconds
-                )
+                let outcome = await runTrackedAttempts(sourcePath: job.sourcePath, channel: job.channel) {
+                    await self.finalize(
+                        sourcePath: job.sourcePath,
+                        audioSourcePath: job.audioSourcePath,
+                        destinationPath: job.destinationPath,
+                        channel: job.channel,
+                        preferRetimingOnFailure: job.preferRetimingOnFailure,
+                        audioDelaySeconds: job.audioDelaySeconds
+                    )
+                }
                 finishJob(sourcePath: job.sourcePath)
                 job.onCompletion?(outcome)
                 return outcome
@@ -967,7 +1092,7 @@ actor Channel {
     private static let noPersonThenStaticConfirmSeconds: TimeInterval = 45
     private static let recordingStartNoPersonSamples: Int = 3
     private static let recordingStartNoPersonRequiredMisses: Int = 3
-    private static let mp4Finalizer = MP4Finalizer()
+    private static let mp4Finalizer = MP4Finalizer.shared
     private static let segmentTimelineMismatchMinClaimedSeconds: Double = 120
     private static let segmentTimelineMismatchMaxRatio: Double = 2.0
     private static let segmentTimelineMismatchRequiredEvents: Int = 3
@@ -979,9 +1104,12 @@ actor Channel {
     private static let maxStallHealAttempts = 3
     /// Quiet time after a heal that resets the attempt budget.
     private static let stallHealBudgetResetSeconds: Double = 60
+    private static let privateOfflineGraceSeconds: Double = 300
+    private static let privateOfflineRecheckSeconds: Double = 15
     private static let minRolloverFragmentDurationSeconds: Double = 8.0
     private static let minRolloverFragmentSizeBytes = 256 * 1024
     private static let maxAudioLeadSeconds: Double = 0.75
+    private static let maxConsecutiveAudioDeferrals = 3
     private static let activeRecordingTransientFailureWindowSeconds: TimeInterval = 25
     private static let activeRecordingTransientFailureThreshold: Int = 6
 
@@ -1055,6 +1183,11 @@ actor Channel {
     private var consecutiveUnobservedFragmentTimings: Int = 0
     private var pendingTimestampDiscontinuity: Bool = false
     private var pendingSkippedMediaSeconds: Double = 0
+    // Video segments skipped as gaps leave a hole in the video timeline. The matching audio
+    // must be dropped too, or audio runs behind video for the rest of the file.
+    private var audioDropBudgetSeconds: Double = 0
+    private var skippedVideoSecondsInFile: Double = 0
+    private var droppedAudioSecondsInFile: Double = 0
     private var sessionStartedAt: Date? // tracks session start for session duration limits
     private var lastPreviewFailureLogAt: Date = Date.distantPast
     private var cloudflareBlockCount: Int = 0
@@ -1071,6 +1204,8 @@ actor Channel {
     private var activeRecordingTransientFailureCount: Int = 0
     private var activeRecordingTransientFailureStartedAt: Date?
     private var isNoPersonLikely: Bool = false
+    private var noPersonSince: Date?
+    private var lastRawPersonDetection: Bool?
     private var noPersonStreakSeconds: TimeInterval = 0
     private var noPersonCarryExpiryAt: Date?
     private var noPersonEvidenceExpiryAt: Date?
@@ -1250,6 +1385,12 @@ actor Channel {
             monitoringTask = Task {
                 await monitor()
             }
+        } else if !config.isAutoRecordEnabled {
+            // Stop the monitor so it can't keep marking the channel offline with auto-record off
+            let wasOnline = isOnline
+            pausedOnlineStickyUntil = wasOnline ? Date().addingTimeInterval(Self.pausedOnlineStickyDuration) : nil
+            monitoringTask?.cancel()
+            monitoringTask = nil
         }
     }
     
@@ -2630,7 +2771,9 @@ actor Channel {
             } catch let error as ChaturbateError {
                 switch error {
                 case .privateStream, .channelOffline:
-                    throw error
+                    // Short private/offline reports are often failed requests; keep the file open unless it persists.
+                    playlist = try await awaitReturnFromPrivateOrOffline(after: error)
+                    continue
                 default:
                     addLog("Playlist fetch failed (\(error.localizedDescription)); retrying in place")
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -2696,7 +2839,7 @@ actor Channel {
                             continue
                         }
                         addLog("⚠️ Segment #\(seq) unavailable from CDN (\(error.localizedDescription)); skipping to maintain recording continuity")
-                        pendingSkippedMediaSeconds += segment.duration
+                        recordSkippedVideoSegment(duration: segment.duration)
                         continue
                     }
                     // Check if this is a cache expiration error
@@ -2714,25 +2857,53 @@ actor Channel {
                         }
                         // Segment is unrecoverable; skip it and record the gap so its timeline jump is not treated as a discontinuity.
                         addLog("⚠️ Segment #\(seq) expired from CDN cache; skipping to maintain recording continuity")
-                        pendingSkippedMediaSeconds += segment.duration
+                        recordSkippedVideoSegment(duration: segment.duration)
                         continue
                     }
-                    // Other network errors should fail the recording
-                    throw error
+                    // Persistent network failures after retries skip the segment with a gap instead of
+                    // ending the session; the playlist fetch still detects real offline/private transitions.
+                    if let freshData = await refetchExpiredSegmentData(
+                        sequenceNumber: seq,
+                        playlistURL: playlist.playlistURL,
+                        httpClient: httpClient
+                    ) {
+                        addLog("Segment #\(seq) recovered from a refreshed playlist entry")
+                        try await handleSegment(data: freshData, duration: segment.duration)
+                        continue
+                    }
+                    addLog("⚠️ Segment #\(seq) failed after retries (\(error.localizedDescription)); skipping to keep the file open")
+                    recordSkippedVideoSegment(duration: segment.duration)
+                    continue
                 }
             }
 
             if let audioPlaylistURL = activeAudioPlaylistURL {
-                let audioContent = try await withRequestSlot(priority: .high) {
-                    try await httpClient.get(audioPlaylistURL)
+                // An audio playlist failure must not end the session on its own; the video
+                // playlist path owns the private/offline grace window. Skip this audio cycle instead.
+                let audioContent: String
+                do {
+                    audioContent = try await withRequestSlot(priority: .high) {
+                        try await httpClient.get(audioPlaylistURL)
+                    }
+                } catch {
+                    if Task.isCancelled || (!config.isAutoRecordEnabled && !isManualRecordingRequest) || shouldBlockRecordingThisSession {
+                        throw error
+                    }
+                    addLog("Audio playlist fetch failed (\(error.localizedDescription)); retrying next cycle without ending the file")
+                    audioContent = ""
                 }
-                try await refreshActiveAudioInitSegment(
-                    mediaPlaylistContent: audioContent,
-                    playlistURL: audioPlaylistURL,
-                    httpClient: httpClient,
-                    priority: .high
-                )
-                let audioSegments = try M3U8Parser.parseMediaPlaylist(audioContent)
+                let audioSegments: [MediaSegment]
+                if audioContent.isEmpty {
+                    audioSegments = []
+                } else {
+                    try await refreshActiveAudioInitSegment(
+                        mediaPlaylistContent: audioContent,
+                        playlistURL: audioPlaylistURL,
+                        httpClient: httpClient,
+                        priority: .high
+                    )
+                    audioSegments = try M3U8Parser.parseMediaPlaylist(audioContent)
+                }
 
                 if lastAudioSeq == -1, let latestAudioSequence = audioSegments.last?.sequenceNumber {
                     // Align startup behavior with video to avoid immediate stale-segment fetches.
@@ -2802,9 +2973,10 @@ actor Channel {
             if now.timeIntervalSince(lastSyncDiagnosticLogAt) >= 30 {
                 lastSyncDiagnosticLogAt = now
                 if activeAudioPlaylistURL != nil {
-                    let audioLead = currentAudioDuration - duration
+                    let mediaVideo = duration + skippedVideoSecondsInFile
+                    let audioLead = currentAudioDuration - mediaVideo
                     let syncStatus = audioLead > Self.maxAudioLeadSeconds ? "⚠️ DRIFT" : "✓"
-                    addLog("[sync-diag] \(syncStatus) Video: \(String(format: "%.1f", duration))s, Audio: \(String(format: "%.1f", currentAudioDuration))s, Lead: \(String(format: "%.2f", audioLead))s, Max: \(String(format: "%.2f", maxAudioLeadObserved))s, Drifts: \(audioVideoSyncDriftDetections)")
+                    addLog("[sync-diag] \(syncStatus) Video: \(String(format: "%.1f", mediaVideo))s (holes \(String(format: "%.1f", skippedVideoSecondsInFile))s), Audio: \(String(format: "%.1f", currentAudioDuration))s (dropped \(String(format: "%.1f", droppedAudioSecondsInFile))s), Lead: \(String(format: "%.2f", audioLead))s, Max: \(String(format: "%.2f", maxAudioLeadObserved))s, Drifts: \(audioVideoSyncDriftDetections)")
                 }
             }
             
@@ -2861,6 +3033,42 @@ actor Channel {
         activeAudioPlaylistURL = refreshed.audioPlaylistURL
         addLog("Channel still online and public; resuming in the same file")
         return refreshed
+    }
+
+    private func awaitReturnFromPrivateOrOffline(after error: ChaturbateError) async throws -> Playlist {
+        let deadline = Date().addingTimeInterval(Self.privateOfflineGraceSeconds)
+        addLog("⚠️ \(error.localizedDescription) reported mid-recording; keeping the file open and rechecking every \(Int(Self.privateOfflineRecheckSeconds))s for up to \(Int(Self.privateOfflineGraceSeconds / 60)) min")
+        while Date() < deadline {
+            try await Task.sleep(nanoseconds: UInt64(Self.privateOfflineRecheckSeconds * 1_000_000_000))
+            if Task.isCancelled || (!config.isAutoRecordEnabled && !isManualRecordingRequest) || shouldBlockRecordingThisSession {
+                throw error
+            }
+            do {
+                let stream = try await withRequestSlot(priority: .high) {
+                    try await client.getStream(username: config.username)
+                }
+                liveStreamURL = stream.hlsSource
+                markChannelValid()
+                isOnline = true
+                markLastOnlineNow()
+                let refreshed = try await withRequestSlot(priority: .high) {
+                    try await client.getPlaylist(
+                        hlsSource: stream.hlsSource,
+                        resolution: config.resolution,
+                        framerate: config.framerate
+                    )
+                }
+                activeAudioPlaylistURL = refreshed.audioPlaylistURL
+                addLog("Channel is back online and public; resuming in the same file")
+                return refreshed
+            } catch let cancellation as CancellationError {
+                throw cancellation
+            } catch {
+                continue
+            }
+        }
+        addLog("Channel still private or offline after \(Int(Self.privateOfflineGraceSeconds / 60)) min; ending session to split the file")
+        throw error
     }
 
     private func resolveSegmentURL(_ uri: String, playlistURL: String) -> String {
@@ -3257,6 +3465,12 @@ actor Channel {
         }
     }
 
+    private func recordSkippedVideoSegment(duration: Double) {
+        pendingSkippedMediaSeconds += duration
+        skippedVideoSecondsInFile += duration
+        audioDropBudgetSeconds += duration
+    }
+
     private func handleAudioSegment(data: Data, duration: Double) async throws -> Bool {
         guard activeAudioPlaylistURL != nil else {
             return false
@@ -3268,30 +3482,38 @@ actor Channel {
             return false
         }
 
-        // Avoid muxing audio that runs ahead of the currently written video.
-        // If audio is too far ahead, defer this segment and retry next cycle.
+        // The video timeline has a hole where segments were skipped. Drop the audio that covers the
+        // same media time so audio stays aligned with the video that follows the hole.
+        if audioDropBudgetSeconds > 0 {
+            audioDropBudgetSeconds = max(0, audioDropBudgetSeconds - duration)
+            currentAudioDuration += duration
+            droppedAudioSecondsInFile += duration
+            return true
+        }
+
+        // Compare against the media timeline (written video plus skipped holes), not just written video.
+        let mediaVideoDuration = self.duration + skippedVideoSecondsInFile
         let projectedAudioDuration = currentAudioDuration + duration
-        let videoWithLeadThreshold = self.duration + Self.maxAudioLeadSeconds
-        let audioLead = projectedAudioDuration - self.duration
+        let videoWithLeadThreshold = mediaVideoDuration + Self.maxAudioLeadSeconds
+        let audioLead = projectedAudioDuration - mediaVideoDuration
         
         if audioLead > maxAudioLeadObserved {
             maxAudioLeadObserved = audioLead
         }
         
+        // A short lead is normal: the audio playlist can list a segment before the video playlist does.
+        // Defer only briefly so video can catch up. A lead that persists past the cap is real drift,
+        // so it is logged once and audio is written through rather than stalling the recording.
         if projectedAudioDuration > videoWithLeadThreshold {
-            audioVideoSyncSkippedSegments += 1
-            if audioVideoSyncSkippedSegments == 1 {
-                audioVideoSyncDriftDetections += 1
-                addLog("[AUDIO-SYNC-DRIFT] Audio lead \(String(format: "%.2f", audioLead))s exceeds threshold (\(Self.maxAudioLeadSeconds)s); deferring audio segment for sync correction")
+            if audioVideoSyncSkippedSegments < Self.maxConsecutiveAudioDeferrals {
+                audioVideoSyncSkippedSegments += 1
+                if audioVideoSyncSkippedSegments == Self.maxConsecutiveAudioDeferrals {
+                    audioVideoSyncDriftDetections += 1
+                    addLog("[AUDIO-SYNC-DRIFT] Audio lead \(String(format: "%.2f", audioLead))s persisted for \(Self.maxConsecutiveAudioDeferrals) cycles; writing audio through")
+                }
+                return false
             }
-            return false
-        }
-        
-        // Reset drift counter when audio is back in sync
-        if audioVideoSyncSkippedSegments > 0 && audioLead <= (Self.maxAudioLeadSeconds * 0.5) {
-            if audioVideoSyncSkippedSegments > 1 {
-                addLog("✓ Audio sync recovered after deferring \(audioVideoSyncSkippedSegments) segments")
-            }
+        } else if audioVideoSyncSkippedSegments > 0 {
             audioVideoSyncSkippedSegments = 0
         }
 
@@ -3708,6 +3930,9 @@ actor Channel {
             currentAudioWorkingFilename = nil
             currentAudioFilesize = 0
             currentAudioDuration = 0
+            audioDropBudgetSeconds = 0
+            skippedVideoSecondsInFile = 0
+            droppedAudioSecondsInFile = 0
             currentRecordingTimingSuspect = false
             currentRecordingTimingIssueReasons.removeAll(keepingCapacity: false)
             pendingFilenameBase = nil
@@ -4593,6 +4818,7 @@ actor Channel {
         lastBreakLumaFrame = nil
         latestPersonDetected = nil
         lastPersonSeenAt = nil
+        noPersonSince = nil
         isNoPersonLikely = false
         noPersonStreakSeconds = 0
         noPersonCarryExpiryAt = nil
@@ -4683,44 +4909,26 @@ actor Channel {
     }
 
     private func shouldDelayStartForNoPerson(hlsSource: String) async -> Bool {
-        var misses = 0
-        let sampleCount = max(Self.recordingStartNoPersonRequiredMisses, Self.recordingStartNoPersonSamples)
-        let requiredMisses = max(1, min(sampleCount, Self.recordingStartNoPersonRequiredMisses))
+        let sampleCount = Self.recordingStartNoPersonSamples
         let sampleDelaySeconds = 2.0
 
         for index in 0..<sampleCount {
             do {
                 // Force each preflight iteration to run a fresh analysis pass.
                 lastBreakAnalysisAt = nil
-                let checkResult = try await runPreflightFrameAnalysis(
+                lastRawPersonDetection = nil
+                _ = try await runPreflightFrameAnalysis(
                     hlsSource: hlsSource,
                     purpose: "start_gate_\(index)",
                     analyzeForBreak: true
                 )
 
-                // Only block recording if break conditions are met (no person AND no motion).
-                // If there's motion or person detected, allow recording to start.
-                if checkResult.breakDetected {
-                    return true
-                }
-
-                // No break detected means either person is present OR there's motion.
-                // This is acceptable for starting recording - only require consistent break conditions.
-                misses += 1
-                if misses >= requiredMisses {
-                    // Consistent "safe" conditions across multiple samples - allow recording
+                // Only start once a person is positively seen. Motion or unverifiable frames do not count.
+                if lastRawPersonDetection == true {
                     return false
                 }
             } catch {
-                // Treat transient preflight errors conservatively: count as unable-to-verify rather than
-                // failing open and bypassing the check entirely. This prevents false starts due to
-                // transient errors or other preflight problems.
-                addLog("Start gate preflight error (sample \(index): \(error.localizedDescription)); treating as unable-to-analyze")
-                misses += 1
-                if misses >= requiredMisses {
-                    // Assume safe conditions if we can't verify - allow recording to proceed
-                    return false
-                }
+                addLog("Start gate preflight error (sample \(index): \(error.localizedDescription)); no person verified")
             }
 
             if index < sampleCount - 1 {
@@ -4728,7 +4936,8 @@ actor Channel {
             }
         }
 
-        return false
+        addLog("Start gate: no person detected in \(sampleCount) samples; waiting for a person before starting")
+        return true
     }
 
     private func runPreflightFrameAnalysis(
@@ -4805,6 +5014,7 @@ actor Channel {
         noPersonEvidenceExpiryAt = nil
         noPersonNoMotionStreakSeconds = 0
         noPersonStreakSeconds = 0
+        noPersonSince = nil
         isNoPersonLikely = false
         noPersonCarryExpiryAt = nil
         pendingBreakOfflineReason = nil
@@ -4872,6 +5082,7 @@ actor Channel {
         lastBreakLumaFrame = currentLuma
 
         let hasPerson = detectHumanPresence(in: frameImage)
+        lastRawPersonDetection = hasPerson
         if hasPerson {
             latestPersonDetected = true
             lastPersonSeenAt = now
@@ -4883,6 +5094,15 @@ actor Channel {
             latestPersonDetected = false
         }
         let effectivePersonDetected = latestPersonDetected ?? hasPerson
+        if !effectivePersonDetected {
+            if noPersonSince == nil {
+                noPersonSince = now
+                addLog("No person detected in stream; no-person timer started")
+            }
+        } else if let since = noPersonSince {
+            addLog("Person detected again after \(Int(now.timeIntervalSince(since)))s without a person")
+            noPersonSince = nil
+        }
         let isStaticFrame = (motionScore ?? 1.0) <= Self.breakStaticMotionThreshold
         let isLowMotion = (motionScore ?? 1.0) <= Self.breakLowMotionThreshold
 

@@ -9,6 +9,7 @@ private enum DetailTab: String {
     case channel
     case recordings
     case recording
+    case tasks
 }
 
 enum ChannelStatusFilter: String, CaseIterable, Identifiable {
@@ -147,6 +148,7 @@ struct ContentView: View {
                     Text("Channel").tag(DetailTab.channel)
                     Text("Recordings").tag(DetailTab.recordings)
                     Text("Recording").tag(DetailTab.recording)
+                    Text("Tasks").tag(DetailTab.tasks)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
@@ -265,6 +267,8 @@ struct ContentView: View {
                     selectedDetailTab = .channel
                 }
             )
+        } else if selectedDetailTab == .tasks {
+            MaintenanceTasksView()
         } else if selectedDetailTab == .recordings {
             RecordingsLibraryView(
                 manager: manager,
@@ -282,6 +286,9 @@ struct ContentView: View {
                     recordingNavigationPaths = navigationPaths
                     lastNonRecordingDetailTab = .recordings
                     selectedDetailTab = .recording
+                },
+                onOpenTasks: {
+                    selectedDetailTab = .tasks
                 }
             )
         } else if selectedDetailTab == .recording,
@@ -304,6 +311,9 @@ struct ContentView: View {
                     if let channelUsername {
                         selectedChannel = channelUsername
                     }
+                },
+                onOpenTasks: {
+                    selectedDetailTab = .tasks
                 },
                 onMoveToTrash: { deletedPath in
                     recordingNavigationPaths.removeAll { $0 == deletedPath }
@@ -961,6 +971,101 @@ enum RecordingSortOption: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private struct SplitGroupsSheet: View {
+    @ObservedObject var manager: ChannelManager
+    let onCombine: (SplitRecordingGroup) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var groups: [SplitRecordingGroup] = []
+    @State private var isLoading = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Combine Split Recordings")
+                    .font(.headline)
+                Spacer()
+                Button("Refresh") {
+                    Task { await load() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isLoading)
+            }
+
+            if isLoading {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if groups.isEmpty {
+                Text("No split recordings with combinable files.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(groups) { group in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(group.channelUsername)
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text(ByteCountFormatter.string(fromByteCount: group.totalSizeBytes, countStyle: .file))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let started = group.members.first?.startedAt {
+                            Text(started.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(memberSummary(for: group))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack {
+                            Spacer()
+                            Button("Combine") {
+                                Task {
+                                    // Re-read the group so the combine list reflects files finalized since the sheet loaded.
+                                    let fresh = await manager.getSplitRecordingGroups().first { $0.id == group.id }
+                                    guard let fresh else {
+                                        await load()
+                                        return
+                                    }
+                                    onCombine(fresh)
+                                    dismiss()
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Close") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 520, height: 420)
+        .task { await load() }
+    }
+
+    private func memberSummary(for group: SplitRecordingGroup) -> String {
+        let base = "\(group.members.count) files"
+        guard group.missingCount > 0 else { return base }
+        return "\(base) · \(group.missingCount) deleted, moved, or still recording (excluded)"
+    }
+
+    private func load() async {
+        isLoading = true
+        groups = await manager.getSplitRecordingGroups()
+        isLoading = false
+    }
+}
+
 private struct RecordingLibraryItem: Identifiable {
     let path: String
     let filename: String
@@ -1263,10 +1368,12 @@ private struct RecordingThumbnailView: View {
                 .fill(Color(NSColor.controlBackgroundColor).opacity(0.45))
 
             if let thumbnailImage {
-                Image(nsImage: thumbnailImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Color.clear
+                    .overlay {
+                        Image(nsImage: thumbnailImage)
+                            .resizable()
+                            .scaledToFill()
+                    }
                     .clipped()
             } else if isLoading {
                 VStack(spacing: 8) {
@@ -1481,6 +1588,7 @@ struct RecordingsLibraryView: View {
     @Binding var sortOption: RecordingSortOption
     @Binding var currentPage: Int
     var onOpenRecording: ((String, String, [String]) -> Void)? = nil
+    var onOpenTasks: (() -> Void)? = nil
 
     private static let thumbnailCardMinimumWidth: CGFloat = 260
     private static let thumbnailCardSpacing: CGFloat = 14
@@ -1511,12 +1619,11 @@ struct RecordingsLibraryView: View {
     @State private var isLoadingRecordings = true
     @State private var isCombineMode = false
     @State private var isCombineSheetPresented = false
-    @State private var isCombining = false
+    @State private var isSplitGroupsSheetPresented = false
+    @State private var combinePendingSplitGroupID: Int64?
     @State private var combineSelection: Set<String> = []
     @State private var combinePendingPaths: [String] = []
     @State private var combineMoveOriginals = true
-    @State private var combineProgressValue: Double = 0
-    @State private var combineProgressText: String = ""
     @State private var combineError: String?
 
     private let gridColumns = [GridItem(.adaptive(minimum: Self.thumbnailCardMinimumWidth), spacing: Self.thumbnailCardSpacing)]
@@ -1535,7 +1642,7 @@ struct RecordingsLibraryView: View {
 
             VStack(spacing: 0) {
                 VStack(spacing: 8) {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    FlowLayout(horizontalSpacing: 10, verticalSpacing: 8) {
                         TextField("Filter by filename or channel", text: $searchText)
                             .textFieldStyle(.roundedBorder)
                             .frame(minWidth: 240, idealWidth: 420, maxWidth: 560)
@@ -1595,69 +1702,10 @@ struct RecordingsLibraryView: View {
                             .controlSize(.small)
                         }
 
-                        Button {
-                            refreshRecordings(rescanFromDisk: true)
-                        } label: {
-                            Label("Refresh", systemImage: "arrow.clockwise")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        if isCombineMode {
-                            Button {
-                                combineSelected()
-                            } label: {
-                                Label("Combine Selected", systemImage: "rectangle.stack.badge.plus")
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(isCombining || combineSelection.count < 2)
-
-                            Button {
-                                combineSelection.removeAll()
-                                isCombineMode = false
-                            } label: {
-                                Label("Clear", systemImage: "xmark")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        } else {
-                            Button {
-                                isCombineMode = true
-                            } label: {
-                                Label("Combine", systemImage: "rectangle.stack.badge.plus")
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-
-                        Button {
-                            manager.startRepairForFlaggedRecordings()
-                        } label: {
-                            Label(manager.isRepairingFlaggedRecordings ? "Repairing..." : "Repair Flagged", systemImage: "wrench.and.screwdriver")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(manager.isRepairingFlaggedRecordings || manager.recordingRepairSummary.needsRemux == 0)
-
-                        Button {
-                            searchText = ""
-                            selectedChannelFilter = "All Channels"
-                            isDateFilterEnabled = false
-                            selectedDateFilter = Date()
-                            repairFilter = .all
-                            sortOption = .newest
-                            currentPage = 0
-                        } label: {
-                            Label("Clear Filters", systemImage: "xmark.circle")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Spacer(minLength: 0)
                     }
+                    .controlSize(.small)
 
-                    HStack(spacing: 8) {
+                    FlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                         ForEach(visibleRepairFilters(for: counts), id: \.label) { filter in
                             filterChip(filter, count: counts.count(for: filter))
                         }
@@ -1682,8 +1730,70 @@ struct RecordingsLibraryView: View {
                         Text("Size: \(formatByteCount(visibleBytes))")
                             .font(.caption)
                             .foregroundColor(.secondary)
-                        Spacer(minLength: 0)
                     }
+
+                    FlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                        Button {
+                            refreshRecordings(rescanFromDisk: true)
+                        } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise").frame(height: 22)
+                        }
+                        .buttonStyle(.bordered)
+
+                        if isCombineMode {
+                            Button {
+                                combineSelected()
+                            } label: {
+                                Label("Combine Selected", systemImage: "rectangle.stack.badge.plus").frame(height: 22)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(combineSelection.count < 2)
+
+                            Button {
+                                combineSelection.removeAll()
+                                isCombineMode = false
+                            } label: {
+                                Label("Clear", systemImage: "xmark").frame(height: 22)
+                            }
+                            .buttonStyle(.bordered)
+                        } else {
+                            Button {
+                                isCombineMode = true
+                            } label: {
+                                Label("Combine", systemImage: "rectangle.stack.badge.plus").frame(height: 22)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        Button {
+                            isSplitGroupsSheetPresented = true
+                        } label: {
+                            Label("Combine Splits", systemImage: "arrow.triangle.merge").frame(height: 22)
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            manager.startRepairForFlaggedRecordings()
+                        } label: {
+                            Label(manager.isRepairingFlaggedRecordings ? "Repairing..." : "Repair Flagged", systemImage: "wrench.and.screwdriver").frame(height: 22)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(manager.isRepairingFlaggedRecordings || manager.recordingRepairSummary.needsRemux == 0)
+
+                        Button {
+                            searchText = ""
+                            selectedChannelFilter = "All Channels"
+                            isDateFilterEnabled = false
+                            selectedDateFilter = Date()
+                            repairFilter = .all
+                            sortOption = .newest
+                            currentPage = 0
+                        } label: {
+                            Label("Clear Filters", systemImage: "xmark.circle").frame(height: 22)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .controlSize(.small)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
@@ -1771,6 +1881,7 @@ struct RecordingsLibraryView: View {
                                 }
                             }
                             .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
 
                         if pages > 1 {
@@ -1828,6 +1939,11 @@ struct RecordingsLibraryView: View {
         }
         .sheet(isPresented: $isCombineSheetPresented) {
             combineConfirmationSheet
+        }
+        .sheet(isPresented: $isSplitGroupsSheetPresented) {
+            SplitGroupsSheet(manager: manager) { group in
+                startCombineForSplitGroup(group)
+            }
         }
         .onChange(of: repairFilter) { _, _ in
             currentPage = 0
@@ -1888,11 +2004,23 @@ struct RecordingsLibraryView: View {
         }
 
         combinePendingPaths = selectedPaths
+        combinePendingSplitGroupID = nil
         combineMoveOriginals = true
-        combineProgressValue = 0
-        combineProgressText = ""
         combineError = nil
         isCombineSheetPresented = true
+    }
+
+    private func startCombineForSplitGroup(_ group: SplitRecordingGroup) {
+        combineSelection.removeAll()
+        combinePendingPaths = group.paths
+        combinePendingSplitGroupID = group.id
+        combineMoveOriginals = true
+        combineError = nil
+        Task {
+            // Wait for the split groups sheet to finish dismissing before presenting the combine sheet.
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            isCombineSheetPresented = true
+        }
     }
 
     private func orderedCombinePaths(_ paths: [String]) -> [String] {
@@ -1914,10 +2042,13 @@ struct RecordingsLibraryView: View {
         let paths = combinePendingPaths
         guard paths.count >= 2 else { return }
 
-        isCombining = true
-        combineProgressValue = 0
-        combineProgressText = "Preparing metadata..."
         combineError = nil
+        let moveOriginals = combineMoveOriginals
+        isCombineSheetPresented = false
+        isCombineMode = false
+        combineSelection.removeAll()
+        combinePendingPaths.removeAll()
+        onOpenTasks?()
 
         Task {
             do {
@@ -1925,25 +2056,20 @@ struct RecordingsLibraryView: View {
                     paths: paths,
                     outputPath: nil,
                     keepOriginals: true,
-                    moveOriginalsToTrash: combineMoveOriginals,
-                    progress: { value, message in
-                        Task { @MainActor in
-                            combineProgressValue = value
-                            combineProgressText = message
-                        }
-                    }
+                    moveOriginalsToTrash: moveOriginals
                 )
                 await MainActor.run {
-                    isCombineMode = false
-                    isCombining = false
                     combineSelection.removeAll()
                     combinePendingPaths.removeAll()
                     isCombineSheetPresented = false
                     loadAllRecordingsFromDatabase()
                 }
+                if let groupID = combinePendingSplitGroupID {
+                    await manager.clearSplitGroup(groupID: groupID)
+                    await MainActor.run { combinePendingSplitGroupID = nil }
+                }
             } catch {
                 await MainActor.run {
-                    isCombining = false
                     combineError = error.localizedDescription
                     isCombineMode = false
                     combinePendingPaths.removeAll()
@@ -1962,14 +2088,11 @@ struct RecordingsLibraryView: View {
                     .font(.headline)
                 Spacer()
                 Button("Cancel") {
-                    if !isCombining {
-                        isCombineSheetPresented = false
-                        combineSelection.removeAll()
-                        isCombineMode = false
-                    }
+                    isCombineSheetPresented = false
+                    combineSelection.removeAll()
+                    isCombineMode = false
                 }
                 .buttonStyle(.bordered)
-                .disabled(isCombining)
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -1990,17 +2113,7 @@ struct RecordingsLibraryView: View {
                 }
             }
 
-            if isCombining {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(combineProgressText.isEmpty ? "Processing..." : combineProgressText)
-                        .font(.caption)
-                    ProgressView(value: combineProgressValue, total: 1.0)
-                    Text("\(Int(round(combineProgressValue * 100)))%")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
                     ForEach(combinePendingPaths, id: \.self) { path in
                         HStack(alignment: .center, spacing: 8) {
                             Image(systemName: "film.fill")
@@ -2017,7 +2130,6 @@ struct RecordingsLibraryView: View {
                         }
                     }
                 }
-            }
 
             Toggle("Move original videos to Trash after combining", isOn: $combineMoveOriginals)
                 .font(.caption)
@@ -2034,7 +2146,7 @@ struct RecordingsLibraryView: View {
                     executeCombineFromSheet()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isCombining || combinePendingPaths.count < 2)
+                .disabled(combinePendingPaths.count < 2)
             }
         }
         .frame(width: 500)
@@ -2678,7 +2790,7 @@ struct RecordingsLibraryView: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 4)
+            .frame(height: 22)
             .background(repairFilter == filter ? filter.tint.opacity(0.25) : filter.tint.opacity(0.12))
             .foregroundColor(filter.tint)
             .clipShape(Capsule())
@@ -2792,22 +2904,19 @@ private struct RecordingLibraryCardView: View {
                 Spacer(minLength: 0)
             }
 
-            HStack(spacing: 10) {
+            FlowLayout(horizontalSpacing: 10, verticalSpacing: 4) {
                 Label(formatModifiedDate(item.modifiedAt), systemImage: "calendar")
                 Label(formatSize(item.sizeBytes), systemImage: "doc")
-                Spacer(minLength: 0)
             }
             .font(.caption)
             .foregroundColor(.secondary)
             .lineLimit(1)
 
-            HStack(spacing: 0) {
+            FlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                 if hasDurationMismatch {
                     badge(label: "Duration Mismatch", tint: .red)
-                    Spacer(minLength: 6)
                 }
                 repairBadge
-                Spacer(minLength: 0)
                 if case .failed = repairState {
                     Button("Retry Repair") { onRetryRepair?() }
                         .controlSize(.small)
@@ -2815,6 +2924,7 @@ private struct RecordingLibraryCardView: View {
             }
         }
         .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color(NSColor.windowBackgroundColor))
@@ -2824,6 +2934,7 @@ private struct RecordingLibraryCardView: View {
                 .stroke(Color(NSColor.separatorColor).opacity(0.28), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.06), radius: 2, x: 0, y: 1)
+        .clipped()
     }
 
     private func formatModifiedDate(_ date: Date) -> String {
@@ -3257,9 +3368,25 @@ struct ActivitySidebarView: View {
     @State private var slotColumnCount: Int = 1
     @State private var showingCombinedLog = true
     @State private var showingManualQueuePlanner = false
-    
+
+    private static var buildLabel: String {
+        AppBuildInfo.label
+    }
+
     var body: some View {
         VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("ChaturbateDVR")
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                Text(Self.buildLabel)
+                    .font(.caption.monospaced())
+                    .foregroundColor(.secondary)
+                    .textSelection(.enabled)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            Divider()
             if !manager.backgroundWorkerWarnings.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
@@ -4787,7 +4914,7 @@ private struct ChannelLivePreviewView: View {
 
                     Image(nsImage: nsImage)
                         .resizable()
-                        .scaledToFill()
+                        .scaledToFit()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .saturation(isOnline ? 1.0 : 0.0)
                         .opacity(isOnline ? 1.0 : 0.45)
@@ -4844,7 +4971,8 @@ private struct ChannelLivePreviewView: View {
                 let width = nsImage.size.width
                 let height = nsImage.size.height
                 if width > 0 && height > 0 {
-                    videoAspectRatio = width / height
+                    // Never let a portrait thumbnail make the preview tall; letterbox it instead.
+                    videoAspectRatio = max(width / height, 16 / 9)
                 } else {
                     videoAspectRatio = 16 / 9  // Fallback to default
                 }
@@ -5037,6 +5165,7 @@ struct RecordingDetailView: View {
     let onBack: () -> Void
     let onOpenChannel: (String) -> Void
     let onSelectRecording: (String, String?) -> Void
+    let onOpenTasks: () -> Void
     var onMoveToTrash: ((String) -> Void)? = nil
 
     @State private var detail: RecordingLedgerDetail?
@@ -5058,15 +5187,11 @@ struct RecordingDetailView: View {
     @State private var trimStartSecondsText = ""
     @State private var trimEndSecondsText = ""
     @State private var trimErrorMessage: String?
-    @State private var isTrimming = false
     @State private var trimSaveAsNewFile = false
     @State private var trimPreviewPositionSeconds: Double = 0
     @State private var trimPreviewDurationSeconds: Double = 0
     @State private var trimPreviewTimer: Timer?
     @State private var activeTrimTrackInteraction: TrimTrackInteraction?
-    @State private var isRemuxing = false
-    @State private var remuxStartedAt: Date?
-    @State private var remuxFileName = ""
     @State private var remuxErrorMessage: String?
     @State private var showingRemuxError = false
 
@@ -5160,34 +5285,6 @@ struct RecordingDetailView: View {
         } message: {
             Text(remuxErrorMessage ?? "Unknown error during remux")
         }
-        .sheet(isPresented: $isRemuxing) {
-            remuxProgressSheet
-                .interactiveDismissDisabled()
-        }
-    }
-
-    private var remuxProgressSheet: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Repairing Audio Sync")
-                .font(.headline)
-            Text(remuxFileName)
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-
-            ProgressView()
-                .progressViewStyle(.linear)
-
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let elapsed = remuxStartedAt.map { context.date.timeIntervalSince($0) } ?? 0
-                Text("Elapsed: \(formatTrimSeconds(elapsed)) · Re-encoding with corrected timestamps. Please keep the app open.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-        }
-        .padding(24)
-        .frame(width: 420)
     }
 
     @ViewBuilder
@@ -5348,7 +5445,7 @@ struct RecordingDetailView: View {
                     Label("Split", systemImage: "scissors")
                 }
                 .buttonStyle(.bordered)
-                .disabled(!canTrim(detail) || isTrimming)
+                .disabled(!canTrim(detail))
 
                 Button {
                     prepareTrimForm(detail, mode: .trim)
@@ -5356,7 +5453,7 @@ struct RecordingDetailView: View {
                     Label(isTrimEditorActive ? "Done Editing" : "Trim", systemImage: isTrimEditorActive ? "checkmark.circle" : "scissors")
                 }
                 .buttonStyle(.bordered)
-                .disabled(!canTrim(detail) || isTrimming)
+                .disabled(!canTrim(detail))
 
                 Button {
                     startRemuxWithAudioSyncCorrection(detail)
@@ -5364,7 +5461,7 @@ struct RecordingDetailView: View {
                     Label("Repair", systemImage: "waveform.badge.exclamationmark")
                 }
                 .buttonStyle(.bordered)
-                .disabled(isRemuxing || !detail.fileExists)
+                .disabled(!detail.fileExists)
 
                 Button(role: .destructive) {
                     moveRecordingToTrash(detail)
@@ -6112,31 +6209,19 @@ struct RecordingDetailView: View {
 
             HStack {
                 Button("Cancel Editing") {
-                    if !isTrimming {
-                        isTrimEditorActive = false
-                    }
+                    isTrimEditorActive = false
                 }
-                .disabled(isTrimming)
 
                 Spacer(minLength: 0)
 
                 Button {
                     applyTrim()
                 } label: {
-                    if isTrimming {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text(activeEditMode == .split ? "Splitting..." : "Trimming...")
-                        }
-                    } else {
-                        Text(activeEditMode == .split
-                            ? (trimSaveAsNewFile ? "Split & Save As New" : "Split & Keep Original")
-                            : (trimSaveAsNewFile ? "Trim & Save As New" : "Trim & Replace"))
-                    }
+                    Text(activeEditMode == .split
+                        ? (trimSaveAsNewFile ? "Split & Save As New" : "Split & Keep Original")
+                        : (trimSaveAsNewFile ? "Trim & Save As New" : "Trim & Replace"))
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isTrimming)
             }
         }
         .padding(12)
@@ -6412,7 +6497,8 @@ struct RecordingDetailView: View {
         }
 
         trimErrorMessage = nil
-        isTrimming = true
+        isTrimEditorActive = false
+        onOpenTasks()
 
         Task {
             do {
@@ -6433,10 +6519,6 @@ struct RecordingDetailView: View {
                     )
                 }
 
-                await MainActor.run {
-                    isTrimming = false
-                    isTrimEditorActive = false
-                }
                 if trimSaveAsNewFile {
                     await MainActor.run {
                         onSelectRecording(outputPath, detail.channelUsername)
@@ -6445,10 +6527,7 @@ struct RecordingDetailView: View {
                     await loadRecordingDetail()
                 }
             } catch {
-                await MainActor.run {
-                    isTrimming = false
-                    trimErrorMessage = error.localizedDescription
-                }
+                // Failures are recorded in the Tasks view.
             }
         }
     }
@@ -6506,10 +6585,8 @@ struct RecordingDetailView: View {
             return
         }
 
-        remuxFileName = URL(fileURLWithPath: detail.path).lastPathComponent
-        remuxStartedAt = Date()
-        isRemuxing = true
         let fileURL = URL(fileURLWithPath: detail.path)
+        onOpenTasks()
 
         Task {
             do {
@@ -6517,19 +6594,10 @@ struct RecordingDetailView: View {
                     username: detail.channelUsername,
                     fileURL: fileURL
                 )
-                await MainActor.run {
-                    isRemuxing = false
-                    remuxStartedAt = nil
-                }
                 // Reload the current detail to reflect changes
                 await loadRecordingDetail()
             } catch {
-                await MainActor.run {
-                    isRemuxing = false
-                    remuxStartedAt = nil
-                    remuxErrorMessage = "Remux with audio sync correction failed: \(error.localizedDescription)"
-                    showingRemuxError = true
-                }
+                // Failures are recorded in the Tasks view.
             }
         }
     }
