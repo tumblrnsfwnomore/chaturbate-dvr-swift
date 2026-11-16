@@ -253,12 +253,15 @@ private actor MP4Finalizer {
 
     func repair(path: String, channel: String) async -> RepairOutcome {
         let canonicalPath = ChannelManager.canonicalRecordingPath(path)
-        guard inFlightPaths.insert(canonicalPath).inserted else {
-            return .skipped("repair already in progress")
+        while inFlightPaths.contains(canonicalPath) {
+            await waitUntilIdle()
         }
+        guard inFlightPaths.insert(canonicalPath).inserted else { return .skipped("repair already in progress") }
 
         defer {
             inFlightPaths.remove(canonicalPath)
+            startNextJobsIfPossible()
+            resumeIdleWaitersIfNeeded()
         }
 
         let retry: @Sendable () -> Void = {
@@ -301,7 +304,7 @@ private actor MP4Finalizer {
     private static let maxAutomaticAttempts = MaintenanceTaskCenter.maxAttempts
 
     private static func isRetryableFailure(_ reason: String) -> Bool {
-        reason != "source file missing" && reason != "repair already in progress"
+        reason != "source file missing"
     }
 
     /// Runs `attempt` with automatic retries for transient failures and reports each step to `MaintenanceTaskCenter`.
@@ -340,7 +343,7 @@ private actor MP4Finalizer {
         switch outcome {
         case .succeeded:
             taskOutcome = .succeeded
-        case .skipped(let reason) where reason == "source file missing" || reason == "repair already in progress":
+        case .skipped(let reason) where reason == "source file missing":
             taskOutcome = .skipped(reason)
         case .skipped(let reason):
             taskOutcome = .failed(reason)
@@ -980,7 +983,7 @@ private actor MP4Finalizer {
         activelyProcessingPaths.removeAll(keepingCapacity: true)
         activeJobs.removeAll(keepingCapacity: true)
         inFlightPaths.removeAll(keepingCapacity: true)
-        idleWaiters.removeAll(keepingCapacity: true)
+        resumeIdleWaitersIfNeeded()
         MaintenanceTaskCenter.post { $0.cancelActive(reason: "Cancelled") }
     }
 
@@ -1031,13 +1034,15 @@ private actor MP4Finalizer {
         activeTasks.removeValue(forKey: sourcePath)
         inFlightPaths.remove(sourcePath)
         startNextJobsIfPossible()
+        resumeIdleWaitersIfNeeded()
+    }
 
-        if inFlightPaths.isEmpty, !idleWaiters.isEmpty {
-            let waiters = idleWaiters
-            idleWaiters.removeAll(keepingCapacity: false)
-            for waiter in waiters {
-                waiter.resume(returning: ())
-            }
+    private func resumeIdleWaitersIfNeeded() {
+        guard inFlightPaths.isEmpty, !idleWaiters.isEmpty else { return }
+        let waiters = idleWaiters
+        idleWaiters.removeAll(keepingCapacity: false)
+        for waiter in waiters {
+            waiter.resume(returning: ())
         }
     }
 }

@@ -1116,9 +1116,10 @@ class ChannelManager: ObservableObject {
             setRecordingRepairState(.needsRemux, for: path)
         }
         let recordingLedger = self.recordingLedger
-        Task {
+        Task { [weak self] in
             await recordingLedger.requeueInvalidForRepair(filePath: path)
             await FileLogger.shared.log("[manager] manually retrying failed repair for \(URL(fileURLWithPath: path).lastPathComponent)")
+            self?.startRepairForFlaggedRecordings()
         }
     }
 
@@ -1523,6 +1524,7 @@ class ChannelManager: ObservableObject {
         recordingRepairRunTask = nil
         isRepairingFlaggedRecordings = false
         updateRecordingRepairSummary()
+        startRepairForFlaggedRecordings()
     }
 
     private func updateRecordingRepairSummary() {
