@@ -183,6 +183,8 @@ struct ChannelInfo: Identifiable {
     var streamedAt: String?
     var lastOnlineAt: String?
     var lastOnlineAtUnix: Int64?
+    var onlineSinceAt: String?
+    var onlineSinceAtUnix: Int64?
     var recordings: [String]
     var recordingsDirectory: String
     var maxDuration: String
@@ -285,6 +287,8 @@ struct AppConfig: Codable {
     var sleepTimerMinutes: Int = 60
     var sleepTimerEndsAt: Int64? = nil
     var logRetentionDays: Int = 30
+    // Opt-in: record each session with one ffmpeg process (-copyts) instead of segment-by-segment writes
+    var singlePassRecordingEnabled: Bool = false
     
     // Custom decoding to handle missing selectedBrowser from old configs
     init(from decoder: Decoder) throws {
@@ -317,6 +321,7 @@ struct AppConfig: Codable {
         sleepTimerMinutes = try container.decodeIfPresent(Int.self, forKey: .sleepTimerMinutes) ?? 60
         sleepTimerEndsAt = try container.decodeIfPresent(Int64.self, forKey: .sleepTimerEndsAt)
         logRetentionDays = try container.decodeIfPresent(Int.self, forKey: .logRetentionDays) ?? 30
+        singlePassRecordingEnabled = try container.decodeIfPresent(Bool.self, forKey: .singlePassRecordingEnabled) ?? false
     }
     
     init() {
@@ -341,6 +346,7 @@ struct AppConfig: Codable {
         case sleepTimerMinutes
         case sleepTimerEndsAt
         case logRetentionDays
+        case singlePassRecordingEnabled
     }
     
     func getOutputPath() -> String {

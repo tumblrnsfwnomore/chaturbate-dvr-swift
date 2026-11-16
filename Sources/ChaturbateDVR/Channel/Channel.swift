@@ -2,6 +2,24 @@ import Foundation
 import AVFoundation
 import AppKit
 import Vision
+import Darwin
+
+struct RecordingOfflineConfirmation {
+    private var failures = 0
+
+    mutating func shouldMarkOffline(wasOnline: Bool) -> Bool {
+        guard wasOnline else {
+            reset()
+            return true
+        }
+        failures += 1
+        return failures >= 2
+    }
+
+    mutating func reset() {
+        failures = 0
+    }
+}
 
 /// Thread-safe record of files currently being written by a live recorder.
 final class LiveRecordingRegistry: @unchecked Sendable {
@@ -1155,6 +1173,7 @@ actor Channel {
     private var mediaHTTPClient: HTTPClient
     private var appConfig: AppConfig
     private var previousOnlineState: Bool = false
+    private var onlineSinceAt: Int64?
     private var lastThumbnailTime: Date = Date.distantPast
     private var lastPausedPreviewTime: Date = Date.distantPast
     private var lastWaitingPreviewTime: Date = Date.distantPast
@@ -1252,6 +1271,11 @@ actor Channel {
     private var isUsingTemporarySlot: Bool = false
     private var manualRecordingSlotID: UUID?
     private var isManualRecordingRequest: Bool = false
+    private var recordingOfflineConfirmation = RecordingOfflineConfirmation()
+    private var singlePassProcess: Process?
+    private var singlePassSidecarProcess: Process?
+    private var singlePassPreviewPath: String?
+    private var singlePassRecordLogPath: String?
     
     init(
         config: ChannelConfig,
@@ -1407,8 +1431,7 @@ actor Channel {
                     try await client.getStream(username: config.username)
                 }
                 markChannelValid()
-                isOnline = true
-                markLastOnlineNow()
+                markChannelOnlineNow()
                 liveStreamURL = stream.hlsSource
                 addLog("Manual status check: channel is online")
             } catch let cbError as ChaturbateError {
@@ -1417,11 +1440,11 @@ actor Channel {
                     markChannelInvalid()
                     addLog("Manual status check: channel is invalid (404)")
                 case .channelOffline:
-                    isOnline = false
+                    markChannelOffline()
                     liveStreamURL = nil
                     addLog("Manual status check: channel is offline")
                 case .privateStream:
-                    isOnline = false
+                    markChannelOffline()
                     liveStreamURL = nil
                     addLog("Manual status check: channel is private")
                 default:
@@ -1442,6 +1465,7 @@ actor Channel {
         }
         
         shouldBlockRecordingThisSession = true
+        isManualRecordingRequest = false
         
         // Clean up manual recording state
         if isUsingTemporarySlot {
@@ -1452,7 +1476,6 @@ actor Channel {
                 manualRecordingSlotID = nil
             }
             isUsingTemporarySlot = false
-            isManualRecordingRequest = false
         }
         
         closeCurrentFile(resetStats: false) // keep the file, just stop
@@ -1468,25 +1491,26 @@ actor Channel {
         monitoringTask?.cancel()
         monitoringTask = nil
         endWaitingForSlotMonitoring()
-        isOnline = false
+        markChannelOffline()
         closeCurrentFile(resetStats: true)
         clearRecordingPreviewState(removeTempFile: true)
         cleanupThumbnail()
         addLog("Channel deleted")
     }
 
-    func shutdownForTermination() {
+    func shutdownForTermination() async {
         pausedOnlineStickyUntil = nil
         resetBreakDetectionState()
-        monitoringTask?.cancel()
+        let task = monitoringTask
+        task?.cancel()
         monitoringTask = nil
         endWaitingForSlotMonitoring()
-        isOnline = false
+        await stopSinglePassProcesses()
+        await task?.value
+        markChannelOffline()
         closeCurrentFile(resetStats: true)
         clearRecordingPreviewState(removeTempFile: true)
-        Task {
-            await Self.mp4Finalizer.cancelAll()
-        }
+        await Self.mp4Finalizer.cancelAll()
     }
 
     static func waitForMP4FinalizationToComplete() async {
@@ -1637,6 +1661,8 @@ actor Channel {
             streamedAt: streamedAt.map { formatter.string(from: $0) },
             lastOnlineAt: config.lastOnlineAt.map { formatter.string(from: Date(timeIntervalSince1970: TimeInterval($0))) },
             lastOnlineAtUnix: config.lastOnlineAt,
+            onlineSinceAt: onlineSinceAt.map { formatter.string(from: Date(timeIntervalSince1970: TimeInterval($0))) },
+            onlineSinceAtUnix: onlineSinceAt,
             recordings: config.recordingHistory,
             recordingsDirectory: recordingsDirectoryPath(),
             maxDuration: formatDuration(Double(config.maxDuration * 60)),
@@ -1681,16 +1707,22 @@ actor Channel {
     }
 
     func refreshPausedOnlineStatus(bypassRateLimit: Bool = false) async {
-        guard !config.isAutoRecordEnabled else { return }
+        guard !config.isAutoRecordEnabled, !isManualRecordingRequest, !isChecking else { return }
 
         let wasOnline = isOnline
+        isChecking = true
 
-        // Use rate limiter for normal background checks.
-        // Startup/import sweeps can bypass this for faster online detection.
+        // Startup/import sweeps can bypass the shared request pool.
         if !bypassRateLimit {
             await requestCoordinator.acquireSlot(priority: .normal)
         }
-        isChecking = true
+        if Task.isCancelled || config.isAutoRecordEnabled || isManualRecordingRequest {
+            if !bypassRateLimit {
+                await requestCoordinator.releaseSlot()
+            }
+            isChecking = false
+            return
+        }
 
         do {
             let stream = try await client.getStream(username: config.username)
@@ -1699,10 +1731,10 @@ actor Channel {
             if !bypassRateLimit {
                 await requestCoordinator.releaseSlot()
             }
+            guard !Task.isCancelled, !config.isAutoRecordEnabled, !isManualRecordingRequest else { return }
 
             markChannelValid()
-            isOnline = true
-            markLastOnlineNow()
+            markChannelOnlineNow()
 
             // Keep paused previews as low-priority, best-effort work.
             // Refreshes are heavily throttled inside the helper.
@@ -1718,6 +1750,7 @@ actor Channel {
             if !bypassRateLimit {
                 await requestCoordinator.releaseSlot()
             }
+            guard !Task.isCancelled, !config.isAutoRecordEnabled, !isManualRecordingRequest else { return }
 
             if let cbError = error as? ChaturbateError {
                 switch cbError {
@@ -1808,8 +1841,7 @@ actor Channel {
             playbackOfflineProbeFailures = 0
             liveStreamURL = stream.hlsSource
             markChannelValid()
-            isOnline = true
-            markLastOnlineNow()
+            markChannelOnlineNow()
 
             if refreshPausedThumbnail {
                 await updatePausedChannelThumbnailIfNeeded(hlsSource: stream.hlsSource)
@@ -2034,14 +2066,21 @@ actor Channel {
         addLog("Starting to record `\(config.username)`")
         
         while !Task.isCancelled {
+            if !config.isAutoRecordEnabled && !isManualRecordingRequest {
+                break
+            }
+
             // Check if this session should be blocked (user explicitly stopped recording)
-            if shouldBlockRecordingThisSession && config.isAutoRecordEnabled {
-                if !isInGlobalRecordingPauseMode {
-                    isInGlobalRecordingPauseMode = true
-                    addLog("Recording blocked this session; switching to low-volume status checks")
+            if shouldBlockRecordingThisSession {
+                if config.isAutoRecordEnabled {
+                    if !isInGlobalRecordingPauseMode {
+                        isInGlobalRecordingPauseMode = true
+                        addLog("Recording blocked this session; switching to low-volume status checks")
+                    }
+                    await runLowVolumeStatusCheckWhileRecordingPaused()
+                    continue
                 }
-                await runLowVolumeStatusCheckWhileRecordingPaused()
-                continue
+                break
             }
             
             if !appConfig.recordingEnabled && config.isAutoRecordEnabled && !isManualRecordingRequest {
@@ -2071,12 +2110,27 @@ actor Channel {
                 // Manual recording should persist across retries until explicitly stopped
                 // or the channel goes offline. Only clear it on success or offline transition.
                 
+                if shouldBlockRecordingThisSession {
+                    isChecking = false
+                    if config.isAutoRecordEnabled {
+                        continue
+                    }
+                    break
+                }
+
                 if Task.isCancelled { break }
+                if !config.isAutoRecordEnabled && !isManualRecordingRequest { break }
                 
                 var waitTime = appConfig.interval * 60 // base wait in seconds
                 
                 if error is ChaturbateError {
                     let cbError = error as! ChaturbateError
+                    switch cbError {
+                    case .channelOffline, .privateStream:
+                        break
+                    default:
+                        recordingOfflineConfirmation.reset()
+                    }
                     switch cbError {
                     case .invalidChannel:
                         markChannelInvalid()
@@ -2098,6 +2152,13 @@ actor Channel {
                             break
                         }
 
+                        if isManualRecordingRequest && breakReason == nil && !breakEnforced
+                            && !recordingOfflineConfirmation.shouldMarkOffline(wasOnline: isOnline) {
+                            waitTime = 5
+                            addLog("Offline signal while online; confirming before ending the session")
+                            break
+                        }
+
                         markOfflineAndClearDegradedState()
                         if let breakReason {
                             addLog("\(breakReason). Treating stream as offline, trying again in \(formatWaitTime(waitTime))")
@@ -2113,6 +2174,11 @@ actor Channel {
                             waitTime = max(15, min(waitTime, 60))
                             addLog("Active recording hit a temporary private-stream signal; backing off for \(formatWaitTime(waitTime)) before forcing a full offline transition")
                             cloudflareBlockCount = 0
+                            break
+                        }
+                        if isManualRecordingRequest && !recordingOfflineConfirmation.shouldMarkOffline(wasOnline: isOnline) {
+                            waitTime = 5
+                            addLog("Private-stream signal while online; confirming before ending the session")
                             break
                         }
                         markOfflineAndClearDegradedState()
@@ -2150,8 +2216,13 @@ actor Channel {
                         cloudflareBlockCount = 0
                     }
                 } else {
+                    recordingOfflineConfirmation.reset()
                     addLog("Error: \(error.localizedDescription). Retrying in \(formatWaitTime(waitTime))")
                     cloudflareBlockCount = 0
+                }
+
+                if !config.isAutoRecordEnabled && !isManualRecordingRequest {
+                    break
                 }
                 
                 isFirstCheck = false
@@ -2180,8 +2251,11 @@ actor Channel {
             }
         }
 
+        if !Task.isCancelled && !config.isAutoRecordEnabled && !isManualRecordingRequest {
+            monitoringTask = nil
+        }
         if config.isAutoRecordEnabled {
-            isOnline = false
+            markChannelOffline()
         }
         resetBreakDetectionState()
         endWaitingForSlotMonitoring()
@@ -2203,8 +2277,7 @@ actor Channel {
             }
             liveStreamURL = stream.hlsSource
             markChannelValid()
-            isOnline = true
-            markLastOnlineNow()
+            markChannelOnlineNow()
 
             if !wasOnline {
                 addLog("Channel is online (recording remains globally paused)")
@@ -2268,6 +2341,7 @@ actor Channel {
         let stream = try await withRequestSlot(priority: .high) {
             try await client.getStream(username: config.username)
         }
+        recordingOfflineConfirmation.reset()
         liveStreamURL = stream.hlsSource
         markChannelValid()
 
@@ -2321,35 +2395,28 @@ actor Channel {
 
                     try await nextFile()
                     defer {
-                        // Preserve paused-live state after a user pause until paused probes settle.
-                        // Also preserve online status if recording was manually stopped - the channel
-                        // is still online, we just voluntarily stopped recording.
-                        if !config.isAutoRecordEnabled {
-                            let stickyActive = pausedOnlineStickyUntil.map { Date() < $0 } ?? false
-                            if !stickyActive {
-                                isOnline = false
-                            }
-                        }
-                        // Auto-record exits keep the last known online state. Transient errors such as
-                        // timeouts must not flip the UI to offline; the next status probe decides.
+                        // Ending a recording is not evidence that the channel went offline.
                         closeCurrentFile(resetStats: true)
                         clearRecordingPreviewState(removeTempFile: true)
                     }
 
-                    isOnline = true
-                    markLastOnlineNow()
+                    markChannelOnlineNow()
                     addLog("Recording slot acquired")
                     let codecsSummary = playlist.codecs ?? "unknown"
                     let audioSummary = playlist.audioLikelyPresent ? "audio signaled" : "audio not signaled"
                     addLog("Stream quality - resolution \(playlist.resolution)p (target: \(config.resolution)p), framerate \(playlist.framerate)fps (target: \(config.framerate)fps), codecs \(codecsSummary), \(audioSummary)")
-                    if playlist.audioPlaylistURL != nil {
-                        addLog("Split audio playlist detected; recording audio sidecar for final MP4 mux")
-                    }
                     if !playlist.audioLikelyPresent {
                         addLog("Selected variant appears video-only; recording may have no audio track")
                     }
 
-                    try await watchSegments(playlist: playlist)
+                    if appConfig.singlePassRecordingEnabled {
+                        try await recordSinglePass(playlist: playlist)
+                    } else {
+                        if playlist.audioPlaylistURL != nil {
+                            addLog("Split audio playlist detected; recording audio sidecar for final MP4 mux")
+                        }
+                        try await watchSegments(playlist: playlist)
+                    }
                 }
 
                 endWaitingForSlotMonitoring()
@@ -2375,8 +2442,7 @@ actor Channel {
                     activeHlsSource = refreshed.hlsSource
                     liveStreamURL = refreshed.hlsSource
                     markChannelValid()
-                    isOnline = true
-                    markLastOnlineNow()
+                    markChannelOnlineNow()
                     continue
                 }
 
@@ -2403,8 +2469,7 @@ actor Channel {
         waitingOfflineProbeFailures = 0
         waitingTransientErrorCount = 0
         // We already confirmed stream availability before queueing for a slot.
-        isOnline = true
-        markLastOnlineNow()
+        markChannelOnlineNow()
         addLog("Waiting for available recording slot")
 
         waitingForSlotStatusTask = Task(priority: .background) { [weak self] in
@@ -2450,10 +2515,7 @@ actor Channel {
             isChecking = false
             waitingOfflineProbeFailures = 0
             markChannelValid()
-            isOnline = true
-            if !wasOnlineBeforeFailure {
-                markLastOnlineNow()
-            }
+            markChannelOnlineNow(updateLastOnline: !wasOnlineBeforeFailure)
             return stream.hlsSource
         } catch {
             isChecking = false
@@ -2732,6 +2794,253 @@ actor Channel {
         }
     }
     
+    // MARK: - Single-pass recording (experimental)
+
+    /// Records the stream with one ffmpeg process that copies packets and keeps source timestamps,
+    /// avoiding the separate video/audio files and estimated retiming used by the segment path.
+    /// A sidecar ffmpeg writes a periodic preview frame that feeds break and person detection.
+    private func recordSinglePass(playlist: Playlist) async throws {
+        addLog("Single-pass recording enabled; segment preview buffer is skipped for this session")
+        while true {
+            try await startSinglePassFile(playlist: playlist)
+            let outcome: SinglePassOutcome
+            do {
+                outcome = try await superviseSinglePassFile()
+            } catch {
+                await stopSinglePassProcesses()
+                throw error
+            }
+            await stopSinglePassProcesses()
+            guard outcome == .rollover else { return }
+            try await nextFile()
+        }
+    }
+
+    private enum SinglePassOutcome {
+        case ended
+        case rollover
+    }
+
+    private func startSinglePassFile(playlist: Playlist) async throws {
+        if pendingFilenameBase == nil {
+            pendingFilenameBase = try generateFilename()
+            sequence += 1
+        }
+        guard let filenameBase = pendingFilenameBase else {
+            throw ChaturbateError.fileError("No pending filename available")
+        }
+        pendingFilenameBase = nil
+        try await createNewFile(filename: filenameBase, fileExtension: "mp4", singlePass: true)
+        guard let workingPath = currentWorkingFilename else {
+            throw ChaturbateError.fileError("Single-pass working file missing")
+        }
+
+        let userAgent = appConfig.getUserAgent()
+        let cookies = await appConfig.getCookies()
+        let headerArgs: [String] = cookies.isEmpty ? [] : ["-headers", "Cookie: \(cookies)\r\n"]
+        let commonInputArgs = ["-hide_banner", "-nostdin", "-loglevel", "error", "-user_agent", userAgent] + headerArgs
+
+        var recordArgs = commonInputArgs + ["-i", playlist.playlistURL]
+        if let audioURL = playlist.audioPlaylistURL {
+            recordArgs += ["-i", audioURL, "-map", "0:v:0", "-map", "1:a:0?"]
+        } else {
+            recordArgs += ["-map", "0:v:0", "-map", "0:a:0?"]
+        }
+        // Fragmented MP4 stays playable if the app or ffmpeg dies mid-session.
+        recordArgs += [
+            "-copyts", "-start_at_zero", "-fflags", "+genpts", "-c", "copy",
+            "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mp4", "-y", workingPath,
+        ]
+        let recordLogPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctbdvr-singlepass-\(UUID().uuidString).log").path
+        singlePassRecordLogPath = recordLogPath
+        singlePassProcess = try launchSinglePassFFmpeg(arguments: recordArgs, errorLogPath: recordLogPath)
+
+        let previewPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctbdvr-preview-\(UUID().uuidString).jpg").path
+        singlePassPreviewPath = previewPath
+        singlePassSidecarProcess = try launchSinglePassFFmpeg(arguments: commonInputArgs + [
+            "-i", playlist.playlistURL, "-an", "-vf", "fps=1/5", "-update", "1", "-q:v", "5",
+            "-f", "image2", "-y", previewPath,
+        ])
+        addLog("Single-pass ffmpeg started; analysis sidecar sampling every 5s")
+    }
+
+    private func launchSinglePassFFmpeg(arguments: [String], errorLogPath: String? = nil) throws -> Process {
+        guard let ffmpegPath = resolveFFMPEGPath() else {
+            throw ChaturbateError.fileError("ffmpeg not found; single-pass recording requires ffmpeg")
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: ffmpegPath)
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        if let errorLogPath {
+            // Keep ffmpeg's stderr so a failed session explains itself in the activity log.
+            FileManager.default.createFile(atPath: errorLogPath, contents: nil)
+            if let handle = FileHandle(forWritingAtPath: errorLogPath) {
+                process.standardError = handle
+            }
+        }
+        try process.run()
+        return process
+    }
+
+    /// Last few lines of the record ffmpeg's stderr, for diagnosing a failed session.
+    private func singlePassErrorTail() -> [String] {
+        guard let path = singlePassRecordLogPath,
+              let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return []
+        }
+        let lines = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        return Array(lines.filter { !$0.isEmpty }.suffix(5))
+    }
+
+    /// Returns when the session ends or the file should roll over. Throws on stalls and unexpected exits.
+    private func superviseSinglePassFile() async throws -> SinglePassOutcome {
+        guard let recordProcess = singlePassProcess, let workingPath = currentWorkingFilename else {
+            throw ChaturbateError.fileError("Single-pass recording is not running")
+        }
+        let stallTimeoutSeconds = 45.0
+        let startedAt = Date()
+        var lastSize = -1
+        var lastSizeChangedAt = Date()
+        var lastAnalysisAt = Date.distantPast
+
+        while !Task.isCancelled && (config.isAutoRecordEnabled || isManualRecordingRequest) && !shouldBlockRecordingThisSession && (appConfig.recordingEnabled || isManualRecordingRequest) {
+            if breakEnforced {
+                throw ChaturbateError.channelOffline
+            }
+
+            if !recordProcess.isRunning {
+                let status = recordProcess.terminationStatus
+                addLog("Single-pass ffmpeg exited with status \(status)")
+                for line in singlePassErrorTail() {
+                    addLog("ffmpeg: \(line)")
+                }
+                let producedBytes = ((try? FileManager.default.attributesOfItem(atPath: workingPath))?[.size] as? NSNumber)?.intValue ?? 0
+                // A zero exit with real output usually means the stream ended cleanly. An empty
+                // output file means ffmpeg never recorded anything, which is a failure either way.
+                if status == 0, producedBytes > 0 {
+                    throw ChaturbateError.channelOffline
+                }
+                throw ChaturbateError.networkError("Single-pass ffmpeg exited with status \(status) and wrote \(producedBytes) bytes")
+            }
+
+            let attributes = try? FileManager.default.attributesOfItem(atPath: workingPath)
+            let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
+            if size != lastSize {
+                lastSize = size
+                lastSizeChangedAt = Date()
+            } else if Date().timeIntervalSince(lastSizeChangedAt) > stallTimeoutSeconds {
+                addLog("Single-pass file stopped growing for \(Int(stallTimeoutSeconds))s; ending session")
+                throw ChaturbateError.networkError("Single-pass recording stalled")
+            }
+            filesize = size
+            duration = Date().timeIntervalSince(startedAt)
+            // The Recordings tab reads size and duration from the ledger, so keep it current while recording.
+            await persistRecordingProgressIfNeeded(force: false)
+
+            if shouldSwitchFile() {
+                addLog("Single-pass file reached the configured size or duration limit; rolling to a new file")
+                return .rollover
+            }
+
+            if Date().timeIntervalSince(lastAnalysisAt) >= 5, let frame = loadSinglePassPreviewFrame() {
+                lastAnalysisAt = Date()
+                saveSinglePassThumbnail(frame)
+                if activeRecordingFirstPersonDetectedAt == nil, detectHumanPresence(in: frame) {
+                    activeRecordingFirstPersonDetectedAt = Date()
+                }
+                _ = evaluateBreakSignalIfNeeded(frameImage: frame)
+            }
+
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        return .ended
+    }
+
+    private func stopSinglePassProcesses() async {
+        let sidecar = singlePassSidecarProcess
+        singlePassSidecarProcess = nil
+
+        let recordProcess = singlePassProcess
+        singlePassProcess = nil
+
+        let processes = [sidecar, recordProcess].compactMap { $0 }
+        for process in processes where process.isRunning {
+            process.interrupt()
+        }
+        await waitForFFmpegProcessesToExit(processes, timeout: 5)
+
+        for process in processes where process.isRunning {
+            addLog("Single-pass ffmpeg did not exit after SIGINT; terminating")
+            process.terminate()
+        }
+        await waitForFFmpegProcessesToExit(processes, timeout: 2)
+
+        for process in processes where process.isRunning {
+            addLog("Single-pass ffmpeg did not exit after SIGTERM; sending SIGKILL")
+            if Darwin.kill(process.processIdentifier, SIGKILL) != 0 {
+                addLog("Could not send SIGKILL to single-pass ffmpeg process \(process.processIdentifier)")
+            }
+        }
+        await waitForFFmpegProcessesToExit(processes, timeout: 2)
+        for process in processes where process.isRunning {
+            addLog("Single-pass ffmpeg process \(process.processIdentifier) is still running after SIGKILL")
+        }
+
+        if let previewPath = singlePassPreviewPath {
+            try? FileManager.default.removeItem(atPath: previewPath)
+        }
+        singlePassPreviewPath = nil
+
+        if let recordLogPath = singlePassRecordLogPath {
+            try? FileManager.default.removeItem(atPath: recordLogPath)
+        }
+        singlePassRecordLogPath = nil
+    }
+
+    private func waitForFFmpegProcessesToExit(_ processes: [Process], timeout: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while processes.contains(where: \.isRunning) && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    private func loadSinglePassPreviewFrame() -> CGImage? {
+        guard let path = singlePassPreviewPath, FileManager.default.fileExists(atPath: path),
+              let image = NSImage(contentsOfFile: path) else {
+            return nil
+        }
+        return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+
+    private func saveSinglePassThumbnail(_ cgImage: CGImage) {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let thumbnailsDir = appSupport.appendingPathComponent("ChaturbateDVR").appendingPathComponent("thumbnails")
+        try? FileManager.default.createDirectory(at: thumbnailsDir, withIntermediateDirectories: true)
+
+        let newThumbnailPath = thumbnailsDir.appendingPathComponent("\(config.username)_thumb.jpg").path
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        guard let tiffData = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiffData),
+              let jpegData = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.70]) else {
+            return
+        }
+        if let oldPath = thumbnailPath, oldPath != newThumbnailPath {
+            try? FileManager.default.removeItem(atPath: oldPath)
+        }
+        do {
+            try jpegData.write(to: URL(fileURLWithPath: newThumbnailPath))
+            thumbnailPath = newThumbnailPath
+        } catch {
+            addLog("Single-pass thumbnail write failed: \(error.localizedDescription)")
+        }
+    }
+
     private func watchSegments(playlist initialPlaylist: Playlist) async throws {
         var playlist = initialPlaylist
         var lastVideoSeq = -1
@@ -3054,8 +3363,7 @@ actor Channel {
                 }
                 liveStreamURL = stream.hlsSource
                 markChannelValid()
-                isOnline = true
-                markLastOnlineNow()
+                markChannelOnlineNow()
                 let refreshed = try await withRequestSlot(priority: .high) {
                     try await client.getPlaylist(
                         hlsSource: stream.hlsSource,
@@ -3260,7 +3568,8 @@ actor Channel {
     }
 
     private func markOfflineAndClearDegradedState() {
-        isOnline = false
+        recordingOfflineConfirmation.reset()
+        markChannelOffline()
         liveStreamURL = nil
         preserveNoPersonStateAcrossTransientOffline()
         clearDegradedState()
@@ -3613,10 +3922,11 @@ actor Channel {
         return fullPath
     }
     
-    private func createNewFile(filename: String, fileExtension: String) async throws {
+    private func createNewFile(filename: String, fileExtension: String, singlePass: Bool = false) async throws {
         let fileURL = URL(fileURLWithPath: (filename as NSString).expandingTildeInPath + ".\(fileExtension)")
         let workingURL = workingFileURL(for: fileURL)
-        let shouldRecordAudioSidecar = (fileExtension.lowercased() == "mp4" && activeAudioPlaylistURL != nil)
+        // Single-pass ffmpeg muxes audio itself, so no separate audio sidecar is written.
+        let shouldRecordAudioSidecar = !singlePass && (fileExtension.lowercased() == "mp4" && activeAudioPlaylistURL != nil)
         let audioWorkingURL = shouldRecordAudioSidecar ? workingAudioFileURL(for: fileURL) : nil
 
         let directory = fileURL.deletingLastPathComponent()
@@ -3690,7 +4000,8 @@ actor Channel {
                 eventType: "recording_started",
                 message: "Recording file opened"
             )
-            addLog("Recording file created: \(fileExtension.uppercased()) (0 KB, awaiting segments)")
+            let waitingFor = singlePass ? "awaiting single-pass output" : "awaiting segments"
+            addLog("Recording file created: \(fileExtension.uppercased()) (0 KB, \(waitingFor))")
         }
     }
 
@@ -3743,31 +4054,54 @@ actor Channel {
             return audioWorkingPath
         }()
 
-        if Self.shouldDiscardRecordingFragmentForTermination(
+        // ffmpeg can exit before writing any media (e.g. a refused playlist). An empty MP4 cannot be
+        // finalized, so drop it instead of leaving a 0 KB recording behind.
+        let workingFileIsEmpty: Bool = {
+            guard let workingPath, FileManager.default.fileExists(atPath: workingPath) else { return false }
+            let size = (try? FileManager.default.attributesOfItem(atPath: workingPath))?[.size] as? NSNumber
+            return size?.intValue == 0
+        }()
+
+        if workingFileIsEmpty || Self.shouldDiscardRecordingFragmentForTermination(
             durationSeconds: durationSnapshot,
             filesizeBytes: filesizeSnapshot,
             terminationReason: terminationReason
         ) {
+            var discardFailed = false
             for path in [finalPath, workingPath, audioWorkingPath].compactMap({ $0 }) {
                 if FileManager.default.fileExists(atPath: path) {
-                    try? FileManager.default.removeItem(atPath: path)
+                    do {
+                        try FileManager.default.removeItem(atPath: path)
+                    } catch {
+                        discardFailed = true
+                        addLog("Could not discard recording file at \(path): \(error.localizedDescription)")
+                    }
                 }
             }
             if let recordingID {
                 let recordingLedger = self.recordingLedger
+                let resolvedPath = discardFailed
+                    ? [finalPath, workingPath, audioWorkingPath].compactMap { $0 }.first { FileManager.default.fileExists(atPath: $0) }
+                    : nil
                 Task {
                     await recordingLedger.finishRecording(
                         recordingID: recordingID,
                         endedAt: endedAt,
                         durationSeconds: durationSnapshot,
                         fileSizeBytes: Int64(filesizeSnapshot),
-                        finalPath: finalPath ?? workingPath ?? audioWorkingPath ?? "",
+                        finalPath: resolvedPath ?? finalPath ?? workingPath ?? audioWorkingPath ?? "",
                         wasRemuxed: false,
-                        status: "discarded"
+                        status: discardFailed ? "completed_invalid" : "discarded"
                     )
                 }
             }
-            addLog("Discarding short fragment after break detection (duration \(formatDuration(durationSnapshot)), size \(formatFilesize(filesizeSnapshot)))")
+            if discardFailed {
+                addLog("Recording discard failed; retaining its record")
+            } else if workingFileIsEmpty {
+                addLog("Discarding empty recording file (ffmpeg wrote no media)")
+            } else {
+                addLog("Discarding short fragment after break detection (duration \(formatDuration(durationSnapshot)), size \(formatFilesize(filesizeSnapshot)))")
+            }
         } else if shouldFinalizeMP4, let workingPath, let finalPath {
             let channelName = config.username
             let recordingLedger = self.recordingLedger
@@ -4694,8 +5028,21 @@ actor Channel {
         return formatter.string(fromByteCount: Int64(bytes))
     }
 
-    private func markLastOnlineNow() {
-        config.lastOnlineAt = Int64(Date().timeIntervalSince1970)
+    private func markChannelOnlineNow(updateLastOnline: Bool = true) {
+        recordingOfflineConfirmation.reset()
+        let now = Int64(Date().timeIntervalSince1970)
+        if !isOnline {
+            onlineSinceAt = now
+        }
+        isOnline = true
+        if updateLastOnline {
+            config.lastOnlineAt = now
+        }
+    }
+
+    private func markChannelOffline() {
+        isOnline = false
+        onlineSinceAt = nil
     }
 
     private func markChannelInvalid() {

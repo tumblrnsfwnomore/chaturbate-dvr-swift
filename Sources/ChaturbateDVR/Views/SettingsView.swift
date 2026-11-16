@@ -197,6 +197,26 @@ struct SettingsView: View {
                             Divider()
 
                             VStack(alignment: .leading, spacing: 6) {
+                                Toggle(isOn: Binding(
+                                    get: { manager.appConfig.singlePassRecordingEnabled },
+                                    set: { enabled in
+                                        manager.appConfig.singlePassRecordingEnabled = enabled
+                                        manager.saveAppConfig()
+                                    }
+                                )) {
+                                    Text("Experimental: single-pass recording")
+                                        .font(.subheadline)
+                                        .fontWeight(.medium)
+                                }
+                                .toggleStyle(.switch)
+                                Text("Records each session with one ffmpeg process using copied timestamps, instead of writing segments directly. Skips thumbnails and break detection for those sessions. Applies to new recordings only.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            Divider()
+
+                            VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Text("Break: Static Scene Threshold")
                                         .font(.subheadline)

@@ -766,8 +766,14 @@ class ChannelManager: ObservableObject {
 
         stopWebServer()
 
-        for (_, channel) in channels {
-            await channel.shutdownForTermination()
+        let channelsToStop = Array(channels.values)
+        await withTaskGroup(of: Void.self) { group in
+            for channel in channelsToStop {
+                group.addTask {
+                    await channel.shutdownForTermination()
+                }
+            }
+            await group.waitForAll()
         }
 
         await FileLogger.shared.log("[manager] waiting for mp4 finalization jobs")
@@ -1995,6 +2001,10 @@ class ChannelManager: ObservableObject {
         await recordingLedger.fetchLibraryEntries(includeMissing: includeMissing)
     }
 
+    func getLatestRecordingTimestampsByChannel() async -> [String: Int64] {
+        await recordingLedger.fetchLatestRecordingTimestampsByChannel()
+    }
+
     func rescanRecordingLibraryFromDisk() async {
         let outputRoot = appConfig.getOutputPath()
 
@@ -2661,11 +2671,11 @@ class ChannelManager: ObservableObject {
                 }
             }
 
-            // More recently online channels should appear first.
-            let lhsLastOnline = lhs.lastOnlineAtUnix ?? 0
-            let rhsLastOnline = rhs.lastOnlineAtUnix ?? 0
-            if lhsLastOnline != rhsLastOnline {
-                return lhsLastOnline > rhsLastOnline
+            // Keep the order of live channels stable between status refreshes.
+            let lhsOnlineSince = lhs.onlineSinceAtUnix ?? lhs.lastOnlineAtUnix ?? 0
+            let rhsOnlineSince = rhs.onlineSinceAtUnix ?? rhs.lastOnlineAtUnix ?? 0
+            if lhsOnlineSince != rhsOnlineSince {
+                return lhsOnlineSince > rhsOnlineSince
             }
 
             // Stable final tie-breaker.
