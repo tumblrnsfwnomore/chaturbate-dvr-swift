@@ -11,10 +11,10 @@ struct MaintenanceTasksView: View {
                 emptyState
             } else {
                 List {
-                    section("Active", entries: center.activeEntries)
-                    section("Queued", entries: center.queuedEntries)
-                    section("Failed", entries: center.failedEntries)
-                    section("Completed", entries: center.finishedEntries.filter { $0.state != .failed })
+                    section("Active", entries: newestFirst(center.activeEntries))
+                    section("Queued", entries: newestFirst(center.queuedEntries))
+                    section("Failed", entries: newestFirst(center.failedEntries))
+                    section("Completed", entries: newestFirst(center.finishedEntries.filter { $0.state != .failed }))
                 }
                 .listStyle(.inset)
             }
@@ -74,53 +74,102 @@ struct MaintenanceTasksView: View {
     }
 
     private func row(for entry: MaintenanceTaskCenter.Entry) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(entry.fileName)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(entry.kind.title)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text(entry.channel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(stateLabel(for: entry))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(stateColor(for: entry.state))
-                if center.canRetry(path: entry.id) {
-                    Button("Retry") {
-                        center.retry(path: entry.id)
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: kindSymbol(for: entry.kind))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(stateColor(for: entry.state))
+                .frame(width: 34, height: 34)
+                .background(stateColor(for: entry.state).opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(entry.fileName)
+                        .font(.body.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    Text(stateLabel(for: entry))
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .foregroundStyle(stateColor(for: entry.state))
+                        .background(stateColor(for: entry.state).opacity(0.12), in: Capsule())
+                    if center.canRetry(path: entry.id) {
+                        Button("Retry") {
+                            center.retry(path: entry.id)
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
-            }
 
-            progressView(for: entry)
+                HStack(spacing: 10) {
+                    Label(entry.kind.title, systemImage: kindSymbol(for: entry.kind))
+                    Label(entry.channel, systemImage: "dot.radiowaves.left.and.right")
+                    Label {
+                        Text(entry.queuedAt, style: .relative)
+                    } icon: {
+                        Image(systemName: "clock")
+                    }
+                    if let duration = elapsedDuration(for: entry) {
+                        Label(duration, systemImage: "stopwatch")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
-            HStack(spacing: 8) {
-                Text(entry.stage.isEmpty ? " " : entry.stage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if entry.attempt > 0 {
-                    Text("Attempt \(entry.attempt)/\(entry.maxAttempts)")
+                if !entry.state.isFinished {
+                    progressView(for: entry)
+                }
+
+                HStack(spacing: 8) {
+                    Text(entry.stage)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if entry.attempt > 0 {
+                        Text("Attempt \(entry.attempt)/\(entry.maxAttempts)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer()
-            }
 
-            if let lastError = entry.lastError, entry.state != .succeeded {
-                Text(lastError)
-                    .font(.caption)
-                    .foregroundStyle(entry.state == .failed ? .red : .orange)
-                    .lineLimit(2)
-                    .textSelection(.enabled)
+                if let lastError = entry.lastError, entry.state != .succeeded {
+                    Text(lastError)
+                        .font(.caption)
+                        .foregroundStyle(entry.state == .failed ? .red : .orange)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                }
             }
         }
-        .padding(.vertical, 4)
+        .padding(12)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.vertical, 3)
+    }
+
+    private func newestFirst(_ entries: [MaintenanceTaskCenter.Entry]) -> [MaintenanceTaskCenter.Entry] {
+        entries.sorted { $0.queuedAt > $1.queuedAt }
+    }
+
+    private func kindSymbol(for kind: MaintenanceTaskCenter.Kind) -> String {
+        switch kind {
+        case .finalize: return "checkmark.seal"
+        case .repair: return "wrench.and.screwdriver"
+        case .audioSync: return "waveform"
+        case .trim: return "scissors"
+        case .split: return "rectangle.split.2x1"
+        case .combine: return "square.stack.3d.up"
+        }
+    }
+
+    private func elapsedDuration(for entry: MaintenanceTaskCenter.Entry) -> String? {
+        guard let startedAt = entry.startedAt else { return nil }
+        let end = entry.finishedAt ?? Date()
+        let seconds = max(0, Int(end.timeIntervalSince(startedAt)))
+        if seconds < 60 {
+            return "\(seconds)s"
+        }
+        return "\(seconds / 60)m \(seconds % 60)s"
     }
 
     @ViewBuilder
