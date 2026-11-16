@@ -21,6 +21,37 @@ struct RecordingOfflineConfirmation {
     }
 }
 
+struct SinglePassSessionProgress {
+    private(set) var durationSeconds: TimeInterval = 0
+    private(set) var filesizeBytes: Int = 0
+    private var previousFilesDuration: TimeInterval = 0
+    private var previousFilesBytes: Int = 0
+
+    mutating func beginFile() {
+        previousFilesDuration = durationSeconds
+        previousFilesBytes = filesizeBytes
+    }
+
+    mutating func observeFile(durationSeconds: TimeInterval, filesizeBytes: Int) {
+        self.durationSeconds = previousFilesDuration + durationSeconds
+        self.filesizeBytes = previousFilesBytes + filesizeBytes
+    }
+}
+
+func withSinglePassCleanup<T>(
+    operation: () async throws -> T,
+    cleanup: () async -> Void
+) async rethrows -> T {
+    do {
+        let result = try await operation()
+        await cleanup()
+        return result
+    } catch {
+        await cleanup()
+        throw error
+    }
+}
+
 /// Thread-safe record of files currently being written by a live recorder.
 final class LiveRecordingRegistry: @unchecked Sendable {
     static let shared = LiveRecordingRegistry()
@@ -2801,24 +2832,64 @@ actor Channel {
     /// A sidecar ffmpeg writes a periodic preview frame that feeds break and person detection.
     private func recordSinglePass(playlist: Playlist) async throws {
         addLog("Single-pass recording enabled; segment preview buffer is skipped for this session")
+        var sessionProgress = SinglePassSessionProgress()
         while true {
-            try await startSinglePassFile(playlist: playlist)
-            let outcome: SinglePassOutcome
-            do {
-                outcome = try await superviseSinglePassFile()
-            } catch {
+            sessionProgress.beginFile()
+            let outcome = try await withSinglePassCleanup {
+                try await startSinglePassFile(playlist: playlist)
+                return try await superviseSinglePassFile(sessionProgress: &sessionProgress)
+            } cleanup: {
                 await stopSinglePassProcesses()
-                throw error
             }
-            await stopSinglePassProcesses()
-            guard outcome == .rollover else { return }
-            try await nextFile()
+            if let path = currentWorkingFilename,
+               let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber {
+                filesize = size.intValue
+                sessionProgress.observeFile(durationSeconds: duration, filesizeBytes: filesize)
+                sessionFilesizeBytes = sessionProgress.filesizeBytes
+            }
+            switch outcome {
+            case .ended:
+                return
+            case .rollover:
+                if let reason = Self.sessionLimitReason(
+                    durationSeconds: sessionProgress.durationSeconds,
+                    filesizeBytes: sessionProgress.filesizeBytes,
+                    config: config
+                ) {
+                    pauseForSessionLimit(reason: reason)
+                    return
+                }
+                try await nextFile()
+            case .sessionLimit(let reason):
+                pauseForSessionLimit(reason: reason)
+                return
+            }
         }
     }
 
     private enum SinglePassOutcome {
         case ended
         case rollover
+        case sessionLimit(String)
+    }
+
+    static func singlePassRecordingArguments(
+        playlist: Playlist, userAgent: String, cookies: String, workingPath: String
+    ) -> [String] {
+        let inputOptions = ["-user_agent", userAgent]
+            + (cookies.isEmpty ? [] : ["-headers", "Cookie: \(cookies)\r\n"])
+        var args = ["-hide_banner", "-nostdin", "-loglevel", "error"]
+            + inputOptions + ["-i", playlist.playlistURL]
+        if let audioURL = playlist.audioPlaylistURL {
+            args += inputOptions + ["-i", audioURL, "-map", "0:v:0", "-map", "1:a:0?"]
+        } else {
+            args += ["-map", "0:v:0", "-map", "0:a:0?"]
+        }
+        return args + [
+            "-copyts", "-start_at_zero", "-fflags", "+genpts", "-c", "copy",
+            "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mp4", "-y", workingPath,
+        ]
     }
 
     private func startSinglePassFile(playlist: Playlist) async throws {
@@ -2840,18 +2911,9 @@ actor Channel {
         let headerArgs: [String] = cookies.isEmpty ? [] : ["-headers", "Cookie: \(cookies)\r\n"]
         let commonInputArgs = ["-hide_banner", "-nostdin", "-loglevel", "error", "-user_agent", userAgent] + headerArgs
 
-        var recordArgs = commonInputArgs + ["-i", playlist.playlistURL]
-        if let audioURL = playlist.audioPlaylistURL {
-            recordArgs += ["-i", audioURL, "-map", "0:v:0", "-map", "1:a:0?"]
-        } else {
-            recordArgs += ["-map", "0:v:0", "-map", "0:a:0?"]
-        }
-        // Fragmented MP4 stays playable if the app or ffmpeg dies mid-session.
-        recordArgs += [
-            "-copyts", "-start_at_zero", "-fflags", "+genpts", "-c", "copy",
-            "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
-            "-f", "mp4", "-y", workingPath,
-        ]
+        let recordArgs = Self.singlePassRecordingArguments(
+            playlist: playlist, userAgent: userAgent, cookies: cookies, workingPath: workingPath
+        )
         let recordLogPath = FileManager.default.temporaryDirectory
             .appendingPathComponent("ctbdvr-singlepass-\(UUID().uuidString).log").path
         singlePassRecordLogPath = recordLogPath
@@ -2899,7 +2961,7 @@ actor Channel {
     }
 
     /// Returns when the session ends or the file should roll over. Throws on stalls and unexpected exits.
-    private func superviseSinglePassFile() async throws -> SinglePassOutcome {
+    private func superviseSinglePassFile(sessionProgress: inout SinglePassSessionProgress) async throws -> SinglePassOutcome {
         guard let recordProcess = singlePassProcess, let workingPath = currentWorkingFilename else {
             throw ChaturbateError.fileError("Single-pass recording is not running")
         }
@@ -2914,21 +2976,6 @@ actor Channel {
                 throw ChaturbateError.channelOffline
             }
 
-            if !recordProcess.isRunning {
-                let status = recordProcess.terminationStatus
-                addLog("Single-pass ffmpeg exited with status \(status)")
-                for line in singlePassErrorTail() {
-                    addLog("ffmpeg: \(line)")
-                }
-                let producedBytes = ((try? FileManager.default.attributesOfItem(atPath: workingPath))?[.size] as? NSNumber)?.intValue ?? 0
-                // A zero exit with real output usually means the stream ended cleanly. An empty
-                // output file means ffmpeg never recorded anything, which is a failure either way.
-                if status == 0, producedBytes > 0 {
-                    throw ChaturbateError.channelOffline
-                }
-                throw ChaturbateError.networkError("Single-pass ffmpeg exited with status \(status) and wrote \(producedBytes) bytes")
-            }
-
             let attributes = try? FileManager.default.attributesOfItem(atPath: workingPath)
             let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
             if size != lastSize {
@@ -2939,9 +2986,31 @@ actor Channel {
                 throw ChaturbateError.networkError("Single-pass recording stalled")
             }
             filesize = size
-            duration = Date().timeIntervalSince(startedAt)
+            duration = max(0, Date().timeIntervalSince(startedAt))
+            sessionProgress.observeFile(durationSeconds: duration, filesizeBytes: size)
+            sessionDurationSeconds = sessionProgress.durationSeconds
+            sessionFilesizeBytes = sessionProgress.filesizeBytes
             // The Recordings tab reads size and duration from the ledger, so keep it current while recording.
             await persistRecordingProgressIfNeeded(force: false)
+
+            if let reason = Self.sessionLimitReason(
+                durationSeconds: sessionDurationSeconds, filesizeBytes: sessionFilesizeBytes, config: config
+            ) {
+                return .sessionLimit(reason)
+            }
+
+            if !recordProcess.isRunning {
+                let status = recordProcess.terminationStatus
+                addLog("Single-pass ffmpeg exited with status \(status)")
+                for line in singlePassErrorTail() {
+                    addLog("ffmpeg: \(line)")
+                }
+                // A zero exit with real output usually means the stream ended cleanly.
+                if status == 0, size > 0 {
+                    throw ChaturbateError.channelOffline
+                }
+                throw ChaturbateError.networkError("Single-pass ffmpeg exited with status \(status) and wrote \(size) bytes")
+            }
 
             if shouldSwitchFile() {
                 addLog("Single-pass file reached the configured size or duration limit; rolling to a new file")
@@ -3006,7 +3075,11 @@ actor Channel {
     private func waitForFFmpegProcessesToExit(_ processes: [Process], timeout: TimeInterval) async {
         let deadline = Date().addingTimeInterval(timeout)
         while processes.contains(where: \.isRunning) && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
+                    continuation.resume()
+                }
+            }
         }
     }
 
@@ -3741,22 +3814,11 @@ actor Channel {
         appendSegmentToRecordingPreviewBuffer(data: normalizedSegmentData, duration: effectiveSegmentDuration)
         await persistRecordingProgressIfNeeded(force: false)
         
-        // Check session duration limit
-        if config.maxSessionDuration > 0 {
-            let sessionLimitSeconds = TimeInterval(config.maxSessionDuration * 60)
-            if sessionDurationSeconds >= sessionLimitSeconds && !isPausedBySessionLimit {
-                pauseForSessionLimit(reason: "\(config.maxSessionDuration) minutes")
-                throw ChaturbateError.paused
-            }
-        }
-
-        // Check session total filesize limit across split files
-        if config.maxSessionFilesize > 0 {
-            let sessionFilesizeLimitBytes = config.maxSessionFilesize * 1024 * 1024
-            if sessionFilesizeBytes >= sessionFilesizeLimitBytes && !isPausedBySessionLimit {
-                pauseForSessionLimit(reason: "\(config.maxSessionFilesize) MB")
-                throw ChaturbateError.paused
-            }
+        if !isPausedBySessionLimit, let reason = Self.sessionLimitReason(
+            durationSeconds: sessionDurationSeconds, filesizeBytes: sessionFilesizeBytes, config: config
+        ) {
+            pauseForSessionLimit(reason: reason)
+            throw ChaturbateError.paused
         }
         
         // Generate thumbnail every 5 seconds
@@ -4940,6 +5002,16 @@ actor Channel {
         }
     }
     
+    static func sessionLimitReason(durationSeconds: TimeInterval, filesizeBytes: Int, config: ChannelConfig) -> String? {
+        if config.maxSessionDuration > 0 && durationSeconds >= TimeInterval(config.maxSessionDuration * 60) {
+            return "\(config.maxSessionDuration) minutes"
+        }
+        if config.maxSessionFilesize > 0 && filesizeBytes >= config.maxSessionFilesize * 1024 * 1024 {
+            return "\(config.maxSessionFilesize) MB"
+        }
+        return nil
+    }
+
     private func shouldSwitchFile() -> Bool {
         let maxFilesizeBytes = config.maxFilesize * 1024 * 1024
         let maxDurationSeconds = config.maxDuration * 60

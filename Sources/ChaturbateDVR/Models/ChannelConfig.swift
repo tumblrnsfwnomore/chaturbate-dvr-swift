@@ -287,8 +287,8 @@ struct AppConfig: Codable {
     var sleepTimerMinutes: Int = 60
     var sleepTimerEndsAt: Int64? = nil
     var logRetentionDays: Int = 30
-    // Opt-in: record each session with one ffmpeg process (-copyts) instead of segment-by-segment writes
-    var singlePassRecordingEnabled: Bool = false
+    // Record with one ffmpeg process instead of segment-by-segment writes.
+    var singlePassRecordingEnabled: Bool = true
     
     // Custom decoding to handle missing selectedBrowser from old configs
     init(from decoder: Decoder) throws {
@@ -321,7 +321,7 @@ struct AppConfig: Codable {
         sleepTimerMinutes = try container.decodeIfPresent(Int.self, forKey: .sleepTimerMinutes) ?? 60
         sleepTimerEndsAt = try container.decodeIfPresent(Int64.self, forKey: .sleepTimerEndsAt)
         logRetentionDays = try container.decodeIfPresent(Int.self, forKey: .logRetentionDays) ?? 30
-        singlePassRecordingEnabled = try container.decodeIfPresent(Bool.self, forKey: .singlePassRecordingEnabled) ?? false
+        singlePassRecordingEnabled = try container.decodeIfPresent(Bool.self, forKey: .singlePassRecordingEnabled) ?? true
     }
     
     init() {

@@ -66,6 +66,8 @@ Paused channels are checked in paced sweeps, including when recording is globall
 
 ## Configuration
 
+Single-pass recording is enabled by default and requires ffmpeg. Turn it off in Settings to use segment-based recording. Existing saved preferences are preserved; changes apply to new recordings.
+
 Channel configurations are automatically saved to:
 
 ```text

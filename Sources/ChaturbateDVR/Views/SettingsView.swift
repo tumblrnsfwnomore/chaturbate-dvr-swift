@@ -204,12 +204,12 @@ struct SettingsView: View {
                                         manager.saveAppConfig()
                                     }
                                 )) {
-                                    Text("Experimental: single-pass recording")
+                                    Text("Single-pass recording")
                                         .font(.subheadline)
                                         .fontWeight(.medium)
                                 }
                                 .toggleStyle(.switch)
-                                Text("Records each session with one ffmpeg process using copied timestamps, instead of writing segments directly. Skips thumbnails and break detection for those sessions. Applies to new recordings only.")
+                                Text("Records each session with one ffmpeg process using copied timestamps, instead of writing segments directly. A separate preview process supplies thumbnails and break detection. Applies to new recordings only.")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
