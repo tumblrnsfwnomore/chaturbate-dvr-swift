@@ -190,18 +190,32 @@ actor RequestCoordinator {
     }
 }
 
-actor StatusCheckRateLimiter {
-    private var lastCheckTimes: [String: Date] = [:]
-    private let minIntervalBetweenChecks: TimeInterval = 0.25  // 250ms between checks, ~4 per second max
-    
-    func shouldAllowStatusCheck(for username: String) -> Bool {
-        let now = Date()
-        if let lastCheck = lastCheckTimes[username],
-           now.timeIntervalSince(lastCheck) < minIntervalBetweenChecks {
-            return false
+func runPacedStatusChecks<Item: Sendable>(
+    _ items: [Item],
+    maxConcurrent: Int,
+    spacingNanoseconds: UInt64,
+    check: @escaping @Sendable (Item) async -> Void
+) async {
+    guard maxConcurrent > 0 else { return }
+    await withTaskGroup(of: Void.self) { group in
+        var inFlight = 0
+        for (index, item) in items.enumerated() {
+            guard !Task.isCancelled else { break }
+            if inFlight == maxConcurrent {
+                await group.next()
+                inFlight -= 1
+            }
+            guard !Task.isCancelled else { break }
+            group.addTask { await check(item) }
+            inFlight += 1
+            if index + 1 < items.count && spacingNanoseconds > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: spacingNanoseconds)
+                } catch {
+                    break
+                }
+            }
         }
-        lastCheckTimes[username] = now
-        return true
     }
 }
 
@@ -570,8 +584,6 @@ class ChannelManager: ObservableObject {
     private var recordingRepairRootPath: String?
     private var recordingRepairCurrentPath: String?
     private var recordingRepairStopAfterCurrentItem = false
-    private var pausedProbeIndex: Int = 0
-    private var lastPausedProbeDeferralLogAt: Date = .distantPast
     private var thumbnailBackfillIndex: Int = 0
     private var thumbnailBackfillCooldownUntil: [String: Date] = [:]
     private var lastFilesystemReconciliationAt: Date = .distantPast
@@ -581,7 +593,6 @@ class ChannelManager: ObservableObject {
     private let recordingRequestCoordinator: RequestCoordinator
     private let recordingCoordinator: RecordingCoordinator
     private let manualRecordingSlotManager: ManualRecordingSlotManager
-    private let statusCheckRateLimiter: StatusCheckRateLimiter
     private let recordingLedger: RecordingLedger
     
     private var backgroundWorkerLastHeartbeat: [BackgroundWorker: Date] = [:]
@@ -629,7 +640,6 @@ class ChannelManager: ObservableObject {
         recordingRequestCoordinator = RequestCoordinator(maxConcurrent: 8)
         recordingCoordinator = RecordingCoordinator(maxConcurrent: 0, staleWaitTimeoutSeconds: 90)
         manualRecordingSlotManager = ManualRecordingSlotManager()
-        statusCheckRateLimiter = StatusCheckRateLimiter()
         recordingLedger = isolatedAppFolder.map { RecordingLedger(appFolder: $0) } ?? RecordingLedger.shared
 
         if isolatedAppFolder != nil {
@@ -3249,17 +3259,20 @@ class ChannelManager: ObservableObject {
 
             while !Task.isCancelled {
                 self.noteBackgroundWorkerHeartbeat(.pausedStatus)
-                let checksPerCycle = self.appConfig.recordingEnabled ? 2 : 1
-                let sleepNanoseconds: UInt64 = self.appConfig.recordingEnabled
-                    ? 8 * 1_000_000_000
-                    : 30 * 1_000_000_000
-                // Probe multiple paused channels per cycle so large imports
-                // don't take an hour+ to get an initial online flag.
-                // Keep this intentionally conservative to avoid starving
-                // foreground playback/detail probes.
-                await self.checkPausedChannelStatusBatch(maxChecks: checksPerCycle)
+                let startedAt = Date()
+                await self.checkPausedChannelStatuses()
                 self.noteBackgroundWorkerHeartbeat(.pausedStatus)
-                try? await Task.sleep(nanoseconds: sleepNanoseconds)
+                let minimumSweepInterval = TimeInterval(max(1, self.appConfig.interval) * 60)
+                let nextSweep = startedAt.addingTimeInterval(minimumSweepInterval)
+                repeat {
+                    let remaining = max(1, nextSweep.timeIntervalSinceNow)
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(min(30, remaining) * 1_000_000_000))
+                    } catch {
+                        return
+                    }
+                    self.noteBackgroundWorkerHeartbeat(.pausedStatus)
+                } while nextSweep.timeIntervalSinceNow > 0
             }
         }
     }
@@ -3593,24 +3606,7 @@ class ChannelManager: ObservableObject {
         }
     }
 
-    private func checkPausedChannelStatusBatch(maxChecks: Int) async {
-        guard maxChecks > 0 else { return }
-
-        let requestStats = await requestCoordinator.getStats()
-        let queueBusy = requestStats.queuedRequests > 0
-            || requestStats.activeRequests >= max(1, requestStats.maxConcurrent - 1)
-
-        if queueBusy {
-            let now = Date()
-            if now.timeIntervalSince(lastPausedProbeDeferralLogAt) >= 30 {
-                lastPausedProbeDeferralLogAt = now
-                await FileLogger.shared.log(
-                    "[manager] deferring paused status probes (request queue busy: active=\(requestStats.activeRequests)/\(requestStats.maxConcurrent), queued=\(requestStats.queuedRequests))"
-                )
-            }
-            return
-        }
-
+    private func checkPausedChannelStatuses() async {
         var pausedChannels: [(String, Channel)] = []
 
         for (username, channel) in channels {
@@ -3626,39 +3622,21 @@ class ChannelManager: ObservableObject {
             lhs.0.lowercased() < rhs.0.lowercased()
         }
 
-        if pausedProbeIndex >= pausedChannels.count {
-            pausedProbeIndex = 0
+        let requestStats = await requestCoordinator.getStats()
+        let concurrency = max(1, min(3, requestStats.maxConcurrent - 1))
+        let startedAt = Date()
+        await runPacedStatusChecks(
+            pausedChannels.map(\.1),
+            maxConcurrent: concurrency,
+            spacingNanoseconds: 500_000_000
+        ) { [weak self] channel in
+            await channel.refreshPausedOnlineStatus()
+            await self?.noteBackgroundWorkerHeartbeat(.pausedStatus)
         }
-
-        let checksToRun = min(maxChecks, pausedChannels.count)
-        var channelsToCheck: [Channel] = []
-        channelsToCheck.reserveCapacity(checksToRun)
-
-        for _ in 0..<checksToRun {
-            let (_, channel) = pausedChannels[pausedProbeIndex]
-            pausedProbeIndex = (pausedProbeIndex + 1) % pausedChannels.count
-            channelsToCheck.append(channel)
-        }
-
-        await withTaskGroup(of: Void.self) { group in
-            for channel in channelsToCheck {
-                group.addTask { [weak self] in
-                    guard let self = self else { return }
-                    let username = await channel.config.username
-                    
-                    // Rate-limit status check initiation to prevent bursts from starving the request queue.
-                    // This spreads checks out over time instead of firing 40+ concurrently.
-                    let shouldCheck = await self.statusCheckRateLimiter.shouldAllowStatusCheck(for: username)
-                    if !shouldCheck {
-                        // This channel was checked recently; skip this cycle
-                        return
-                    }
-                    
-                    await channel.refreshPausedOnlineStatus()
-                    // Update heartbeat after each channel completes to prevent staleness during concurrent operations
-                    await self.noteBackgroundWorkerHeartbeat(.pausedStatus)
-                }
-            }
+        if !Task.isCancelled {
+            await FileLogger.shared.log(
+                "[manager] paused status sweep complete: channels=\(pausedChannels.count), duration=\(Int(Date().timeIntervalSince(startedAt)))s"
+            )
         }
     }
 

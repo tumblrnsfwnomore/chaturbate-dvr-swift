@@ -62,6 +62,8 @@ swift run
 - `Edit` → `Aliases`: Former or alternate usernames for a channel. Starting a channel under an alias is blocked, and renaming a channel keeps its old name as an alias.
 - `Edit` → `Merge…`: Folds a duplicate channel (for example, one that was renamed on Chaturbate) into another. Recording history moves to the kept channel and existing files stay in place. The source channel must not be recording.
 
+Paused channels are checked in paced sweeps, including when recording is globally paused. A sweep schedules at most two checks per second and respects the shared request limit, so 600 channels take at least about five minutes to check; slow requests or other activity can extend this. The configured check interval sets the minimum time between sweep starts.
+
 ## Configuration
 
 Channel configurations are automatically saved to:
