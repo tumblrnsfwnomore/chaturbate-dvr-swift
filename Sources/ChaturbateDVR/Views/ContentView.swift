@@ -25,6 +25,139 @@ enum ChannelStatusFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum ChannelSortOption: String, CaseIterable, Identifiable {
+    case `default` = "Default"
+    case nameAscending = "Name (A–Z)"
+    case nameDescending = "Name (Z–A)"
+    case onlineSince = "Online Since"
+    case lastOnline = "Last Online"
+    case lastRecorded = "Last Recorded"
+    case mostFollowers = "Most Followers"
+
+    var id: String { rawValue }
+}
+
+enum ChannelListOrdering {
+    static func filteredAndSorted(
+        _ channelInfos: [ChannelInfo],
+        searchText: String,
+        statusFilter: ChannelStatusFilter,
+        genderFilter: String?,
+        sortOption: ChannelSortOption,
+        lastRecordedAtByUsername: [String: Int64]
+    ) -> [ChannelInfo] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = channelInfos.filter { info in
+            let matchesSearch = query.isEmpty || info.username.localizedCaseInsensitiveContains(query)
+            let matchesStatus = matchesStatusFilter(info, filter: statusFilter)
+            let matchesGender = matchesGenderFilter(info, filter: genderFilter)
+            return matchesSearch && matchesStatus && matchesGender
+        }
+
+        switch sortOption {
+        case .default:
+            return filtered
+        case .nameAscending:
+            return filtered.sorted(by: nameAscending)
+        case .nameDescending:
+            return filtered.sorted { nameAscending($1, $0) }
+        case .onlineSince:
+            return filtered.sorted {
+                newestFirst($0.onlineSinceAtUnix, $1.onlineSinceAtUnix, lhs: $0, rhs: $1)
+            }
+        case .lastOnline:
+            return filtered.sorted {
+                newestFirst($0.lastOnlineAtUnix, $1.lastOnlineAtUnix, lhs: $0, rhs: $1)
+            }
+        case .lastRecorded:
+            return filtered.sorted {
+                newestFirst(
+                    lastRecordedAtByUsername[$0.username],
+                    lastRecordedAtByUsername[$1.username],
+                    lhs: $0,
+                    rhs: $1
+                )
+            }
+        case .mostFollowers:
+            return filtered.sorted {
+                highestFirst($0.bioMetadata?.followers, $1.bioMetadata?.followers, lhs: $0, rhs: $1)
+            }
+        }
+    }
+
+    static func matchesStatusFilter(_ info: ChannelInfo, filter: ChannelStatusFilter) -> Bool {
+        switch filter {
+        case .all:
+            return true
+        case .online:
+            return info.isOnline && !info.isInvalid
+        case .recording:
+            return info.isActivelyRecording && !info.isInvalid
+        case .paused:
+            return info.isOnline && !info.isAutoRecordEnabled && !info.isPausedBySessionLimit && !info.isInvalid
+        case .autoRecordEnabled:
+            return info.isAutoRecordEnabled && !info.isInvalid
+        case .limitReached:
+            return info.isPausedBySessionLimit && !info.isInvalid
+        case .offline:
+            return !info.isOnline && !info.isPausedBySessionLimit && !info.isInvalid
+        case .invalid:
+            return info.isInvalid
+        }
+    }
+
+    private static func matchesGenderFilter(_ info: ChannelInfo, filter: String?) -> Bool {
+        guard let filter, !filter.isEmpty else { return true }
+        guard let gender = info.bioMetadata?.gender else { return false }
+        return gender.localizedCaseInsensitiveContains(filter)
+    }
+
+    private static func nameAscending(_ lhs: ChannelInfo, _ rhs: ChannelInfo) -> Bool {
+        let comparison = lhs.username.localizedStandardCompare(rhs.username)
+        return comparison == .orderedSame ? lhs.username < rhs.username : comparison == .orderedAscending
+    }
+
+    private static func newestFirst(
+        _ lhsTimestamp: Int64?,
+        _ rhsTimestamp: Int64?,
+        lhs: ChannelInfo,
+        rhs: ChannelInfo
+    ) -> Bool {
+        switch (lhsTimestamp, rhsTimestamp) {
+        case let (lhsTimestamp?, rhsTimestamp?) where lhsTimestamp != rhsTimestamp:
+            return lhsTimestamp > rhsTimestamp
+        case (nil, nil):
+            return nameAscending(lhs, rhs)
+        case (nil, _):
+            return false
+        case (_, nil):
+            return true
+        default:
+            return nameAscending(lhs, rhs)
+        }
+    }
+
+    private static func highestFirst(
+        _ lhsValue: Int?,
+        _ rhsValue: Int?,
+        lhs: ChannelInfo,
+        rhs: ChannelInfo
+    ) -> Bool {
+        switch (lhsValue, rhsValue) {
+        case let (lhsValue?, rhsValue?) where lhsValue != rhsValue:
+            return lhsValue > rhsValue
+        case (nil, nil):
+            return nameAscending(lhs, rhs)
+        case (nil, _):
+            return false
+        case (_, nil):
+            return true
+        default:
+            return nameAscending(lhs, rhs)
+        }
+    }
+}
+
 private func formatNoPersonDuration(_ seconds: Int) -> String {
     let clamped = max(0, seconds)
     let hours = clamped / 3600
@@ -99,7 +232,9 @@ struct ContentView: View {
     @State private var searchText: String = ""
     @State private var statusFilter: ChannelStatusFilter = .all
     @State private var genderFilter: String? = nil
-    @State private var detailNavigationOrder: [String] = []
+    @State private var channelSortOption: ChannelSortOption = .default
+    @State private var lastRecordedAtByUsername: [String: Int64] = [:]
+    @State private var lastRecordedSortDataRefreshAt = Date.distantPast
     @State private var recordingsSearchText: String = ""
     @State private var recordingsSelectedChannelFilter: String = "All Channels"
     @State private var recordingsIsDateFilterEnabled: Bool = false
@@ -221,26 +356,12 @@ struct ContentView: View {
             if newTab != .recording {
                 lastNonRecordingDetailTab = newTab
             }
-
-            if newTab == .channel {
-                if detailNavigationOrder.isEmpty {
-                    detailNavigationOrder = orderedChannelUsernames
-                }
-            } else {
-                detailNavigationOrder = []
+            if newTab == .allChannels {
+                lastRecordedSortDataRefreshAt = .distantPast
             }
         }
-        .onChange(of: selectedChannel) { _, newSelection in
-            guard selectedDetailTab == .channel,
-                  let newSelection else { return }
-
-            if detailNavigationOrder.isEmpty {
-                detailNavigationOrder = orderedChannelUsernames
-            }
-
-            if !detailNavigationOrder.contains(newSelection) {
-                detailNavigationOrder.append(newSelection)
-            }
+        .onChange(of: channelSortOption) { _, _ in
+            lastRecordedSortDataRefreshAt = .distantPast
         }
         .onDisappear {
             channelInfoTimer?.invalidate()
@@ -261,6 +382,8 @@ struct ContentView: View {
                 searchText: $searchText,
                 statusFilter: $statusFilter,
                 genderFilter: $genderFilter,
+                sortOption: $channelSortOption,
+                lastRecordedAtByUsername: lastRecordedAtByUsername,
                 onOpenChannel: {
                     selectedRecordingPath = nil
                     recordingNavigationPaths = []
@@ -385,17 +508,19 @@ struct ContentView: View {
         }
     }
 
-    private var navigationChannelUsernames: [String] {
-        guard selectedDetailTab == .channel, !detailNavigationOrder.isEmpty else {
-            return orderedChannelUsernames
-        }
+    private var filteredSortedChannelInfos: [ChannelInfo] {
+        ChannelListOrdering.filteredAndSorted(
+            channelInfos,
+            searchText: searchText,
+            statusFilter: statusFilter,
+            genderFilter: genderFilter,
+            sortOption: channelSortOption,
+            lastRecordedAtByUsername: lastRecordedAtByUsername
+        )
+    }
 
-        let liveSet = Set(orderedChannelUsernames)
-        var merged = detailNavigationOrder.filter { liveSet.contains($0) }
-        for username in orderedChannelUsernames where !merged.contains(username) {
-            merged.append(username)
-        }
-        return merged
+    private var navigationChannelUsernames: [String] {
+        filteredSortedChannelInfos.map(\.username)
     }
 
     private var selectedChannelIndex: Int? {
@@ -430,8 +555,12 @@ struct ContentView: View {
             defer { isRefreshingChannelInfos = false }
             channelInfos = await manager.getAllChannelInfo()
 
-                        let liveSet = Set(orderedChannelUsernames)
-                        detailNavigationOrder = detailNavigationOrder.filter { liveSet.contains($0) }
+            if selectedDetailTab == .allChannels,
+               channelSortOption == .lastRecorded,
+               Date().timeIntervalSince(lastRecordedSortDataRefreshAt) >= 30 {
+                lastRecordedAtByUsername = await manager.getLatestRecordingTimestampsByChannel()
+                lastRecordedSortDataRefreshAt = Date()
+            }
 
             if let selectedChannel,
                !orderedChannelUsernames.contains(selectedChannel) {
@@ -459,6 +588,8 @@ struct AllChannelsGridView: View {
     @Binding var searchText: String
     @Binding var statusFilter: ChannelStatusFilter
     @Binding var genderFilter: String?
+    @Binding var sortOption: ChannelSortOption
+    let lastRecordedAtByUsername: [String: Int64]
     var onOpenChannel: (() -> Void)? = nil
 
     private let gridColumns = [GridItem(.adaptive(minimum: 260), spacing: 14)]
@@ -501,6 +632,13 @@ struct AllChannelsGridView: View {
                                 .frame(minWidth: 240, idealWidth: 380, maxWidth: 520)
 
                             Spacer(minLength: 0)
+
+                            Picker("Sort", selection: $sortOption) {
+                                ForEach(ChannelSortOption.allCases) { option in
+                                    Text(option.rawValue).tag(option)
+                                }
+                            }
+                            .pickerStyle(.menu)
                         }
 
                         HStack(spacing: 8) {
@@ -616,63 +754,27 @@ struct AllChannelsGridView: View {
     }
 
     private var filteredChannelInfos: [ChannelInfo] {
-        channelInfos.filter { info in
-            let matchesSearch: Bool
-            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                matchesSearch = true
-            } else {
-                matchesSearch = info.username.localizedCaseInsensitiveContains(searchText)
-            }
-
-            let matchesStatus = matchesStatusFilter(info, filter: statusFilter)
-            let matchesGender = matchesGenderFilter(info, filter: genderFilter)
-
-            return matchesSearch && matchesStatus && matchesGender
-        }
+        ChannelListOrdering.filteredAndSorted(
+            channelInfos,
+            searchText: searchText,
+            statusFilter: statusFilter,
+            genderFilter: genderFilter,
+            sortOption: sortOption,
+            lastRecordedAtByUsername: lastRecordedAtByUsername
+        )
     }
 
     private var statusCounts: StatusCounts {
         StatusCounts(
             total: channelInfos.count,
-            online: channelInfos.filter { matchesStatusFilter($0, filter: .online) }.count,
-            recording: channelInfos.filter { matchesStatusFilter($0, filter: .recording) }.count,
-            paused: channelInfos.filter { matchesStatusFilter($0, filter: .paused) }.count,
-            autoRecordEnabled: channelInfos.filter { matchesStatusFilter($0, filter: .autoRecordEnabled) }.count,
-            limitReached: channelInfos.filter { matchesStatusFilter($0, filter: .limitReached) }.count,
-            offline: channelInfos.filter { matchesStatusFilter($0, filter: .offline) }.count,
-            invalid: channelInfos.filter { matchesStatusFilter($0, filter: .invalid) }.count
+            online: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .online) }.count,
+            recording: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .recording) }.count,
+            paused: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .paused) }.count,
+            autoRecordEnabled: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .autoRecordEnabled) }.count,
+            limitReached: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .limitReached) }.count,
+            offline: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .offline) }.count,
+            invalid: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .invalid) }.count
         )
-    }
-
-    private func matchesStatusFilter(_ info: ChannelInfo, filter: ChannelStatusFilter) -> Bool {
-        switch filter {
-        case .all:
-            return true
-        case .online:
-            return info.isOnline && !info.isInvalid
-        case .recording:
-            return info.isActivelyRecording && !info.isInvalid
-        case .paused:
-            return info.isOnline && !info.isAutoRecordEnabled && !info.isPausedBySessionLimit && !info.isInvalid
-        case .autoRecordEnabled:
-            return info.isAutoRecordEnabled && !info.isInvalid
-        case .limitReached:
-            return info.isPausedBySessionLimit && !info.isInvalid
-        case .offline:
-            return !info.isOnline && !info.isPausedBySessionLimit && !info.isInvalid
-        case .invalid:
-            return info.isInvalid
-        }
-    }
-
-    private func matchesGenderFilter(_ info: ChannelInfo, filter: String?) -> Bool {
-        guard let filter = filter, !filter.isEmpty else {
-            return true
-        }
-        guard let gender = info.bioMetadata?.gender else {
-            return false
-        }
-        return gender.localizedCaseInsensitiveContains(filter)
     }
 
     private var availableGenders: [String] {
@@ -4391,56 +4493,12 @@ struct ChannelDetailView: View {
                         .disabled(!canGoNext)
                     }
 
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(statusIndicatorColor(info: info))
-                            .frame(width: 10, height: 10)
-                        Text(statusLabel(info: info))
-                            .font(.subheadline)
-                            .fontWeight(.semibold)
-                            .foregroundColor(info.isInvalid ? .red : .primary)
-                            .lineLimit(1)
-
-                        if info.consecutiveSegmentFailures > 0 {
-                            Text("Degraded")
-                                .font(.caption2)
-                                .fontWeight(.semibold)
-                                .foregroundColor(.orange)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.14))
-                                .cornerRadius(6)
-                        }
-
-                        if info.timelineMismatchCount > 0 {
-                            Text("Timeline Mismatch x\(info.timelineMismatchCount)")
-                                .font(.caption2)
-                                .fontWeight(.semibold)
-                                .foregroundColor(.red)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.red.opacity(0.14))
-                                .cornerRadius(6)
-                        }
-
-                        if info.isOnline && info.isNoPersonDetected && !info.isInvalid {
-                            Text("No Person \(formatNoPersonDuration(info.noPersonDurationSeconds))")
-                                .font(.caption2)
-                                .fontWeight(.semibold)
-                                .foregroundColor(.orange)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.14))
-                                .cornerRadius(6)
-                                .lineLimit(1)
-                        }
-                    }
+                    BioMetadataView(info: info, manager: manager, username: username)
 
                     ChannelInfoView(info: info)
 
-                    BioMetadataView(info: info, manager: manager, username: username)
-
                     recordingsSection(info: info)
+
                 }
                 .padding(.horizontal, sidebarHorizontalInset)
             }
@@ -4538,47 +4596,6 @@ struct ChannelDetailView: View {
         .frame(maxHeight: .infinity, alignment: .top)
     }
 
-    private func statusLabel(info: ChannelInfo) -> String {
-        if info.isInvalid {
-            return "Invalid (404)"
-        }
-        if info.isManualRecording {
-            return "Manual Recording"
-        }
-        if info.isWaitingForRecordingSlot {
-            return info.isOnline ? "Waiting Live" : "Offline"
-        }
-        if info.isActivelyRecording {
-            return "Recording"
-        }
-        if !info.isAutoRecordEnabled {
-            return info.isOnline ? "Paused (Online)" : "Paused"
-        }
-        if info.isOnline {
-            return "Online"
-        }
-        return "Offline"
-    }
-
-    private func statusIndicatorColor(info: ChannelInfo) -> Color {
-        if info.isInvalid {
-            return .red
-        }
-        if info.isWaitingForRecordingSlot {
-            return info.isOnline ? .blue : .gray
-        }
-        if info.isActivelyRecording {
-            return .green
-        }
-        if !info.isAutoRecordEnabled {
-            return .orange
-        }
-        if info.isOnline {
-            return .mint
-        }
-        return .gray
-    }
-    
     private func updateInfo() {
         Task { @MainActor in
             let preservedThumbnailPath = info?.thumbnailPath ?? initialInfo?.thumbnailPath
@@ -7143,97 +7160,156 @@ struct ChannelInfoView: View {
     let info: ChannelInfo
     
     var body: some View {
-        VStack(spacing: 6) {
-            // Session & Recording settings (2-column grid)
-            LazyVGrid(columns: [
-                GridItem(.flexible()),
-                GridItem(.flexible())
-            ], spacing: 4) {
-                InfoCard(title: "Duration", value: info.duration, icon: "clock")
-                InfoCard(title: "File Size", value: info.filesize, icon: "doc")
-                InfoCard(title: "Split After Duration", value: info.maxDuration, icon: "timer")
-                InfoCard(title: "Split After File Size", value: info.maxFilesize, icon: "externaldrive")
-            }
-            
-            if let filename = info.filename {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Current File")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                    Text((filename as NSString).lastPathComponent)
-                        .font(.system(.caption, design: .monospaced))
-                        .lineLimit(1)
-                        .textSelection(.enabled)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(NSColor.controlBackgroundColor))
-                .cornerRadius(8)
-            }
-            
-            // Live stream status info (2-column grid)
-            LazyVGrid(columns: [
-                GridItem(.flexible()),
-                GridItem(.flexible())
-            ], spacing: 4) {
-                if let streamedAt = info.streamedAt {
-                    InfoCard(title: "Stream Started", value: streamedAt, icon: "play.circle")
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Channel Status")
+                        .font(.subheadline)
+                        .fontWeight(.semibold)
+                    Spacer()
+                    Text(channelStatusLabel)
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                        .foregroundColor(channelStatusColor)
                 }
 
-                if let lastOnlineAt = info.lastOnlineAt {
-                    InfoCard(title: "Last Online", value: lastOnlineAt, icon: "clock.badge.checkmark")
-                }
-
-                if info.isOnline {
-                    let personDetectionText: String = {
-                        if let isPersonDetected = info.isPersonDetected {
-                            return isPersonDetected ? "Detected" : "Not detected"
+                LazyVGrid(columns: [
+                    GridItem(.flexible()),
+                    GridItem(.flexible())
+                ], spacing: 4) {
+                    if info.isOnline && !info.isInvalid {
+                        if let onlineSinceAt = info.onlineSinceAt {
+                            InfoCard(title: "Online Since", value: onlineSinceAt, icon: "clock")
                         }
-                        return info.isNoPersonDetected
-                            ? "Not detected · \(formatNoPersonDuration(info.noPersonDurationSeconds))"
-                            : "Detected"
-                    }()
+                    } else if let lastOnlineAt = info.lastOnlineAt {
+                        InfoCard(title: "Last Online", value: lastOnlineAt, icon: "clock.badge.checkmark")
+                    }
 
-                    let personDetectionColor: Color = {
-                        if let isPersonDetected = info.isPersonDetected {
-                            return isPersonDetected ? .primary : .orange
-                        }
-                        return info.isNoPersonDetected ? .orange : .primary
-                    }()
+                    if info.isOnline && !info.isInvalid {
+                        let personDetectionText: String = {
+                            if let isPersonDetected = info.isPersonDetected {
+                                return isPersonDetected ? "Detected" : "Not detected"
+                            }
+                            return info.isNoPersonDetected
+                                ? "Not detected · \(formatNoPersonDuration(info.noPersonDurationSeconds))"
+                                : "Detected"
+                        }()
 
-                    ColoredInfoCard(title: "Person Detection", value: personDetectionText, icon: "figure.stand", valueColor: personDetectionColor)
+                        let personDetectionColor: Color = {
+                            if let isPersonDetected = info.isPersonDetected {
+                                return isPersonDetected ? .primary : .orange
+                            }
+                            return info.isNoPersonDetected ? .orange : .primary
+                        }()
+
+                        ColoredInfoCard(title: "Person Detection", value: personDetectionText, icon: "figure.stand", valueColor: personDetectionColor)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Recording Status")
+                        .font(.subheadline)
+                        .fontWeight(.semibold)
+                    Spacer()
+                    Text(recordingStatusLabel)
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                        .foregroundColor(recordingStatusColor)
                 }
 
-                ColoredInfoCard(
-                    title: "Segment Retries",
-                    value: "\(info.segmentRetryCount)",
-                    icon: "arrow.triangle.2.circlepath",
-                    valueColor: .primary
-                )
-
-                ColoredInfoCard(
-                    title: "Segment Failures",
-                    value: "\(info.consecutiveSegmentFailures)",
-                    icon: "exclamationmark.circle",
-                    valueColor: info.consecutiveSegmentFailures > 0 ? .orange : .primary
-                )
-
-                ColoredInfoCard(
-                    title: "Timeline Mismatches",
-                    value: "\(info.timelineMismatchCount)",
-                    icon: "exclamationmark.triangle",
-                    valueColor: info.timelineMismatchCount > 0 ? .red : .primary
-                )
-
-                if let lastFailureAt = info.lastSegmentFailureAt {
-                    InfoCard(title: "Last Segment Failure", value: lastFailureAt, icon: "clock.badge.xmark")
+                LazyVGrid(columns: [
+                    GridItem(.flexible()),
+                    GridItem(.flexible())
+                ], spacing: 4) {
+                    InfoCard(title: "Duration", value: info.duration, icon: "clock")
+                    InfoCard(title: "File Size", value: info.filesize, icon: "doc")
+                    InfoCard(title: "Split After Duration", value: info.maxDuration, icon: "timer")
+                    InfoCard(title: "Split After File Size", value: info.maxFilesize, icon: "externaldrive")
                 }
 
-                if let lastTimelineMismatchAt = info.lastTimelineMismatchAt {
-                    InfoCard(title: "Last Timeline Mismatch", value: lastTimelineMismatchAt, icon: "clock.badge.xmark")
+                if let filename = info.filename {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Current File")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        Text((filename as NSString).lastPathComponent)
+                            .font(.system(.caption, design: .monospaced))
+                            .lineLimit(1)
+                            .textSelection(.enabled)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(NSColor.controlBackgroundColor))
+                    .cornerRadius(8)
+                }
+
+                LazyVGrid(columns: [
+                    GridItem(.flexible()),
+                    GridItem(.flexible())
+                ], spacing: 4) {
+                    if let streamedAt = info.streamedAt {
+                        InfoCard(title: "Recording Started", value: streamedAt, icon: "play.circle")
+                    }
+
+                    ColoredInfoCard(
+                        title: "Segment Retries",
+                        value: "\(info.segmentRetryCount)",
+                        icon: "arrow.triangle.2.circlepath",
+                        valueColor: .primary
+                    )
+
+                    ColoredInfoCard(
+                        title: "Segment Failures",
+                        value: "\(info.consecutiveSegmentFailures)",
+                        icon: "exclamationmark.circle",
+                        valueColor: info.consecutiveSegmentFailures > 0 ? .orange : .primary
+                    )
+
+                    ColoredInfoCard(
+                        title: "Timeline Mismatches",
+                        value: "\(info.timelineMismatchCount)",
+                        icon: "exclamationmark.triangle",
+                        valueColor: info.timelineMismatchCount > 0 ? .red : .primary
+                    )
+
+                    if let lastFailureAt = info.lastSegmentFailureAt {
+                        InfoCard(title: "Last Segment Failure", value: lastFailureAt, icon: "clock.badge.xmark")
+                    }
+
+                    if let lastTimelineMismatchAt = info.lastTimelineMismatchAt {
+                        InfoCard(title: "Last Timeline Mismatch", value: lastTimelineMismatchAt, icon: "clock.badge.xmark")
+                    }
                 }
             }
         }
+    }
+
+    private var channelStatusLabel: String {
+        if info.isInvalid { return "Invalid" }
+        return info.isOnline ? "Online" : "Offline"
+    }
+
+    private var channelStatusColor: Color {
+        if info.isInvalid { return .red }
+        return info.isOnline ? .mint : .secondary
+    }
+
+    private var recordingStatusLabel: String {
+        if info.isManualRecording { return "Manual Recording" }
+        if info.isActivelyRecording { return "Recording" }
+        if info.isWaitingForRecordingSlot { return "Waiting for Slot" }
+        if info.isPausedBySessionLimit { return "Paused by Session Limit" }
+        if !info.isAutoRecordEnabled { return "Auto-Record Paused" }
+        if !info.globalRecordingEnabled { return "Recording Paused" }
+        return "Not Recording"
+    }
+
+    private var recordingStatusColor: Color {
+        if info.isActivelyRecording { return .green }
+        if info.isWaitingForRecordingSlot { return .blue }
+        return .secondary
     }
 }
 
