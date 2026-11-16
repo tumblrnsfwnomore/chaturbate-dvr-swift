@@ -143,7 +143,10 @@ struct RecordingLedgerDetail: Sendable {
 }
 
 actor RecordingLedger {
-    static let shared = RecordingLedger()
+    static let shared = RecordingLedger(
+        appFolder: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ChaturbateDVR")
+    )
     private static let legacyWorkingFilePrefix = "."
     /// Files modified more recently than this are treated as still being written.
     private static let workingFilePrefix = ".cbdvr_work_"
@@ -185,11 +188,14 @@ actor RecordingLedger {
     }
 
     private var database: OpaquePointer?
-    private var databaseURL: URL?
+    private let databaseURL: URL
 
-    func initialize(appFolder: URL) async {
-        let dbURL = appFolder.appendingPathComponent("recordings.sqlite")
-        _ = openIfNeeded(databaseURL: dbURL)
+    init(appFolder: URL) {
+        databaseURL = appFolder.appendingPathComponent("recordings.sqlite")
+    }
+
+    func initialize() async {
+        _ = openIfNeeded(databaseURL: databaseURL)
     }
 
     deinit {
@@ -205,7 +211,7 @@ actor RecordingLedger {
         container: String,
         startedAt: Date
     ) async -> Int64? {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return nil
         }
 
@@ -264,7 +270,7 @@ actor RecordingLedger {
         cloudflareBlockCount: Int,
         timelineMismatchCount: Int
     ) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -305,7 +311,7 @@ actor RecordingLedger {
         metadataJSON: String? = nil,
         createdAt: Date = Date()
     ) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -328,7 +334,7 @@ actor RecordingLedger {
     }
 
     func markFinalizing(recordingID: Int64) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -348,7 +354,7 @@ actor RecordingLedger {
     }
 
     func markPersonDetected(recordingID: Int64, detectedAt: Date) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -381,7 +387,7 @@ actor RecordingLedger {
         wasRemuxed: Bool,
         status: String
     ) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -441,7 +447,7 @@ actor RecordingLedger {
     }
 
     func renameChannel(oldUsername: String, newUsername: String) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -472,7 +478,7 @@ actor RecordingLedger {
         defaultOutputRoot: String,
         repairedPaths: Set<String>
     ) async -> RecordingBackfillSummary {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return RecordingBackfillSummary(inserted: 0, skippedExisting: 0, missingAdded: 0)
         }
 
@@ -522,7 +528,7 @@ actor RecordingLedger {
     }
 
     func reconcileFilesystem(rootPath: String) async -> RecordingReconcileSummary {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return RecordingReconcileSummary(checked: 0, moved: 0, missing: 0, recovered: 0)
         }
 
@@ -734,7 +740,7 @@ actor RecordingLedger {
     }
 
     func recoverAbandonedActiveRecordings(activeBefore cutoffUnix: Int64) async -> ActiveRecordingRecoverySummary {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return ActiveRecordingRecoverySummary(checked: 0, finalizedWithWarning: 0, markedMissing: 0, autoRepairCandidates: [])
         }
 
@@ -942,7 +948,7 @@ actor RecordingLedger {
     }
 
     func cleanupOrphanAudioSidecars(rootPath: String) async -> OrphanAudioCleanupSummary {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return OrphanAudioCleanupSummary(scanned: 0, removed: 0, failed: 0)
         }
 
@@ -972,7 +978,7 @@ actor RecordingLedger {
     }
 
     func fetchLibraryEntries(limit: Int? = nil, includeMissing: Bool = false) async -> [RecordingLedgerEntry] {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return []
         }
 
@@ -997,9 +1003,9 @@ actor RecordingLedger {
 
         if !includeMissing {
             sql += " WHERE (COALESCE(r.file_exists, 0) = 1 OR r.status IN ('active', 'finalizing'))"
-            sql += " AND r.status != 'deleted'"
+            sql += " AND r.status NOT IN ('deleted', 'discarded')"
         } else {
-            sql += " WHERE r.status != 'deleted'"
+            sql += " WHERE r.status NOT IN ('deleted', 'discarded')"
         }
         sql += " ORDER BY COALESCE(r.file_last_modified_at, r.ended_at, r.updated_at, r.created_at, 0) DESC"
 
@@ -1051,8 +1057,36 @@ actor RecordingLedger {
         return entries
     }
 
+    func fetchLatestRecordingTimestampsByChannel() async -> [String: Int64] {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
+            return [:]
+        }
+
+        let sql = """
+        SELECT
+            c.username,
+            MAX(COALESCE(r.started_at, r.ended_at, r.file_last_modified_at, r.updated_at, r.created_at, 0))
+        FROM recordings r
+        JOIN channels c ON c.id = r.channel_id
+        WHERE r.status NOT IN ('deleted', 'discarded')
+        GROUP BY c.id
+        """
+        guard let statement = prepare(database: database, sql: sql) else { return [:] }
+        defer { sqlite3_finalize(statement) }
+
+        var timestamps: [String: Int64] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let username = columnText(statement: statement, index: 0) else { continue }
+            let timestamp = sqlite3_column_int64(statement, 1)
+            if timestamp > 0 {
+                timestamps[username] = timestamp
+            }
+        }
+        return timestamps
+    }
+
     func fetchSplitGroupMembership() async -> [SplitGroupMembershipRow] {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return []
         }
         let sql = """
@@ -1060,7 +1094,7 @@ actor RecordingLedger {
         FROM recordings r
         JOIN channels c ON c.id = r.channel_id
         WHERE r.split_group_id IS NOT NULL
-          AND r.status != 'deleted'
+          AND r.status NOT IN ('deleted', 'discarded')
         ORDER BY r.split_group_id, COALESCE(r.started_at, 0)
         """
         guard let statement = prepare(database: database, sql: sql) else { return [] }
@@ -1083,7 +1117,7 @@ actor RecordingLedger {
 
     /// Detaches every member of a split group so it no longer shows as a pending combine.
     func clearSplitGroup(groupID: Int64) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()),
+        guard let database = openIfNeeded(databaseURL: databaseURL),
               let statement = prepare(
                 database: database,
                 sql: "UPDATE recordings SET split_group_id = NULL WHERE split_group_id = ?;"
@@ -1098,7 +1132,7 @@ actor RecordingLedger {
         includeMissing: Bool = false,
         limit: Int? = nil
     ) async -> [RecordingLedgerEntry] {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return []
         }
 
@@ -1125,7 +1159,7 @@ actor RecordingLedger {
         if !includeMissing {
             sql += " AND (COALESCE(r.file_exists, 0) = 1 OR r.status = 'active')"
         }
-        sql += " AND r.status != 'deleted'"
+        sql += " AND r.status NOT IN ('deleted', 'discarded')"
         sql += " ORDER BY COALESCE(r.file_last_modified_at, r.ended_at, r.updated_at, r.created_at, 0) DESC"
 
         if let limit, limit > 0 {
@@ -1179,7 +1213,7 @@ actor RecordingLedger {
     }
 
     func fetchRecordingDetail(filePath: String) async -> RecordingLedgerDetail? {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return nil
         }
 
@@ -1281,7 +1315,7 @@ actor RecordingLedger {
         mediaDurationSeconds: Double?,
         checkedAt: Date = Date()
     ) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -1317,7 +1351,7 @@ actor RecordingLedger {
         trimStartSeconds: Double,
         trimEndSeconds: Double
     ) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -1390,7 +1424,7 @@ actor RecordingLedger {
         trimStartSeconds: Double,
         trimEndSeconds: Double
     ) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -1537,7 +1571,7 @@ actor RecordingLedger {
         endedAt: Date? = nil,
         createdAt: Date? = nil
     ) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -1644,7 +1678,7 @@ actor RecordingLedger {
     }
 
     func fetchStatusByPath(paths: [String]) async -> [String: String] {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return [:]
         }
 
@@ -1686,7 +1720,7 @@ actor RecordingLedger {
     }
 
     func markRecordingMovedToTrash(recordingID: Int64, filePath: String) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -1724,7 +1758,7 @@ actor RecordingLedger {
     /// Moves a `completed_invalid` row back to `completed_with_remux_warning` so a manual retry
     /// sticks: ledger status overrides the in-memory repair index on every refresh.
     func requeueInvalidForRepair(filePath: String) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -1744,7 +1778,7 @@ actor RecordingLedger {
     }
 
     func markAutoRepairOutcome(filePath: String, failureReason: String?) async {
-        guard let database = openIfNeeded(databaseURL: databaseURL ?? defaultDatabaseURL()) else {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
         }
 
@@ -1819,16 +1853,9 @@ actor RecordingLedger {
         }
 
         self.database = db
-        self.databaseURL = databaseURL
         configureDatabase(database: db)
         createSchema(database: db)
         return db
-    }
-
-    private func defaultDatabaseURL() -> URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let appFolder = appSupport.appendingPathComponent("ChaturbateDVR")
-        return appFolder.appendingPathComponent("recordings.sqlite")
     }
 
     private func configureDatabase(database: OpaquePointer) {
@@ -1953,7 +1980,7 @@ actor RecordingLedger {
         FROM recordings
         WHERE channel_id = ?
           AND id != ?
-          AND status != 'deleted'
+          AND status NOT IN ('deleted', 'discarded')
           AND COALESCE(started_at, 0) <= ?
         ORDER BY COALESCE(started_at, 0) DESC
         LIMIT 1
@@ -2001,7 +2028,7 @@ actor RecordingLedger {
         let sql = """
         SELECT id, channel_id, COALESCE(started_at, 0), COALESCE(ended_at, updated_at, created_at, 0)
         FROM recordings
-        WHERE status != 'deleted'
+        WHERE status NOT IN ('deleted', 'discarded')
         ORDER BY channel_id, COALESCE(started_at, 0)
         """
         guard let statement = prepare(database: database, sql: sql) else { return }
@@ -2067,6 +2094,35 @@ actor RecordingLedger {
         if currentVersion < 3 {
             backfillSplitGroups(database: database)
             setDatabaseUserVersion(database: database, version: 3)
+        }
+
+        if currentVersion < 4 {
+            let result = sqlite3_exec(
+                database,
+                """
+                UPDATE recordings
+                SET status = 'discarded', missing_since = NULL
+                WHERE status = 'missing'
+                  AND file_exists = 0
+                  AND ended_at IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1 FROM recording_events e
+                    WHERE e.recording_id = recordings.id
+                      AND e.created_at >= COALESCE(recordings.started_at, 0)
+                      AND e.event_type = 'channel_log'
+                      AND (e.message = 'Discarding empty recording file (ffmpeg wrote no media)'
+                           OR e.message LIKE 'Discarding short fragment after break detection (%')
+                  );
+                """,
+                nil,
+                nil,
+                nil
+            )
+            if result == SQLITE_OK {
+                setDatabaseUserVersion(database: database, version: 4)
+            } else {
+                NSLog("Could not repair discarded recording records: %s", sqlite3_errmsg(database))
+            }
         }
     }
 
@@ -2306,7 +2362,7 @@ actor RecordingLedger {
         let sql = """
         SELECT id, file_path, status, COALESCE(file_size_bytes, 0), COALESCE(file_last_modified_at, 0)
         FROM recordings
-        WHERE status NOT IN ('active', 'finalizing', 'deleted')
+        WHERE status NOT IN ('active', 'finalizing', 'deleted', 'discarded')
         """
 
         guard let statement = prepare(database: database, sql: sql) else { return [] }

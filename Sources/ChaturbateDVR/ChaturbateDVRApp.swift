@@ -263,7 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct ChaturbateDVRApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var manager = ChannelManager()
+    @StateObject private var manager = ChannelManager.makeApplicationManager()
     
     var body: some Scene {
         WindowGroup {

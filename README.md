@@ -214,6 +214,11 @@ Requirements:
 
 ## Development
 
+Tests that create a channel manager must use `ChannelManager(testingAppFolder:)`
+with a temporary directory, not `makeApplicationManager()`. The test initializer
+uses a separate ledger and does not start recovery or background workers. Create
+independent `RecordingLedger` instances with a temporary app folder as well.
+
 ### Project Structure
 
 ```text

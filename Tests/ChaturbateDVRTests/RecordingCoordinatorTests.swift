@@ -75,7 +75,8 @@ final class RecordingCoordinatorTests: XCTestCase {
         let recordingRequestCoordinator = RequestCoordinator(maxConcurrent: 8)
         let recordingCoordinator = RecordingCoordinator(maxConcurrent: 1)
         let manualRecordingSlotManager = ManualRecordingSlotManager()
-        let recordingLedger = RecordingLedger()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let recordingLedger = RecordingLedger(appFolder: directory)
 
         let channel = Channel(
             config: config,
@@ -171,7 +172,7 @@ final class RecordingCoordinatorTests: XCTestCase {
     }
 
     func testSplitRecordingRejectsInvalidRanges() async throws {
-        let manager = await MainActor.run { ChannelManager() }
+        let manager = await MainActor.run { makeIsolatedManager() }
 
         do {
             _ = try await manager.splitRecording(path: "/tmp/does-not-exist.mp4", startSeconds: 2, endSeconds: 1, saveAsNewFile: true)
@@ -184,7 +185,7 @@ final class RecordingCoordinatorTests: XCTestCase {
     }
 
     func testCombineRecordingsRequiresMultipleValidInputs() async throws {
-        let manager = await MainActor.run { ChannelManager() }
+        let manager = await MainActor.run { makeIsolatedManager() }
         let singlePath = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("combine-single-test.mp4")
         try? FileManager.default.removeItem(at: singlePath)
 
@@ -199,11 +200,11 @@ final class RecordingCoordinatorTests: XCTestCase {
     }
 
     @MainActor
-    func testRepairMaintenanceDoesNotStartWithoutPendingStates() {
-        let manager = ChannelManager()
+    func testRepairMaintenanceStartsForUnscannedRoot() {
+        let manager = makeIsolatedManager()
         let outputPath = manager.appConfig.getOutputPath()
 
-        XCTAssertFalse(manager.shouldStartRecordingRepairMaintenance(for: outputPath, forceRescan: false))
+        XCTAssertTrue(manager.shouldStartRecordingRepairMaintenance(for: outputPath, forceRescan: false))
     }
 
     func testRepairPathsCanonicalizeSymlinksAndAliases() throws {
@@ -226,7 +227,7 @@ final class RecordingCoordinatorTests: XCTestCase {
 
     @MainActor
     func testInProgressManualRecordingsStayLockedFromPendingScan() {
-        let manager = ChannelManager()
+        let manager = makeIsolatedManager()
 
         XCTAssertEqual(
             manager.recordingRepairState(for: "/tmp/manual-recording.mp4", fileExtension: "mp4", recordingStatus: "Active"),
@@ -242,6 +243,37 @@ final class RecordingCoordinatorTests: XCTestCase {
             manager.recordingRepairState(for: "/tmp/finalizing_manual-recording.mp4", fileExtension: "mp4", recordingStatus: "FINALIZING"),
             .unsupported
         )
+    }
+
+    @MainActor
+    func testIsolatedManagerUsesItsOwnLedgerWithoutStartingRecovery() async throws {
+        let directory = makeIsolatedDirectory()
+        let ledger = RecordingLedger(appFolder: directory)
+        let path = directory.appendingPathComponent("active.mp4").path
+        let id = await ledger.startRecording(
+            channelUsername: "test", filePath: path, workingFilePath: nil,
+            container: "mp4", startedAt: Date(timeIntervalSince1970: 1)
+        )
+        XCTAssertNotNil(id)
+
+        let manager = ChannelManager(testingAppFolder: directory)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let detail = await manager.getRecordingDetail(path: path)
+        XCTAssertEqual(detail?.status, "active")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("recordings.sqlite").path))
+    }
+
+    @MainActor
+    private func makeIsolatedManager() -> ChannelManager {
+        ChannelManager(testingAppFolder: makeIsolatedDirectory())
+    }
+
+    private func makeIsolatedDirectory() -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock {
+            try FileManager.default.removeItem(at: directory)
+        }
+        return directory
     }
 
     private func withTimeout<T>(seconds: TimeInterval, operation: @escaping () async -> T) async -> T? {

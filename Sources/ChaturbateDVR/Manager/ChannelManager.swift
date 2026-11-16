@@ -604,10 +604,17 @@ class ChannelManager: ObservableObject {
         return max(8, min(50, maxRecordings * 2)) // 2x slots, capped at 50
     }
 
-    init() {
-        Task { await FileLogger.shared.log("[app] launched \(AppBuildInfo.label)") }
+    static func makeApplicationManager() -> ChannelManager {
+        ChannelManager(isolatedAppFolder: nil)
+    }
+
+    convenience init(testingAppFolder: URL) {
+        self.init(isolatedAppFolder: testingAppFolder)
+    }
+
+    private init(isolatedAppFolder: URL?) {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let appFolder = appSupport.appendingPathComponent("ChaturbateDVR")
+        let appFolder = isolatedAppFolder ?? appSupport.appendingPathComponent("ChaturbateDVR")
         try? FileManager.default.createDirectory(at: appFolder, withIntermediateDirectories: true)
         configURL = appFolder.appendingPathComponent("channels.json")
         appConfigURL = appFolder.appendingPathComponent("appconfig.json")
@@ -623,12 +630,20 @@ class ChannelManager: ObservableObject {
         recordingCoordinator = RecordingCoordinator(maxConcurrent: 0, staleWaitTimeoutSeconds: 90)
         manualRecordingSlotManager = ManualRecordingSlotManager()
         statusCheckRateLimiter = StatusCheckRateLimiter()
-        recordingLedger = RecordingLedger.shared
+        recordingLedger = isolatedAppFolder.map { RecordingLedger(appFolder: $0) } ?? RecordingLedger.shared
+
+        if isolatedAppFolder != nil {
+            appConfig.outputDirectory = appFolder.appendingPathComponent("recordings").path
+            isHydratingChannels = false
+            return
+        }
+
+        Task { await FileLogger.shared.log("[app] launched \(AppBuildInfo.label)") }
         let launchUnix = Self.processLaunchUnix
         let shouldRunStartupRecovery = Self.claimStartupRecovery()
 
         Task {
-            await recordingLedger.initialize(appFolder: appFolder)
+            await recordingLedger.initialize()
 
             guard shouldRunStartupRecovery else { return }
             let recovered = await recordingLedger.recoverAbandonedActiveRecordings(activeBefore: launchUnix)
