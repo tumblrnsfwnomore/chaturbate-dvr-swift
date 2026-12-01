@@ -1,6 +1,6 @@
 import Foundation
 
-enum ChaturbateError: LocalizedError {
+enum CamSiteError: LocalizedError {
     case invalidChannel
     case channelOffline
     case authenticationRequired
@@ -11,6 +11,7 @@ enum ChaturbateError: LocalizedError {
     case networkError(String)
     case parsingError(String)
     case fileError(String)
+    case unsupportedSite(String)
     
     var errorDescription: String? {
         switch self {
@@ -34,6 +35,10 @@ enum ChaturbateError: LocalizedError {
             return "Parsing error: \(message)"
         case .fileError(let message):
             return "File error: \(message)"
+        case .unsupportedSite(let siteID):
+            return "Unsupported cam site: \(siteID)"
         }
     }
 }
+
+typealias ChaturbateError = CamSiteError

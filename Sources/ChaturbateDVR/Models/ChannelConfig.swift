@@ -29,8 +29,9 @@ struct BioMetadata: Codable, Equatable {
 }
 
 struct ChannelConfig: Codable, Identifiable {
-    var id: String { username }
+    var id: String { "\(siteID.rawValue):\(username)" }
     var isAutoRecordEnabled: Bool
+    var siteID: CamSiteID
     var username: String
     var outputDirectory: String
     var framerate: Int
@@ -49,6 +50,7 @@ struct ChannelConfig: Codable, Identifiable {
     
     init(
         isAutoRecordEnabled: Bool = true,
+        siteID: CamSiteID = .chaturbate,
         username: String,
         outputDirectory: String = "",
         framerate: Int = 30,
@@ -66,6 +68,7 @@ struct ChannelConfig: Codable, Identifiable {
         aliases: [String] = []
     ) {
         self.isAutoRecordEnabled = isAutoRecordEnabled
+        self.siteID = siteID
         self.username = Self.sanitizeUsername(username)
         self.outputDirectory = outputDirectory
         self.framerate = framerate
@@ -86,6 +89,7 @@ struct ChannelConfig: Codable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case isAutoRecordEnabled
         case isPaused // legacy key for backward compatibility
+        case siteID
         case username
         case outputDirectory
         case framerate
@@ -115,6 +119,7 @@ struct ChannelConfig: Codable, Identifiable {
         } else {
             isAutoRecordEnabled = true // default to enabled if neither key exists
         }
+        siteID = try container.decodeIfPresent(CamSiteID.self, forKey: .siteID) ?? .chaturbate
         username = Self.sanitizeUsername(try container.decode(String.self, forKey: .username))
         outputDirectory = try container.decodeIfPresent(String.self, forKey: .outputDirectory) ?? ""
         framerate = try container.decode(Int.self, forKey: .framerate)
@@ -135,6 +140,7 @@ struct ChannelConfig: Codable, Identifiable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(isAutoRecordEnabled, forKey: .isAutoRecordEnabled)
+        try container.encode(siteID, forKey: .siteID)
         try container.encode(username, forKey: .username)
         try container.encode(outputDirectory, forKey: .outputDirectory)
         try container.encode(framerate, forKey: .framerate)
@@ -172,7 +178,8 @@ struct ChannelConfig: Codable, Identifiable {
 }
 
 struct ChannelInfo: Identifiable {
-    var id: String { username }
+    var id: String { "\(siteID.rawValue):\(username)" }
+    var siteID: CamSiteID = .chaturbate
     var isOnline: Bool
     var isAutoRecordEnabled: Bool
     var isRecordingSessionBlocked: Bool
