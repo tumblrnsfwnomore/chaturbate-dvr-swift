@@ -37,21 +37,59 @@ enum ChannelSortOption: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private struct ChannelTagFilterMenu: View {
+    let availableTags: [String]
+    @Binding var selectedTags: Set<String>
+
+    var body: some View {
+        Menu {
+            if !selectedTags.isEmpty {
+                Button("Clear Tag Filters") {
+                    selectedTags.removeAll()
+                }
+                Divider()
+            }
+
+            ForEach(availableTags, id: \.self) { tag in
+                Button {
+                    if selectedTags.contains(tag) {
+                        selectedTags.remove(tag)
+                    } else {
+                        selectedTags.insert(tag)
+                    }
+                } label: {
+                    if selectedTags.contains(tag) {
+                        Label(tag, systemImage: "checkmark")
+                    } else {
+                        Text(tag)
+                    }
+                }
+            }
+        } label: {
+            Label(selectedTags.isEmpty ? "Tags" : "Tags (\(selectedTags.count))", systemImage: "tag")
+        }
+        .disabled(availableTags.isEmpty)
+        .help("Show channels matching any selected tag")
+    }
+}
+
 enum ChannelListOrdering {
     static func filteredAndSorted(
         _ channelInfos: [ChannelInfo],
         searchText: String,
         statusFilter: ChannelStatusFilter,
         genderFilter: String?,
+        tagFilters: Set<String>,
         sortOption: ChannelSortOption,
         lastRecordedAtByUsername: [String: Int64]
     ) -> [ChannelInfo] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = channelInfos.filter { info in
-            let matchesSearch = query.isEmpty || info.username.localizedCaseInsensitiveContains(query)
+            let matchesSearchText = matchesSearch(info, query: query)
             let matchesStatus = matchesStatusFilter(info, filter: statusFilter)
             let matchesGender = matchesGenderFilter(info, filter: genderFilter)
-            return matchesSearch && matchesStatus && matchesGender
+            let matchesTags = matchesTagFilter(info, filters: tagFilters)
+            return matchesSearchText && matchesStatus && matchesGender && matchesTags
         }
 
         switch sortOption {
@@ -110,6 +148,20 @@ enum ChannelListOrdering {
         guard let filter, !filter.isEmpty else { return true }
         guard let gender = info.bioMetadata?.gender else { return false }
         return gender.localizedCaseInsensitiveContains(filter)
+    }
+
+    static func matchesTagFilter(_ info: ChannelInfo, filters: Set<String>) -> Bool {
+        guard !filters.isEmpty else { return true }
+        let channelTags = Set((info.bioMetadata?.tags ?? []).map { $0.lowercased() })
+        return !channelTags.isDisjoint(with: filters.map { $0.lowercased() })
+    }
+
+    private static func matchesSearch(_ info: ChannelInfo, query: String) -> Bool {
+        guard !query.isEmpty else { return true }
+        let normalizedQuery = query.hasPrefix("#") ? String(query.dropFirst()) : query
+        return info.username.localizedCaseInsensitiveContains(query)
+            || (!normalizedQuery.isEmpty
+                && (info.bioMetadata?.tags ?? []).contains { $0.localizedCaseInsensitiveContains(normalizedQuery) })
     }
 
     private static func nameAscending(_ lhs: ChannelInfo, _ rhs: ChannelInfo) -> Bool {
@@ -214,6 +266,7 @@ private struct TrimPlayerHeightLimit: ViewModifier {
 
 struct ContentView: View {
     @ObservedObject var manager: ChannelManager
+    @ObservedObject private var maintenanceTaskCenter = MaintenanceTaskCenter.shared
     @State private var showingAddChannel = false
     @State private var showingImportChannels = false
     @State private var showingSettings = false
@@ -232,6 +285,7 @@ struct ContentView: View {
     @State private var searchText: String = ""
     @State private var statusFilter: ChannelStatusFilter = .all
     @State private var genderFilter: String? = nil
+    @State private var selectedTagFilters: Set<String> = []
     @State private var channelSortOption: ChannelSortOption = .default
     @State private var lastRecordedAtByUsername: [String: Int64] = [:]
     @State private var lastRecordedSortDataRefreshAt = Date.distantPast
@@ -242,6 +296,15 @@ struct ContentView: View {
     @State private var recordingsRepairFilter: RecordingRepairFilter = .all
     @State private var recordingsSortOption: RecordingSortOption = .newest
     @State private var recordingsCurrentPage: Int = 0
+    @State private var recordingsIsGroupedByChannel: Bool = UserDefaults.standard.bool(forKey: "recordings.isGroupedByChannel")
+    @State private var recordingsSelectedChannelGroup: String?
+
+    private func persistRecordingGroupingPreference() {
+        UserDefaults.standard.set(
+            recordingsIsGroupedByChannel,
+            forKey: "recordings.isGroupedByChannel"
+        )
+    }
     
     var body: some View {
         NavigationSplitView {
@@ -283,7 +346,19 @@ struct ContentView: View {
                     Text("Channel").tag(DetailTab.channel)
                     Text("Recordings").tag(DetailTab.recordings)
                     Text("Recording").tag(DetailTab.recording)
-                    Text("Tasks").tag(DetailTab.tasks)
+                    Text("Tasks")
+                        .padding(.trailing, maintenanceTaskCenter.pendingCount > 0 ? 22 : 0)
+                        .overlay(alignment: .trailing) {
+                            if maintenanceTaskCenter.pendingCount > 0 {
+                                Text("\(maintenanceTaskCenter.pendingCount)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.accentColor, in: Capsule())
+                            }
+                        }
+                        .tag(DetailTab.tasks)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
@@ -363,8 +438,12 @@ struct ContentView: View {
         .onChange(of: channelSortOption) { _, _ in
             lastRecordedSortDataRefreshAt = .distantPast
         }
+        .onChange(of: recordingsIsGroupedByChannel) { _, _ in
+            persistRecordingGroupingPreference()
+        }
         .onDisappear {
             channelInfoTimer?.invalidate()
+            persistRecordingGroupingPreference()
         }
     }
 
@@ -382,6 +461,7 @@ struct ContentView: View {
                 searchText: $searchText,
                 statusFilter: $statusFilter,
                 genderFilter: $genderFilter,
+                selectedTagFilters: $selectedTagFilters,
                 sortOption: $channelSortOption,
                 lastRecordedAtByUsername: lastRecordedAtByUsername,
                 onOpenChannel: {
@@ -396,13 +476,17 @@ struct ContentView: View {
             RecordingsLibraryView(
                 manager: manager,
                 refreshGeneration: recordingsRefreshGeneration,
+                channelInfos: channelInfos,
                 searchText: $recordingsSearchText,
                 selectedChannelFilter: $recordingsSelectedChannelFilter,
+                selectedTagFilters: $selectedTagFilters,
                 isDateFilterEnabled: $recordingsIsDateFilterEnabled,
                 selectedDateFilter: $recordingsSelectedDateFilter,
                 repairFilter: $recordingsRepairFilter,
                 sortOption: $recordingsSortOption,
                 currentPage: $recordingsCurrentPage,
+                isGroupedByChannel: $recordingsIsGroupedByChannel,
+                selectedChannelGroup: $recordingsSelectedChannelGroup,
                 onOpenRecording: { path, channelUsername, navigationPaths in
                     selectedChannel = channelUsername
                     selectedRecordingPath = path
@@ -514,6 +598,7 @@ struct ContentView: View {
             searchText: searchText,
             statusFilter: statusFilter,
             genderFilter: genderFilter,
+            tagFilters: selectedTagFilters,
             sortOption: channelSortOption,
             lastRecordedAtByUsername: lastRecordedAtByUsername
         )
@@ -588,6 +673,7 @@ struct AllChannelsGridView: View {
     @Binding var searchText: String
     @Binding var statusFilter: ChannelStatusFilter
     @Binding var genderFilter: String?
+    @Binding var selectedTagFilters: Set<String>
     @Binding var sortOption: ChannelSortOption
     let lastRecordedAtByUsername: [String: Int64]
     var onOpenChannel: (() -> Void)? = nil
@@ -627,11 +713,16 @@ struct AllChannelsGridView: View {
                 VStack(spacing: 0) {
                     VStack(spacing: 8) {
                         HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            TextField("Filter by username", text: $searchText)
+                            TextField("Filter by username or tag", text: $searchText)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(minWidth: 240, idealWidth: 380, maxWidth: 520)
 
                             Spacer(minLength: 0)
+
+                            ChannelTagFilterMenu(
+                                availableTags: availableTags,
+                                selectedTags: $selectedTagFilters
+                            )
 
                             Picker("Sort", selection: $sortOption) {
                                 ForEach(ChannelSortOption.allCases) { option in
@@ -759,6 +850,7 @@ struct AllChannelsGridView: View {
             searchText: searchText,
             statusFilter: statusFilter,
             genderFilter: genderFilter,
+            tagFilters: selectedTagFilters,
             sortOption: sortOption,
             lastRecordedAtByUsername: lastRecordedAtByUsername
         )
@@ -780,6 +872,10 @@ struct AllChannelsGridView: View {
     private var availableGenders: [String] {
         let genders = Set(channelInfos.compactMap { $0.bioMetadata?.gender })
         return genders.sorted()
+    }
+
+    private var availableTags: [String] {
+        Set(channelInfos.flatMap { $0.bioMetadata?.tags ?? [] }).sorted()
     }
 
     private func countChip(_ title: String, count: Int, tint: Color, action: (() -> Void)? = nil) -> some View {
@@ -1073,8 +1169,100 @@ enum RecordingSortOption: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct RecordingChannelGroup<Item>: Identifiable {
+    let channelName: String
+    let items: [Item]
+    var id: String { channelName }
+}
+
+enum RecordingChannelGrouping {
+    static func groups<Item>(
+        from items: [Item],
+        channelName: (Item) -> String
+    ) -> [RecordingChannelGroup<Item>] {
+        var grouped: [String: [Item]] = [:]
+        for item in items {
+            let name = channelName(item)
+            grouped[name, default: []].append(item)
+        }
+        return grouped.map { RecordingChannelGroup(channelName: $0.key, items: $0.value) }
+    }
+
+    static func sorted<Item>(
+        _ groups: [RecordingChannelGroup<Item>],
+        sortOption: RecordingSortOption,
+        channelName: (Item) -> String,
+        modifiedAt: (Item) -> Date,
+        sizeBytes: (Item) -> Int64
+    ) -> [RecordingChannelGroup<Item>] {
+        groups.sorted { lhs, rhs in
+            switch sortOption {
+            case .newest:
+                let lhsDate = lhs.items.map(modifiedAt).max() ?? .distantPast
+                let rhsDate = rhs.items.map(modifiedAt).max() ?? .distantPast
+                if lhsDate == rhsDate {
+                    return lhs.channelName.localizedCaseInsensitiveCompare(rhs.channelName) == .orderedAscending
+                }
+                return lhsDate > rhsDate
+            case .oldest:
+                let lhsDate = lhs.items.map(modifiedAt).min() ?? .distantFuture
+                let rhsDate = rhs.items.map(modifiedAt).min() ?? .distantFuture
+                if lhsDate == rhsDate {
+                    return lhs.channelName.localizedCaseInsensitiveCompare(rhs.channelName) == .orderedAscending
+                }
+                return lhsDate < rhsDate
+            case .largest:
+                let lhsSize = lhs.items.reduce(Int64(0)) { $0 + sizeBytes($1) }
+                let rhsSize = rhs.items.reduce(Int64(0)) { $0 + sizeBytes($1) }
+                if lhsSize == rhsSize {
+                    return lhs.channelName.localizedCaseInsensitiveCompare(rhs.channelName) == .orderedAscending
+                }
+                return lhsSize > rhsSize
+            case .smallest:
+                let lhsSize = lhs.items.reduce(Int64(0)) { $0 + sizeBytes($1) }
+                let rhsSize = rhs.items.reduce(Int64(0)) { $0 + sizeBytes($1) }
+                if lhsSize == rhsSize {
+                    return lhs.channelName.localizedCaseInsensitiveCompare(rhs.channelName) == .orderedAscending
+                }
+                return lhsSize < rhsSize
+            case .filename:
+                return lhs.channelName.localizedCaseInsensitiveCompare(rhs.channelName) == .orderedAscending
+            case .channelAZ:
+                return lhs.channelName.localizedCaseInsensitiveCompare(rhs.channelName) == .orderedAscending
+            case .channelZA:
+                return lhs.channelName.localizedCaseInsensitiveCompare(rhs.channelName) == .orderedDescending
+            }
+        }
+    }
+}
+
+enum SplitRecordingSuggestionFilter {
+    static func matching(_ groups: [SplitRecordingGroup], visiblePaths: Set<String>) -> [SplitRecordingGroup] {
+        guard !visiblePaths.isEmpty else { return [] }
+        return groups.filter { group in
+            group.members.filter { visiblePaths.contains($0.path) }.count >= 2
+        }
+    }
+
+    static func filteredMembers(
+        from group: SplitRecordingGroup,
+        visiblePaths: Set<String>
+    ) -> SplitRecordingGroup? {
+        let members = group.members.filter { visiblePaths.contains($0.path) }
+        guard members.count >= 2 else { return nil }
+        return SplitRecordingGroup(
+            id: group.id,
+            channelUsername: group.channelUsername,
+            members: members,
+            missingCount: group.missingCount
+        )
+    }
+}
+
 private struct SplitGroupsSheet: View {
     @ObservedObject var manager: ChannelManager
+    let visiblePaths: Set<String>
+    let scopeDescription: String
     let onCombine: (SplitRecordingGroup) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var groups: [SplitRecordingGroup] = []
@@ -1094,11 +1282,15 @@ private struct SplitGroupsSheet: View {
                 .disabled(isLoading)
             }
 
+            Text(scopeDescription)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
             if isLoading {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if groups.isEmpty {
-                Text("No split recordings with combinable files.")
+                Text("No split recordings match the current filters.")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -1130,7 +1322,14 @@ private struct SplitGroupsSheet: View {
                                         await load()
                                         return
                                     }
-                                    onCombine(fresh)
+                                    guard let filteredFresh = SplitRecordingSuggestionFilter.filteredMembers(
+                                        from: fresh,
+                                        visiblePaths: visiblePaths
+                                    ) else {
+                                        await load()
+                                        return
+                                    }
+                                    onCombine(filteredFresh)
                                     dismiss()
                                 }
                             }
@@ -1163,7 +1362,8 @@ private struct SplitGroupsSheet: View {
 
     private func load() async {
         isLoading = true
-        groups = await manager.getSplitRecordingGroups()
+        let allGroups = await manager.getSplitRecordingGroups()
+        groups = SplitRecordingSuggestionFilter.matching(allGroups, visiblePaths: visiblePaths)
         isLoading = false
     }
 }
@@ -1682,13 +1882,17 @@ struct RecordingsLibraryView: View {
 
     @ObservedObject var manager: ChannelManager
     let refreshGeneration: Int
+    let channelInfos: [ChannelInfo]
     @Binding var searchText: String
     @Binding var selectedChannelFilter: String
+    @Binding var selectedTagFilters: Set<String>
     @Binding var isDateFilterEnabled: Bool
     @Binding var selectedDateFilter: Date
     @Binding var repairFilter: RecordingRepairFilter
     @Binding var sortOption: RecordingSortOption
     @Binding var currentPage: Int
+    @Binding var isGroupedByChannel: Bool
+    @Binding var selectedChannelGroup: String?
     var onOpenRecording: ((String, String, [String]) -> Void)? = nil
     var onOpenTasks: (() -> Void)? = nil
 
@@ -1706,6 +1910,8 @@ struct RecordingsLibraryView: View {
     @State private var totalAllRecordingsBytes: Int64 = 0
     @State private var cachedVisibleRecordings: [RecordingLibraryItem] = []
     @State private var cachedPageRecordings: [RecordingLibraryItem] = []
+    @State private var cachedChannelGroups: [RecordingChannelGroup<RecordingLibraryItem>] = []
+    @State private var cachedPageChannelGroups: [RecordingChannelGroup<RecordingLibraryItem>] = []
     @State private var cachedVisibleBytes: Int64 = 0
     @State private var lastDiskRescanAt: Date?
     @State private var lastRecordingsRefreshAt: Date?
@@ -1741,6 +1947,12 @@ struct RecordingsLibraryView: View {
             let pages = cachedTotalPages
             let safePage = min(currentPage, pages - 1)
             let pageItems = cachedPageRecordings
+            let showingCount = isGroupedByChannel && selectedChannelGroup == nil
+                ? cachedPageChannelGroups.count
+                : pageItems.count
+            let pageTotalCount = isGroupedByChannel && selectedChannelGroup == nil
+                ? cachedChannelGroups.count
+                : visible.count
 
             VStack(spacing: 0) {
                 VStack(spacing: 8) {
@@ -1757,6 +1969,10 @@ struct RecordingsLibraryView: View {
                         .pickerStyle(.menu)
                         .frame(width: 120)
 
+                        Toggle("Group by Channel", isOn: $isGroupedByChannel)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+
                         Picker("Channel", selection: $selectedChannelFilter) {
                             Text("All Channels").tag("All Channels")
                             ForEach(channelOptions, id: \.self) { channel in
@@ -1765,6 +1981,11 @@ struct RecordingsLibraryView: View {
                         }
                         .pickerStyle(.menu)
                         .frame(width: 170)
+
+                        ChannelTagFilterMenu(
+                            availableTags: availableTags,
+                            selectedTags: $selectedTagFilters
+                        )
 
                         HStack(spacing: 6) {
                             Button {
@@ -1860,11 +2081,14 @@ struct RecordingsLibraryView: View {
                             .buttonStyle(.bordered)
                         } else {
                             Button {
-                                isCombineMode = true
+                                if !isGroupedByChannel || selectedChannelGroup != nil {
+                                    isCombineMode = true
+                                }
                             } label: {
                                 Label("Combine", systemImage: "rectangle.stack.badge.plus").frame(height: 22)
                             }
                             .buttonStyle(.bordered)
+                            .disabled(isGroupedByChannel && selectedChannelGroup == nil)
                         }
 
                         Button {
@@ -1885,11 +2109,13 @@ struct RecordingsLibraryView: View {
                         Button {
                             searchText = ""
                             selectedChannelFilter = "All Channels"
+                            selectedTagFilters.removeAll()
                             isDateFilterEnabled = false
                             selectedDateFilter = Date()
                             repairFilter = .all
                             sortOption = .newest
                             currentPage = 0
+                            selectedChannelGroup = nil
                         } label: {
                             Label("Clear Filters", systemImage: "xmark.circle").frame(height: 22)
                         }
@@ -1939,47 +2165,81 @@ struct RecordingsLibraryView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     VStack(spacing: 0) {
+                        if isGroupedByChannel, let selectedChannelGroup {
+                            HStack(spacing: 8) {
+                                Button {
+                                    self.selectedChannelGroup = nil
+                                    currentPage = 0
+                                    recomputeVisibleCaches()
+                                } label: {
+                                    Label("All Channels", systemImage: "chevron.left")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Text(selectedChannelGroup)
+                                    .font(.headline)
+
+                                Spacer()
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                        }
+
                         ScrollView {
                             LazyVGrid(columns: gridColumns, spacing: Self.thumbnailCardSpacing) {
-                                ForEach(pageItems) { item in
-                                    let isSelected = combineSelection.contains(item.path)
-                                    Button {
-                                        if isCombineMode {
-                                            toggleCombineSelection(for: item.path)
-                                        } else {
-                                            let contextPaths = cachedVisibleRecordings
-                                                .map(\.path)
-                                            onOpenRecording?(item.path, item.channelName, contextPaths)
+                                if isGroupedByChannel && selectedChannelGroup == nil {
+                                    ForEach(cachedPageChannelGroups) { group in
+                                        Button {
+                                            selectedChannelGroup = group.channelName
+                                            currentPage = 0
+                                            recomputeVisibleCaches()
+                                        } label: {
+                                            RecordingChannelGroupCard(group: group)
                                         }
-                                    } label: {
-                                        ZStack(alignment: .topTrailing) {
-                                            RecordingLibraryCardView(
-                                                item: item,
-                                                hasDurationMismatch: hasDurationMismatch(item),
-                                                repairState: manager.recordingRepairState(
-                                                    for: item.path,
-                                                    fileExtension: item.fileExtension,
-                                                    recordingStatus: item.recordingStatus
-                                                ),
-                                                onRetryRepair: {
-                                                    manager.retryFailedRepair(path: item.path)
-                                                }
-                                            )
-
+                                        .buttonStyle(.plain)
+                                    }
+                                } else {
+                                    ForEach(pageItems) { item in
+                                        let isSelected = combineSelection.contains(item.path)
+                                        Button {
                                             if isCombineMode {
-                                                Circle()
-                                                    .fill(isSelected ? Color.accentColor : Color.black.opacity(0.35))
-                                                    .frame(width: 26, height: 26)
-                                                    .overlay(
-                                                        Image(systemName: isSelected ? "checkmark" : "plus")
-                                                            .font(.system(size: 12, weight: .bold))
-                                                            .foregroundColor(.white)
-                                                    )
-                                                    .padding(10)
+                                                toggleCombineSelection(for: item.path)
+                                            } else {
+                                                let contextPaths = cachedVisibleRecordings
+                                                    .map(\.path)
+                                                onOpenRecording?(item.path, item.channelName, contextPaths)
+                                            }
+                                        } label: {
+                                            ZStack(alignment: .topTrailing) {
+                                                RecordingLibraryCardView(
+                                                    item: item,
+                                                    hasDurationMismatch: hasDurationMismatch(item),
+                                                    repairState: manager.recordingRepairState(
+                                                        for: item.path,
+                                                        fileExtension: item.fileExtension,
+                                                        recordingStatus: item.recordingStatus
+                                                    ),
+                                                    onRetryRepair: {
+                                                        manager.retryFailedRepair(path: item.path)
+                                                    }
+                                                )
+
+                                                if isCombineMode {
+                                                    Circle()
+                                                        .fill(isSelected ? Color.accentColor : Color.black.opacity(0.35))
+                                                        .frame(width: 26, height: 26)
+                                                        .overlay(
+                                                            Image(systemName: isSelected ? "checkmark" : "plus")
+                                                                .font(.system(size: 12, weight: .bold))
+                                                                .foregroundColor(.white)
+                                                        )
+                                                        .padding(10)
+                                                }
                                             }
                                         }
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
                             .padding(16)
@@ -1998,7 +2258,7 @@ struct RecordingsLibraryView: View {
                                 .controlSize(.small)
                                 .disabled(currentPage == 0)
 
-                                Text("Page \(safePage + 1) of \(pages)  ·  Showing \(pageItems.count) of \(visible.count)")
+                                Text("Page \(safePage + 1) of \(pages)  ·  Showing \(showingCount) of \(pageTotalCount)")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
 
@@ -2043,35 +2303,56 @@ struct RecordingsLibraryView: View {
             combineConfirmationSheet
         }
         .sheet(isPresented: $isSplitGroupsSheetPresented) {
-            SplitGroupsSheet(manager: manager) { group in
+            SplitGroupsSheet(
+                manager: manager,
+                visiblePaths: Set(cachedVisibleRecordings.map(\.path)),
+                scopeDescription: splitSuggestionScopeDescription(visibleCount: cachedVisibleRecordings.count)
+            ) { group in
                 startCombineForSplitGroup(group)
             }
         }
         .onChange(of: repairFilter) { _, _ in
             currentPage = 0
+            selectedChannelGroup = nil
             recomputeVisibleCaches()
         }
         .onChange(of: selectedChannelFilter) { _, _ in
             currentPage = 0
+            selectedChannelGroup = nil
+            recomputeVisibleCaches()
+        }
+        .onChange(of: selectedTagFilters) { _, _ in
+            currentPage = 0
+            selectedChannelGroup = nil
             recomputeVisibleCaches()
         }
         .onChange(of: searchText) { _, _ in
             currentPage = 0
+            selectedChannelGroup = nil
             recomputeVisibleCaches()
         }
         .onChange(of: isDateFilterEnabled) { _, _ in
             currentPage = 0
+            selectedChannelGroup = nil
             recomputeVisibleCaches()
         }
         .onChange(of: selectedDateFilter) { _, _ in
             if isDateFilterEnabled {
                 currentPage = 0
+                selectedChannelGroup = nil
                 recomputeVisibleCaches()
             }
         }
         .onChange(of: sortOption) { _, _ in
             applySortOption()
             currentPage = 0
+        }
+        .onChange(of: isGroupedByChannel) { _, _ in
+            selectedChannelGroup = nil
+            isCombineMode = false
+            combineSelection.removeAll()
+            currentPage = 0
+            recomputeVisibleCaches()
         }
         .onChange(of: currentPage) { _, _ in
             recomputeVisibleCaches()
@@ -2110,6 +2391,19 @@ struct RecordingsLibraryView: View {
         combineMoveOriginals = true
         combineError = nil
         isCombineSheetPresented = true
+    }
+
+    private func splitSuggestionScopeDescription(visibleCount: Int) -> String {
+        var scope = "Suggestions from \(visibleCount) currently visible recordings"
+        if selectedChannelFilter != "All Channels" {
+            scope += " for \(selectedChannelFilter)"
+        } else if let selectedChannelGroup {
+            scope += " for \(selectedChannelGroup)"
+        }
+        if !searchText.trimmingCharacters(in: Self.queryTrimSet).isEmpty {
+            scope += " matching the current search"
+        }
+        return scope + "."
     }
 
     private func startCombineForSplitGroup(_ group: SplitRecordingGroup) {
@@ -2300,10 +2594,11 @@ struct RecordingsLibraryView: View {
     private var recordingsScopedByNonRepairFilters: [RecordingLibraryItem] {
         let query = searchText.trimmingCharacters(in: Self.queryTrimSet)
         let needsChannelFilter = selectedChannelFilter != "All Channels"
+        let needsTagFilter = !selectedTagFilters.isEmpty
         let needsDateFilter = isDateFilterEnabled
         let needsQuery = !query.isEmpty
 
-        if !needsChannelFilter && !needsDateFilter && !needsQuery {
+        if !needsChannelFilter && !needsTagFilter && !needsDateFilter && !needsQuery {
             return sortedRecordings
         }
 
@@ -2311,6 +2606,10 @@ struct RecordingsLibraryView: View {
 
         return sortedRecordings.filter { item in
             if needsChannelFilter && item.channelName != selectedChannelFilter {
+                return false
+            }
+
+            if needsTagFilter && !matchesSelectedTags(item) {
                 return false
             }
 
@@ -2322,8 +2621,7 @@ struct RecordingsLibraryView: View {
             }
 
             if needsQuery {
-                return item.filename.localizedCaseInsensitiveContains(query)
-                    || item.channelName.localizedCaseInsensitiveContains(query)
+                return matchesRecordingSearch(item, query: query)
             }
 
             return true
@@ -2333,11 +2631,12 @@ struct RecordingsLibraryView: View {
     private func buildVisibleRecordings() -> [RecordingLibraryItem] {
         let query = searchText.trimmingCharacters(in: Self.queryTrimSet)
         let needsChannelFilter = selectedChannelFilter != "All Channels"
+        let needsTagFilter = !selectedTagFilters.isEmpty
         let needsDateFilter = isDateFilterEnabled
         let needsRepairFilter = repairFilter != .all
         let needsQuery = !query.isEmpty
 
-        if !needsChannelFilter && !needsDateFilter && !needsRepairFilter && !needsQuery {
+        if !needsChannelFilter && !needsTagFilter && !needsDateFilter && !needsRepairFilter && !needsQuery {
             return sortedRecordings
         }
 
@@ -2345,6 +2644,10 @@ struct RecordingsLibraryView: View {
 
         return sortedRecordings.filter { item in
             if needsChannelFilter && item.channelName != selectedChannelFilter {
+                return false
+            }
+
+            if needsTagFilter && !matchesSelectedTags(item) {
                 return false
             }
 
@@ -2381,12 +2684,36 @@ struct RecordingsLibraryView: View {
             }
 
             if needsQuery {
-                return item.filename.localizedCaseInsensitiveContains(query)
-                    || item.channelName.localizedCaseInsensitiveContains(query)
+                return matchesRecordingSearch(item, query: query)
             }
 
             return true
         }
+    }
+
+    private var availableTags: [String] {
+        Set(channelInfos.flatMap { $0.bioMetadata?.tags ?? [] }).sorted()
+    }
+
+    private var tagsByChannel: [String: [String]] {
+        Dictionary(
+            uniqueKeysWithValues: channelInfos.map { ($0.username.lowercased(), $0.bioMetadata?.tags ?? []) }
+        )
+    }
+
+    private func matchesSelectedTags(_ item: RecordingLibraryItem) -> Bool {
+        guard !selectedTagFilters.isEmpty else { return true }
+        let tags = Set((tagsByChannel[item.channelName.lowercased()] ?? []).map { $0.lowercased() })
+        return !tags.isDisjoint(with: selectedTagFilters.map { $0.lowercased() })
+    }
+
+    private func matchesRecordingSearch(_ item: RecordingLibraryItem, query: String) -> Bool {
+        let normalizedQuery = query.hasPrefix("#") ? String(query.dropFirst()) : query
+        return item.filename.localizedCaseInsensitiveContains(query)
+            || item.channelName.localizedCaseInsensitiveContains(query)
+            || (!normalizedQuery.isEmpty && (tagsByChannel[item.channelName.lowercased()] ?? []).contains {
+                $0.localizedCaseInsensitiveContains(normalizedQuery)
+            })
     }
 
     static func shouldScheduleBackgroundDiskRescan(hasCachedEntries: Bool, lastDiskRescanAt: Date?, now: Date, force: Bool) -> Bool {
@@ -2755,6 +3082,53 @@ struct RecordingsLibraryView: View {
             cachedVisibleBytes = visible.reduce(0) { $0 + $1.sizeBytes }
         }
 
+        if isGroupedByChannel && selectedChannelGroup == nil {
+            let groups = RecordingChannelGrouping.groups(
+                from: visible,
+                channelName: \.channelName
+            )
+            cachedChannelGroups = RecordingChannelGrouping.sorted(
+                groups,
+                sortOption: sortOption,
+                channelName: \.channelName,
+                modifiedAt: \.modifiedAt,
+                sizeBytes: \.sizeBytes
+            )
+
+            let totalPages = max(1, Int(ceil(Double(cachedChannelGroups.count) / Double(Self.pageSize))))
+            cachedTotalPages = totalPages
+            if currentPage >= totalPages {
+                currentPage = max(totalPages - 1, 0)
+            }
+
+            let safePage = min(currentPage, totalPages - 1)
+            let start = safePage * Self.pageSize
+            let end = min(start + Self.pageSize, cachedChannelGroups.count)
+            cachedPageChannelGroups = start < end
+                ? Array(cachedChannelGroups[start..<end])
+                : []
+            cachedPageRecordings = []
+            pageCacheVersion &+= 1
+            return
+        }
+
+        if isGroupedByChannel, let selectedChannelGroup {
+            let selectedItems = visible.filter { $0.channelName == selectedChannelGroup }
+            cachedVisibleRecordings = selectedItems
+            let totalPages = max(1, Int(ceil(Double(selectedItems.count) / Double(Self.pageSize))))
+            cachedTotalPages = totalPages
+            if currentPage >= totalPages {
+                currentPage = max(totalPages - 1, 0)
+            }
+
+            let safePage = min(currentPage, totalPages - 1)
+            let start = safePage * Self.pageSize
+            let end = min(start + Self.pageSize, selectedItems.count)
+            cachedPageRecordings = start < end ? Array(selectedItems[start..<end]) : []
+            pageCacheVersion &+= 1
+            return
+        }
+
         let totalPages = max(1, Int(ceil(Double(visible.count) / Double(Self.pageSize))))
         cachedTotalPages = totalPages
 
@@ -3104,6 +3478,119 @@ private struct RecordingLibraryCardView: View {
             .background(tint.opacity(0.14))
             .foregroundColor(tint)
             .clipShape(Capsule())
+    }
+}
+
+private struct RecordingGroupStatusDot: View {
+    let color: Color
+    let label: String
+    var pulse: Bool = true
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isPulsing = false
+
+    var body: some View {
+        ZStack {
+            if pulse {
+                Circle()
+                    .stroke(color.opacity(isPulsing ? 0.15 : 0.65), lineWidth: 2)
+                    .frame(width: isPulsing ? 18 : 12, height: isPulsing ? 18 : 12)
+            }
+            Circle()
+                .fill(color)
+                .frame(width: 10, height: 10)
+                .shadow(color: color.opacity(0.55), radius: 2)
+        }
+        .frame(width: 18, height: 18)
+        .accessibilityLabel(label)
+        .onAppear {
+            guard pulse, !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+                isPulsing = true
+            }
+        }
+    }
+}
+
+private struct RecordingChannelGroupCard: View {
+    let group: RecordingChannelGroup<RecordingLibraryItem>
+
+    private var latestItem: RecordingLibraryItem? {
+        group.items.max { $0.modifiedAt < $1.modifiedAt }
+    }
+
+    private var hasInProgressRecording: Bool {
+        group.items.contains { $0.isInProgress }
+    }
+
+    private var hasFinalizingRecording: Bool {
+        group.items.contains { $0.isActivelyFinalizing }
+    }
+
+    private var totalSize: Int64 {
+        group.items.reduce(0) { $0 + $1.sizeBytes }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let latestItem {
+                ZStack(alignment: .topTrailing) {
+                    RecordingThumbnailView(item: latestItem)
+
+                    Text("\(group.items.count)")
+                        .font(.caption)
+                        .fontWeight(.bold)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor)
+                        .clipShape(Capsule())
+                        .padding(8)
+                        .accessibilityLabel("\(group.items.count) recordings")
+                }
+                .overlay(alignment: .topLeading) {
+                    if hasInProgressRecording {
+                        RecordingGroupStatusDot(color: .red, label: "Recording in progress")
+                            .padding(10)
+                    } else if hasFinalizingRecording {
+                        RecordingGroupStatusDot(color: .blue, label: "Finalizing recording", pulse: false)
+                            .padding(10)
+                    }
+                }
+            } else {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color(NSColor.controlBackgroundColor).opacity(0.45))
+                    .frame(height: 120)
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "person.crop.square")
+                    .foregroundColor(.secondary)
+                Text(group.channelName)
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Text("\(group.items.count) \(group.items.count == 1 ? "recording" : "recordings")")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            Label(ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file), systemImage: "externaldrive")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(NSColor.windowBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color(NSColor.separatorColor).opacity(0.28), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(0.06), radius: 2, x: 0, y: 1)
+        .clipped()
     }
 }
 
@@ -7399,6 +7886,10 @@ struct BioMetadataView: View {
 
                     if let lastBioRefresh = bioMetadata.lastBioRefresh {
                         InfoCard(title: "Last Refreshed", value: formatTimestamp(lastBioRefresh), icon: "clock")
+                    }
+
+                    if let tags = bioMetadata.tags, !tags.isEmpty {
+                        InfoCard(title: "Tags", value: tags.map { "#\($0)" }.joined(separator: " "), icon: "tag")
                     }
                 }
             } else {

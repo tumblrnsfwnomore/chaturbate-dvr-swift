@@ -6,6 +6,7 @@ struct BioMetadata: Codable, Equatable {
     var location: String?
     var body: String? // e.g., "36 / 23 / 37"
     var language: String?
+    var tags: [String]?
     var lastBioRefresh: Int64? // timestamp of last bio fetch
     
     init(
@@ -14,6 +15,7 @@ struct BioMetadata: Codable, Equatable {
         location: String? = nil,
         body: String? = nil,
         language: String? = nil,
+        tags: [String]? = nil,
         lastBioRefresh: Int64? = nil
     ) {
         self.gender = gender
@@ -21,6 +23,7 @@ struct BioMetadata: Codable, Equatable {
         self.location = location
         self.body = body
         self.language = language
+        self.tags = tags
         self.lastBioRefresh = lastBioRefresh
     }
 }

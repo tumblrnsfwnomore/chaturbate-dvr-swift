@@ -13,6 +13,7 @@ final class ChannelListOrderingTests: XCTestCase {
             searchText: "",
             statusFilter: .all,
             genderFilter: nil,
+            tagFilters: [],
             sortOption: .default,
             lastRecordedAtByUsername: [:]
         )
@@ -32,6 +33,7 @@ final class ChannelListOrderingTests: XCTestCase {
             searchText: "al",
             statusFilter: .recording,
             genderFilter: nil,
+            tagFilters: [],
             sortOption: .nameAscending,
             lastRecordedAtByUsername: [:]
         )
@@ -51,6 +53,7 @@ final class ChannelListOrderingTests: XCTestCase {
             searchText: "",
             statusFilter: .all,
             genderFilter: nil,
+            tagFilters: [],
             sortOption: .lastRecorded,
             lastRecordedAtByUsername: ["older": 10, "newer": 20]
         )
@@ -58,11 +61,42 @@ final class ChannelListOrderingTests: XCTestCase {
         XCTAssertEqual(result.map(\.username), ["newer", "older", "none"])
     }
 
+    func testTagFilterMatchesAnySelectedTagAndSearchMatchesTags() {
+        let channelInfos = [
+            makeInfo(username: "alpha", tags: ["blonde", "tease"]),
+            makeInfo(username: "beta", tags: ["heels"]),
+            makeInfo(username: "gamma")
+        ]
+
+        let filtered = ChannelListOrdering.filteredAndSorted(
+            channelInfos,
+            searchText: "",
+            statusFilter: .all,
+            genderFilter: nil,
+            tagFilters: ["tease", "heels"],
+            sortOption: .default,
+            lastRecordedAtByUsername: [:]
+        )
+        XCTAssertEqual(filtered.map(\.username), ["alpha", "beta"])
+
+        let searched = ChannelListOrdering.filteredAndSorted(
+            channelInfos,
+            searchText: "#BLONDE",
+            statusFilter: .all,
+            genderFilter: nil,
+            tagFilters: [],
+            sortOption: .default,
+            lastRecordedAtByUsername: [:]
+        )
+        XCTAssertEqual(searched.map(\.username), ["alpha"])
+    }
+
     private func makeInfo(
         username: String,
         isOnline: Bool = false,
         isActivelyRecording: Bool = false,
-        onlineSinceAtUnix: Int64? = nil
+        onlineSinceAtUnix: Int64? = nil,
+        tags: [String] = []
     ) -> ChannelInfo {
         ChannelInfo(
             isOnline: isOnline,
@@ -100,7 +134,7 @@ final class ChannelListOrderingTests: XCTestCase {
             lastSegmentFailureAt: nil,
             timelineMismatchCount: 0,
             lastTimelineMismatchAt: nil,
-            bioMetadata: nil,
+            bioMetadata: tags.isEmpty ? nil : BioMetadata(tags: tags),
             globalRecordingEnabled: true,
             isManualBreakOverrideActive: false
         )

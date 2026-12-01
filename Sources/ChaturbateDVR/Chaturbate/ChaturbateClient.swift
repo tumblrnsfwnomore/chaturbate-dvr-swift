@@ -1034,6 +1034,8 @@ actor ChaturbateClient {
             metadata.language = languages
         }
 
+        metadata.tags = extractRoomTagsFromOpenGraphDescription(html)
+
         if metadata.language == nil,
            let fallbackLanguage = extractLanguageFromInitialRoomDossier(html) {
             metadata.language = fallbackLanguage
@@ -1068,6 +1070,38 @@ actor ChaturbateClient {
         }
         
         return metadata
+    }
+
+    func extractRoomTagsFromOpenGraphDescription(_ html: String) -> [String]? {
+        let metaPattern = #"(?is)<meta\b(?=[^>]*\bproperty\s*=\s*["']og:description["'])[^>]*>"#
+        guard let metaRegex = try? NSRegularExpression(pattern: metaPattern),
+              let metaMatch = metaRegex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
+              let metaRange = Range(metaMatch.range, in: html) else {
+            return nil
+        }
+
+        let metaTag = String(html[metaRange])
+        let contentPattern = #"(?is)\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)')"#
+        guard let contentRegex = try? NSRegularExpression(pattern: contentPattern),
+              let contentMatch = contentRegex.firstMatch(in: metaTag, range: NSRange(metaTag.startIndex..., in: metaTag)) else {
+            return nil
+        }
+
+        let contentRange = contentMatch.range(at: contentMatch.range(at: 1).location != NSNotFound ? 1 : 2)
+        guard let range = Range(contentRange, in: metaTag) else { return nil }
+        let description = decodeHTMLEntities(String(metaTag[range]))
+
+        let tagPattern = #"#([\p{L}\p{N}_-]+)"#
+        guard let tagRegex = try? NSRegularExpression(pattern: tagPattern) else { return nil }
+
+        let matches = tagRegex.matches(in: description, range: NSRange(description.startIndex..., in: description))
+        var seen = Set<String>()
+        let tags = matches.compactMap { match -> String? in
+            guard let tagRange = Range(match.range(at: 1), in: description) else { return nil }
+            let tag = String(description[tagRange]).lowercased()
+            return seen.insert(tag).inserted ? tag : nil
+        }
+        return tags
     }
 
     private func normalizedBioValue(_ raw: String?) -> String? {
