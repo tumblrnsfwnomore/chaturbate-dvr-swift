@@ -79,11 +79,17 @@ Channel configurations are automatically saved to:
 ### Key Components
 
 - `HTTPClient`: Handles HTTP requests with retry logic
-- `ChaturbateClient`: Fetches stream information from Chaturbate
+- `CamSiteClient`: Provider contract for validating channels and resolving HLS playlists
+- `CamSiteRegistry`: Selects the implementation for a channel's persisted site ID
+- `ChaturbateClient`: Chaturbate implementation of `CamSiteClient`
 - `Playlist`: Parses HLS playlist files
 - `Channel`: Manages individual channel recording
 - `ChannelManager`: Coordinates multiple channels
 - `ContentView`: Main SwiftUI interface
+
+Channel configurations persist a site ID. Existing configurations without one
+continue to load as Chaturbate channels, while additional providers can be added
+through `CamSiteRegistry` without coupling the recording engine to another site's API.
 
 ### Concurrency
 

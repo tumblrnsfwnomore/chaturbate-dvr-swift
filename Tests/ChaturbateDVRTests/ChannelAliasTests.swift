@@ -38,4 +38,46 @@ final class ChannelAliasTests: XCTestCase {
 
         XCTAssertEqual(decoded.aliases.map { $0.lowercased() }, ["former"])
     }
+
+    func testChannelDefaultsToChaturbate() {
+        let config = ChannelConfig(username: "current")
+
+        XCTAssertEqual(config.siteID, .chaturbate)
+    }
+
+    func testLegacyChannelWithoutSiteDefaultsToChaturbate() throws {
+        var config = try JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(ChannelConfig(username: "legacy"))
+        ) as? [String: Any]
+        config?.removeValue(forKey: "siteID")
+
+        let data = try JSONSerialization.data(withJSONObject: XCTUnwrap(config))
+        let decoded = try JSONDecoder().decode(ChannelConfig.self, from: data)
+
+        XCTAssertEqual(decoded.siteID, .chaturbate)
+    }
+
+    func testSiteIDRoundTripsThroughChannelConfig() throws {
+        let testSite = CamSiteID(rawValue: "test-site")
+        let original = ChannelConfig(siteID: testSite, username: "current")
+
+        let decoded = try JSONDecoder().decode(
+            ChannelConfig.self,
+            from: JSONEncoder().encode(original)
+        )
+
+        XCTAssertEqual(decoded.siteID, testSite)
+        XCTAssertEqual(decoded.id, "test-site:current")
+    }
+
+    func testRegistryExposesSupportedSiteURL() {
+        XCTAssertEqual(
+            CamSiteRegistry.channelURL(for: .chaturbate, username: "model")?.absoluteString,
+            "https://chaturbate.com/model"
+        )
+        XCTAssertNil(CamSiteRegistry.channelURL(
+            for: CamSiteID(rawValue: "unknown"),
+            username: "model"
+        ))
+    }
 }
