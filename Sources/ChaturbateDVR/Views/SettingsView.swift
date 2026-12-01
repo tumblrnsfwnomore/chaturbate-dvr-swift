@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Vision
 
 struct SettingsView: View {
     @ObservedObject var manager: ChannelManager
@@ -15,6 +16,11 @@ struct SettingsView: View {
     @State private var webServerPortString: String = ""
     @State private var sleepTimerLabel: String = ""
     @State private var showingLoginSheet = false
+    @State private var breakOCRKeywordsText: String = ""
+    @State private var breakOCRSuggestedKeywords: [String] = []
+    @State private var isScanningBreakOCR = false
+    @State private var breakOCRSuggestionMessage: String?
+    @State private var breakOCRSuggestionTask: Task<Void, Never>?
     
     var body: some View {
         VStack(spacing: 0) {
@@ -288,6 +294,146 @@ struct SettingsView: View {
 
                             Divider()
 
+                            VStack(alignment: .leading, spacing: 8) {
+                                Toggle(isOn: Binding(
+                                    get: { manager.appConfig.breakScreenOCREnabled },
+                                    set: { enabled in
+                                        manager.appConfig.breakScreenOCREnabled = enabled
+                                        manager.saveAppConfig()
+                                    }
+                                )) {
+                                    Text("Detect break/end text on stream")
+                                        .font(.subheadline)
+                                        .fontWeight(.medium)
+                                }
+                                .toggleStyle(.switch)
+
+                                HStack {
+                                    Text("OCR frame interval")
+                                    Spacer()
+                                    Stepper(value: Binding(
+                                        get: { manager.appConfig.breakScreenOCRIntervalSeconds },
+                                        set: {
+                                            manager.appConfig.breakScreenOCRIntervalSeconds = max(5, min(300, $0))
+                                            manager.saveAppConfig()
+                                        }
+                                    ), in: 5...300) {
+                                        Text("\(manager.appConfig.breakScreenOCRIntervalSeconds) sec")
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+
+                                HStack {
+                                    Text("OCR timeout")
+                                    Spacer()
+                                    Stepper(value: Binding(
+                                        get: { manager.appConfig.breakScreenOCRTimeoutSeconds },
+                                        set: {
+                                            manager.appConfig.breakScreenOCRTimeoutSeconds = max(1, min(15, $0))
+                                            manager.saveAppConfig()
+                                        }
+                                    ), in: 1...15) {
+                                        Text("\(manager.appConfig.breakScreenOCRTimeoutSeconds) sec")
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+
+                                HStack {
+                                    Text("Matching samples required")
+                                    Spacer()
+                                    Stepper(value: Binding(
+                                        get: { manager.appConfig.breakScreenOCRRequiredMatches },
+                                        set: {
+                                            manager.appConfig.breakScreenOCRRequiredMatches = max(1, min(10, $0))
+                                            manager.saveAppConfig()
+                                        }
+                                    ), in: 1...10) {
+                                        Text("\(manager.appConfig.breakScreenOCRRequiredMatches)")
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+
+                                HStack {
+                                    Text("Circuit-breaker failures")
+                                    Spacer()
+                                    Stepper(value: Binding(
+                                        get: { manager.appConfig.breakScreenOCRCircuitFailures },
+                                        set: {
+                                            manager.appConfig.breakScreenOCRCircuitFailures = max(1, min(20, $0))
+                                            manager.saveAppConfig()
+                                        }
+                                    ), in: 1...20) {
+                                        Text("\(manager.appConfig.breakScreenOCRCircuitFailures)")
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+
+                                HStack {
+                                    Text("Circuit-breaker cooldown")
+                                    Spacer()
+                                    Stepper(value: Binding(
+                                        get: { manager.appConfig.breakScreenOCRCircuitCooldownMinutes },
+                                        set: {
+                                            manager.appConfig.breakScreenOCRCircuitCooldownMinutes = max(1, min(180, $0))
+                                            manager.saveAppConfig()
+                                        }
+                                    ), in: 1...180) {
+                                        Text("\(manager.appConfig.breakScreenOCRCircuitCooldownMinutes) min")
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+
+                                Text("Custom OCR Keywords")
+                                    .font(.subheadline)
+                                    .fontWeight(.medium)
+                                TextEditor(text: $breakOCRKeywordsText)
+                                    .font(.caption)
+                                    .frame(minHeight: 58, maxHeight: 58)
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                                    .onChange(of: breakOCRKeywordsText) { _, text in
+                                        manager.appConfig.breakScreenOCRKeywords = parseBreakOCRKeywords(text)
+                                        manager.saveAppConfig()
+                                    }
+                                Text("One phrase per line. Matching is case-insensitive.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+
+                                HStack {
+                                    Button(isScanningBreakOCR ? "Scanning…" : "Suggest Keywords") {
+                                        scanBreakOCRSuggestions()
+                                    }
+                                    .disabled(isScanningBreakOCR)
+
+                                    if let breakOCRSuggestionMessage {
+                                        Text(breakOCRSuggestionMessage)
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+
+                                if !breakOCRSuggestedKeywords.isEmpty {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("Suggested from saved thumbnails")
+                                            .font(.caption)
+                                            .fontWeight(.semibold)
+                                        ForEach(breakOCRSuggestedKeywords, id: \.self) { keyword in
+                                            HStack {
+                                                Text(keyword)
+                                                    .font(.caption)
+                                                Spacer()
+                                                Button("Add") {
+                                                    addBreakOCRKeyword(keyword)
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Divider()
+
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("Authentication")
                                     .font(.subheadline)
@@ -546,6 +692,8 @@ struct SettingsView: View {
         .onAppear {
             outputDirectory = manager.appConfig.outputDirectory
             webServerPortString = String(manager.appConfig.webServerPort)
+            breakOCRKeywordsText = manager.appConfig.breakScreenOCRKeywords.joined(separator: "\n")
+            breakOCRSuggestedKeywords = manager.appConfig.breakScreenOCRSuggestedKeywords
             updateSleepTimerLabel()
             startDiagnosticsRefresh()
         }
@@ -554,6 +702,8 @@ struct SettingsView: View {
             diagnosticsTimer = nil
             bioBackfillTask?.cancel()
             bioBackfillTask = nil
+            breakOCRSuggestionTask?.cancel()
+            breakOCRSuggestionTask = nil
         }
         .sheet(isPresented: $showingLoginSheet) {
             ChaturbateLoginSheet(manager: manager, isPresented: $showingLoginSheet)
@@ -629,6 +779,116 @@ struct SettingsView: View {
     private func refreshDiagnostics() {
         Task { @MainActor in
             _ = await manager.getAllChannelInfo()
+        }
+    }
+
+    private func parseBreakOCRKeywords(_ text: String) -> [String] {
+        text
+            .split(whereSeparator: { $0.isNewline || $0 == "," })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .reduce(into: [String]()) { result, keyword in
+                if !result.contains(where: { $0.caseInsensitiveCompare(keyword) == .orderedSame }) {
+                    result.append(keyword)
+                }
+            }
+    }
+
+    private func addBreakOCRKeyword(_ keyword: String) {
+        var keywords = manager.appConfig.breakScreenOCRKeywords
+        if !keywords.contains(where: { $0.caseInsensitiveCompare(keyword) == .orderedSame }) {
+            keywords.append(keyword)
+        }
+        manager.appConfig.breakScreenOCRKeywords = keywords
+        breakOCRKeywordsText = keywords.joined(separator: "\n")
+        breakOCRSuggestedKeywords.removeAll {
+            $0.caseInsensitiveCompare(keyword) == .orderedSame
+        }
+        manager.appConfig.breakScreenOCRSuggestedKeywords = breakOCRSuggestedKeywords
+        manager.saveAppConfig()
+    }
+
+    private func scanBreakOCRSuggestions() {
+        isScanningBreakOCR = true
+        breakOCRSuggestionMessage = "Scanning saved thumbnails..."
+
+        breakOCRSuggestionTask = Task { @MainActor in
+            let thumbnailsURL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("ChaturbateDVR")
+                .appendingPathComponent("thumbnails")
+
+            guard let files = try? FileManager.default.contentsOfDirectory(
+                at: thumbnailsURL,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                isScanningBreakOCR = false
+                breakOCRSuggestionMessage = "No thumbnail directory found."
+                return
+            }
+
+            var suggestions = Set<String>()
+            let likelyTerms = [
+                "break", "brb", "ending", "ended", "over", "watching",
+                "goodnight", "tomorrow", "soon", "later", "offline",
+                "back", "next stream", "see you"
+            ]
+
+            for file in files.prefix(250) where file.pathExtension.lowercased() == "jpg" {
+                if Task.isCancelled { break }
+
+                let result = await Task.detached(priority: .utility) { () -> [String] in
+                    guard let nsImage = NSImage(contentsOfFile: file.path),
+                          let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                        return []
+                    }
+
+                    let request = VNRecognizeTextRequest()
+                    request.recognitionLevel = .fast
+                    request.revision = VNRecognizeTextRequestRevision3
+                    let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                    do {
+                        try handler.perform([request])
+                        return (request.results ?? []).compactMap { observation -> String? in
+                            guard let candidate = observation.topCandidates(1).first,
+                                  candidate.confidence >= 0.45 else {
+                                return nil
+                            }
+                            let line = candidate.string
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            let normalized = line.lowercased()
+                            let wordCount = normalized.split(whereSeparator: \.isWhitespace).count
+                            guard wordCount >= 2, wordCount <= 8,
+                                  likelyTerms.contains(where: { normalized.contains($0) }),
+                                  !Channel.containsBreakScreenMessage(line) else {
+                                return nil
+                            }
+                            return line
+                        }
+                    } catch {
+                        return []
+                    }
+                }.value
+
+                for line in result {
+                    suggestions.insert(line)
+                }
+            }
+
+            let existing = Set(manager.appConfig.breakScreenOCRKeywords.map { $0.lowercased() })
+            let filtered = suggestions
+                .filter { suggestion in
+                    !existing.contains(suggestion.lowercased())
+                }
+                .sorted()
+
+            breakOCRSuggestedKeywords = Array(filtered.prefix(20))
+            manager.appConfig.breakScreenOCRSuggestedKeywords = breakOCRSuggestedKeywords
+            manager.saveAppConfig()
+            isScanningBreakOCR = false
+            breakOCRSuggestionMessage = breakOCRSuggestedKeywords.isEmpty
+                ? "No new likely keywords found."
+                : "\(breakOCRSuggestedKeywords.count) suggestion(s) found."
         }
     }
 

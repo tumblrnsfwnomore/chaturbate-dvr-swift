@@ -677,6 +677,8 @@ class ChannelManager: ObservableObject {
                     await recordingLedger.markAutoRepairOutcome(filePath: candidate.path, failureReason: failure)
                     if failure == nil {
                         repairedCount += 1
+                        self.markRecordingAsRepaired(path: candidate.path)
+                        self.setRecordingRepairState(.repaired, for: candidate.path)
                     } else {
                         failedCount += 1
                     }
@@ -1159,11 +1161,7 @@ class ChannelManager: ObservableObject {
                     continue
                 }
 
-                let lowerName = fileURL.lastPathComponent.lowercased()
-                if lowerName.hasPrefix(Self.visibleWorkingFilePrefix)
-                    || lowerName.contains("_finalizing_")
-                    || lowerName.contains("_audiosync_")
-                    || lowerName.contains(".sb-") {
+                if RecordingFileClassifier.isTemporaryFileName(fileURL.lastPathComponent) {
                     continue
                 }
 
@@ -1446,6 +1444,11 @@ class ChannelManager: ObservableObject {
 
     private func setRecordingRepairState(_ state: RecordingRepairState, for path: String) {
         let canonicalPath = Self.canonicalRecordingPath(path)
+        if state != .repaired,
+           let current = recordingRepairStates[canonicalPath],
+           case .repaired = current {
+            return
+        }
         recordingRepairStates[canonicalPath] = state
         updateRecordingRepairSummary()
     }
@@ -1595,6 +1598,10 @@ class ChannelManager: ObservableObject {
         // also guard against transient temp-file naming before the ledger state is updated.
         if normalizedStatus == "active" || normalizedStatus == "finalizing" || pathLooksInProgress {
             return .unsupported
+        }
+
+        if isAlreadyRepaired(path: canonicalPath) {
+            return .repaired
         }
 
         if let state = recordingRepairStates[canonicalPath] {
@@ -3000,6 +3007,9 @@ class ChannelManager: ObservableObject {
         }
 
         for file in fileNames {
+            if RecordingFileClassifier.isTemporaryFileName(file) {
+                continue
+            }
             let lower = file.lowercased()
             if lower.hasSuffix(".ts") || lower.hasSuffix(".mp4") || lower.hasSuffix(".mkv") || lower.hasSuffix(".mov") || lower.hasSuffix(".m4v") {
                 return true
@@ -3203,6 +3213,7 @@ class ChannelManager: ObservableObject {
             if bioMetadata.location == nil { bioMetadata.location = existingBio?.location }
             if bioMetadata.body == nil { bioMetadata.body = existingBio?.body }
             if bioMetadata.language == nil { bioMetadata.language = existingBio?.language }
+            if bioMetadata.tags == nil { bioMetadata.tags = existingBio?.tags }
 
             config.bioMetadata = bioMetadata
             await channel.updateConfig(config)

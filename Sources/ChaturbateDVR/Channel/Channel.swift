@@ -509,6 +509,7 @@ private actor MP4Finalizer {
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
             await FileLogger.shared.log("[recording] mp4 finalization skipped: \(error.localizedDescription)", channel: channel, level: "WARN")
+            MaintenanceTaskCenter.post { $0.appendLog(path: sourceURL.path, "Failed: \(error.localizedDescription)") }
             return .skipped(error.localizedDescription)
         }
     }
@@ -644,7 +645,30 @@ private actor MP4Finalizer {
         }
 
         export.shouldOptimizeForNetworkUse = true
-        try await export.export(to: destinationURL, as: .mp4)
+        do {
+            try await export.export(to: destinationURL, as: .mp4)
+        } catch {
+            throw ChaturbateError.fileError(Self.describeAVFoundationError(error))
+        }
+    }
+
+    private static func describeAVFoundationError(_ error: Error) -> String {
+        let nsError = error as NSError
+        var details = "AVFoundation export failed: \(nsError.localizedDescription)"
+
+        if let failureReason = nsError.localizedFailureReason,
+           !failureReason.isEmpty,
+           failureReason != nsError.localizedDescription {
+            details += " (\(failureReason))"
+        }
+
+        details += " [\(nsError.domain):\(nsError.code)]"
+
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+            details += "; underlying \(underlying.domain):\(underlying.code): \(underlying.localizedDescription)"
+        }
+
+        return details
     }
 
     private func remuxWithFFMPEG(ffmpegPath: String, sourceURL: URL, audioSourceURL: URL? = nil, destinationURL: URL) async throws {
@@ -807,11 +831,25 @@ private actor MP4Finalizer {
         let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
 
         let asset = AVURLAsset(url: fileURL)
-        let durationTime = try await asset.load(.duration)
-        let rawDuration = CMTimeGetSeconds(durationTime)
-        let duration = rawDuration.isFinite && rawDuration > 0 ? rawDuration : nil
+        var lastError: Error?
 
-        return MediaMetrics(durationSeconds: duration, sizeBytes: size)
+        for attempt in 1...3 {
+            do {
+                let durationTime = try await asset.load(.duration)
+                let rawDuration = CMTimeGetSeconds(durationTime)
+                let duration = rawDuration.isFinite && rawDuration > 0 ? rawDuration : nil
+
+                return MediaMetrics(durationSeconds: duration, sizeBytes: size)
+            } catch {
+                lastError = error
+                if attempt < 3 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
+                }
+            }
+        }
+
+        let error = lastError ?? ChaturbateError.fileError("Media duration could not be read")
+        throw ChaturbateError.fileError(Self.describeAVFoundationError(error))
     }
 
     private func validateExport(source: MediaMetrics, exported: MediaMetrics) throws {
@@ -969,6 +1007,45 @@ private actor MP4Finalizer {
                 process.standardError = stderrPipe
 
                 let stdoutCollector = ProcessOutputCollector()
+                let progressStateLock = NSLock()
+                var lastProgressChangeAt = Date()
+                var lastProgressFraction: Double = -1
+                var stalledWarningLogged = false
+                var stalledTerminationStarted = false
+
+                let progressWatchdog: DispatchSourceTimer? = sourcePath == nil
+                    ? nil
+                    : DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+
+                progressWatchdog?.schedule(deadline: .now() + 30, repeating: 30)
+                progressWatchdog?.setEventHandler {
+                    progressStateLock.lock()
+                    let idleSeconds = Date().timeIntervalSince(lastProgressChangeAt)
+                    let shouldWarn = idleSeconds >= 120 && !stalledWarningLogged
+                    let shouldTerminate = idleSeconds >= 600 && !stalledTerminationStarted
+                    if shouldWarn {
+                        stalledWarningLogged = true
+                    }
+                    if shouldTerminate {
+                        stalledTerminationStarted = true
+                    }
+                    progressStateLock.unlock()
+
+                    if let sourcePath, shouldWarn {
+                        MaintenanceTaskCenter.post {
+                            $0.appendLog(path: sourcePath, "No progress reported for \(Int(idleSeconds))s")
+                        }
+                    }
+                    if shouldTerminate {
+                        if let sourcePath {
+                            MaintenanceTaskCenter.post {
+                                $0.appendLog(path: sourcePath, "Stopping remux after 10 minutes without progress")
+                            }
+                        }
+                        process.terminate()
+                    }
+                }
+
                 if let sourcePath, let progressDurationSeconds {
                     stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
                         let data = handle.availableData
@@ -978,16 +1055,27 @@ private actor MP4Finalizer {
                                 fromLine: line,
                                 durationSeconds: progressDurationSeconds
                             ) else { continue }
+                            progressStateLock.lock()
+                            if abs(fraction - lastProgressFraction) >= 0.001 {
+                                lastProgressFraction = fraction
+                                lastProgressChangeAt = Date()
+                                stalledWarningLogged = false
+                                stalledTerminationStarted = false
+                            }
+                            progressStateLock.unlock()
                             MaintenanceTaskCenter.post { $0.setProgress(path: sourcePath, fraction: fraction) }
                         }
                     }
                 }
 
                 let result: ProcessResult
+                defer {
+                    progressWatchdog?.cancel()
+                }
                 do {
                     try process.run()
+                    progressWatchdog?.resume()
                     process.waitUntilExit()
-
                     stdoutPipe.fileHandleForReading.readabilityHandler = nil
                     let remainingStdout = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
                     _ = stdoutCollector.append(remainingStdout)
@@ -1097,6 +1185,16 @@ private actor MP4Finalizer {
 }
 
 actor Channel {
+    private struct BreakFrameVisionResult: Sendable {
+        let hasPerson: Bool
+    }
+
+    private struct BreakScreenOCRResult: Sendable {
+        let succeeded: Bool
+        let matched: Bool
+        let text: String
+    }
+
     private static let workingFilePrefix = "cbdvr_inprogress_"
 
     static func buildRetimedAudioFilter(
@@ -1144,8 +1242,6 @@ actor Channel {
     private static let breakAnalysisImageSize: Int = 64
     private static let noPersonOfflineCarryWindowSeconds: TimeInterval = 600
     private static let noPersonThenStaticConfirmSeconds: TimeInterval = 45
-    private static let recordingStartNoPersonSamples: Int = 3
-    private static let recordingStartNoPersonRequiredMisses: Int = 3
     private static let mp4Finalizer = MP4Finalizer.shared
     private static let segmentTimelineMismatchMinClaimedSeconds: Double = 120
     private static let segmentTimelineMismatchMaxRatio: Double = 2.0
@@ -1265,6 +1361,13 @@ actor Channel {
     private var noPersonCarryExpiryAt: Date?
     private var noPersonEvidenceExpiryAt: Date?
     private var activePersonMotionSeconds: TimeInterval = 0
+    private var breakRecoveryPersonSamples: Int = 0
+    private var breakScreenOCRSamples: Int = 0
+    private var breakScreenOCRTask: Task<Void, Never>?
+    private var isBreakScreenOCRRunning: Bool = false
+    private var lastBreakScreenOCRAttemptAt: Date = .distantPast
+    private var breakScreenOCRConsecutiveFailures: Int = 0
+    private var breakScreenOCRCircuitOpenUntil: Date = .distantPast
     private var breakEnforced: Bool = false
     private var breakEnforcedAt: Date?
     private var manualBreakOverrideActive: Bool = false
@@ -2298,6 +2401,7 @@ actor Channel {
         // Keep request activity low while still surfacing online/offline transitions.
         let waitTimeSeconds = max(appConfig.interval * 60, 180)
         let wasOnline = isOnline
+        let wasRecordingEnabled = appConfig.recordingEnabled
 
         endWaitingForSlotMonitoring()
         isChecking = true
@@ -2309,6 +2413,16 @@ actor Channel {
             liveStreamURL = stream.hlsSource
             markChannelValid()
             markChannelOnlineNow()
+
+            if shouldBlockRecordingThisSession && breakEnforced {
+                if await shouldRemainOnBreakBeforeRecording(hlsSource: stream.hlsSource) {
+                    addLog("Break hold: no clear person+motion recovery; recording remains blocked")
+                } else {
+                    shouldBlockRecordingThisSession = false
+                    isInGlobalRecordingPauseMode = false
+                    addLog("Break cleared after confirmed person+motion recovery; recording may resume")
+                }
+            }
 
             if !wasOnline {
                 addLog("Channel is online (recording remains globally paused)")
@@ -2345,7 +2459,10 @@ actor Channel {
         let sleepChunk: UInt64 = 5_000_000_000
         var elapsed: UInt64 = 0
         while elapsed < adjustedWait && !Task.isCancelled {
-            if appConfig.recordingEnabled {
+            if Self.shouldWakePausedStatusCheck(
+                wasRecordingEnabled: wasRecordingEnabled,
+                isRecordingEnabled: appConfig.recordingEnabled
+            ) {
                 break
             }
             let duration = min(sleepChunk, adjustedWait - elapsed)
@@ -2380,12 +2497,9 @@ actor Channel {
             throw ChaturbateError.channelOffline
         }
 
-        // Skip no-person check for manual recording requests (user has explicitly chosen to record)
-        if !isManualRecordingRequest {
-            if await shouldDelayStartForNoPerson(hlsSource: stream.hlsSource) {
-                throw ChaturbateError.channelOffline
-            }
-        }
+        // Do not gate initial recording on Vision/person detection. The live stream itself
+        // is the authoritative readiness signal; no-person/break detection remains active
+        // after recording starts and can end a recording with the existing safeguards.
         
         // Check is complete, now we're in recording mode
         isChecking = false
@@ -3020,10 +3134,8 @@ actor Channel {
             if Date().timeIntervalSince(lastAnalysisAt) >= 5, let frame = loadSinglePassPreviewFrame() {
                 lastAnalysisAt = Date()
                 saveSinglePassThumbnail(frame)
-                if activeRecordingFirstPersonDetectedAt == nil, detectHumanPresence(in: frame) {
-                    activeRecordingFirstPersonDetectedAt = Date()
-                }
-                _ = evaluateBreakSignalIfNeeded(frameImage: frame)
+                _ = await analyzeBreakFrameAndEvaluate(frame)
+                scheduleBreakScreenOCR(frame)
             }
 
             try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -3641,6 +3753,10 @@ actor Channel {
     }
 
     private func markOfflineAndClearDegradedState() {
+        let holdForBreak = Self.shouldHoldRecordingSessionAfterBreak(
+            breakEnforced: breakEnforced,
+            pendingReason: pendingBreakOfflineReason
+        )
         recordingOfflineConfirmation.reset()
         markChannelOffline()
         liveStreamURL = nil
@@ -3663,10 +3779,15 @@ actor Channel {
         // the manual recording request is consumed and won't repeat when it comes back online.
         isManualRecordingRequest = false
         
-        // When channel goes offline, clear session block so auto-recording can resume
-        // when the channel comes back online. This allows stop to act as a temporary
-        // pause for the current session until the next online/offline cycle.
-        shouldBlockRecordingThisSession = false
+        if holdForBreak {
+            // No-person and break detection hold the session. Do not let auto-record
+            // immediately restart when the stream is still in the same online session.
+            shouldBlockRecordingThisSession = true
+        } else {
+            // Ordinary channel status transitions clear session blocks so auto-recording
+            // can resume after the channel goes offline and comes back online.
+            shouldBlockRecordingThisSession = false
+        }
         
         // Also clear session limit pause so it can record fresh when it comes back
         if isPausedBySessionLimit && config.isAutoRecordEnabled {
@@ -4340,11 +4461,12 @@ actor Channel {
             currentFileDecodeTimeOffset = nil
             resetSegmentTimelineTracking()
             
-            // Reset break detection state for the new file to avoid carrying over
-            // old streak counters (person-not-detected, no-motion) from the previous file.
-            // This is critical when file rollovers occur due to timestamp discontinuities,
-            // as accumulated break streaks would be applied to fresh content.
-            resetBreakDetectionState()
+            // Preserve break state when the session ends because of break detection.
+            // Resetting it here would make the next monitoring pass look like a new
+            // session and allow the recorder to start again before recovery.
+            if !Self.shouldPreserveBreakStateAfterSessionClose(terminationReason: terminationReason) {
+                resetBreakDetectionState()
+            }
         }
     }
 
@@ -4353,6 +4475,124 @@ actor Channel {
         guard let reason = pendingBreakOfflineReason else { return nil }
         return reason.contains("Break detection") ? "break_detection" : nil
     }
+
+    nonisolated static func shouldPreserveBreakStateAfterSessionClose(terminationReason: String?) -> Bool {
+        terminationReason == "break_detection"
+    }
+
+    nonisolated static func shouldHoldRecordingSessionAfterBreak(
+        breakEnforced: Bool,
+        pendingReason: String?
+    ) -> Bool {
+        breakEnforced
+            || pendingReason?.contains("Break detection") == true
+            || pendingReason?.contains("Break hold") == true
+    }
+
+    nonisolated static func shouldEnforceNoPersonBreak(
+        noPersonNoMotionSeconds: TimeInterval,
+        staticFrameSeconds: TimeInterval,
+        noPersonThresholdSeconds: TimeInterval
+    ) -> Bool {
+        noPersonNoMotionSeconds >= noPersonThresholdSeconds
+            && staticFrameSeconds >= 45
+    }
+
+    nonisolated static func shouldEnforceStaticBreak(
+        staticFrameSeconds: TimeInterval,
+        staticThresholdSeconds: TimeInterval,
+        hasPerson: Bool
+    ) -> Bool {
+        !hasPerson
+            && staticFrameSeconds >= staticThresholdSeconds
+    }
+
+    nonisolated static func shouldWakePausedStatusCheck(
+        wasRecordingEnabled: Bool,
+        isRecordingEnabled: Bool
+    ) -> Bool {
+        !wasRecordingEnabled && isRecordingEnabled
+    }
+
+    nonisolated static func shouldClearBreakRecovery(
+        repeatedPersonSamples: Int,
+        hasPerson: Bool,
+        activeMotionSeconds: TimeInterval,
+        staticFrameSeconds: TimeInterval,
+        requiringRepeatedPersonEvidence: Bool,
+        requiredPersonSamples: Int = 3
+    ) -> Bool {
+        let hasRepeatedEvidence = !requiringRepeatedPersonEvidence
+            || repeatedPersonSamples >= max(1, requiredPersonSamples)
+        return hasRepeatedEvidence
+            && hasPerson
+            && staticFrameSeconds == 0
+    }
+
+    nonisolated static func containsBreakScreenMessage(
+        _ text: String,
+        additionalKeywords: [String] = []
+    ) -> Bool {
+        let normalized = text
+            .lowercased()
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+
+        let phrases = [
+            "brb",
+            "be right back",
+            "back soon",
+            "back later",
+            "back in",
+            "on break",
+            "taking a break",
+            "taking break",
+            "break time",
+            "show over",
+            "show is over",
+            "stream is over",
+            "eam is over",
+            "livestream ending",
+            "live stream ending",
+            "stream ending",
+            "broadcast is over",
+            "end of show",
+            "end of stream",
+            "livestream ended",
+            "live stream ended",
+            "stream ended",
+            "thanks for watching",
+            "thank you for watching",
+            "see you next time",
+            "see you tomorrow",
+            "see you soon",
+            "see you later",
+            "goodnight",
+            "good night",
+            "signing off",
+            "gone for the night",
+            "going offline",
+            "im offline",
+            "i am offline",
+            "offline for the night"
+        ]
+
+        let customPhrases = additionalKeywords.compactMap { keyword -> String? in
+            let normalizedKeyword = keyword
+                .lowercased()
+                .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            return normalizedKeyword.isEmpty ? nil : normalizedKeyword
+        }
+
+        return (phrases + customPhrases).contains { normalized.contains($0) }
+            || normalized.split(separator: " ").contains("break")
+    }
+
 
     nonisolated static func shouldDiscardRecordingFragmentForTermination(durationSeconds: Double, filesizeBytes: Int, terminationReason: String?) -> Bool {
         guard terminationReason == "break_detection" else { return false }
@@ -5190,6 +5430,9 @@ actor Channel {
 
         for recording in config.recordingHistory {
             let normalized = (recording as NSString).expandingTildeInPath
+            guard !RecordingFileClassifier.isTemporaryFileName(URL(fileURLWithPath: normalized).lastPathComponent) else {
+                continue
+            }
             directoryCandidates.insert((normalized as NSString).deletingLastPathComponent)
             if FileManager.default.fileExists(atPath: normalized) {
                 candidates.insert(normalized)
@@ -5199,6 +5442,9 @@ actor Channel {
         for directoryPath in directoryCandidates where FileManager.default.fileExists(atPath: directoryPath) {
             if let fileNames = try? FileManager.default.contentsOfDirectory(atPath: directoryPath) {
                 for fileName in fileNames {
+                    guard !RecordingFileClassifier.isTemporaryFileName(fileName) else {
+                        continue
+                    }
                     let lower = fileName.lowercased()
                     guard lower.hasSuffix(".ts")
                         || lower.hasSuffix(".mp4")
@@ -5248,6 +5494,8 @@ actor Channel {
         noPersonCarryExpiryAt = nil
         noPersonEvidenceExpiryAt = nil
         activePersonMotionSeconds = 0
+        breakRecoveryPersonSamples = 0
+        breakScreenOCRSamples = 0
         breakEnforced = false
         breakEnforcedAt = nil
         staticFrameStreakSeconds = 0
@@ -5305,62 +5553,56 @@ actor Channel {
     private func shouldRemainOnBreakBeforeRecording(hlsSource: String) async -> Bool {
         guard breakEnforced else { return false }
 
-        do {
-            let checkResult = try await runPreflightFrameAnalysis(
-                hlsSource: hlsSource,
-                purpose: "break_recheck",
-                analyzeForBreak: true
-            )
-            if checkResult.breakDetected {
-                return true
-            }
+        let isNoPersonBreak = pendingBreakOfflineReason?.localizedCaseInsensitiveContains("no person") == true
+            || pendingBreakOfflineReason?.localizedCaseInsensitiveContains("no-person") == true
+            || pendingBreakOfflineReason?.localizedCaseInsensitiveContains("minimal motion") == true
 
-            if hasRecoveredFromBreak() {
-                clearBreakEnforcement()
-                addLog("Break cleared after sustained person+motion recovery")
-                return false
-            }
-
-            pendingBreakOfflineReason = "Break hold: still waiting for clear person+motion recovery"
-            return true
-        } catch {
-            // Fail closed while break is enforced to avoid short record/re-offline
-            // flaps when recheck probes are transiently failing.
-            pendingBreakOfflineReason = "Break hold: recheck failed (\(error.localizedDescription)); keeping stream offline"
-            addLog(pendingBreakOfflineReason ?? "Break hold: recheck failed; keeping stream offline")
-            return true
-        }
-    }
-
-    private func shouldDelayStartForNoPerson(hlsSource: String) async -> Bool {
-        let sampleCount = Self.recordingStartNoPersonSamples
-        let sampleDelaySeconds = 2.0
+        let sampleCount = isNoPersonBreak ? 3 : 1
+        var consecutivePersonSamples = 0
+        staticFrameStreakSeconds = 0
+        activePersonMotionSeconds = 0
 
         for index in 0..<sampleCount {
             do {
-                // Force each preflight iteration to run a fresh analysis pass.
                 lastBreakAnalysisAt = nil
-                lastRawPersonDetection = nil
-                _ = try await runPreflightFrameAnalysis(
+                let checkResult = try await runPreflightFrameAnalysis(
                     hlsSource: hlsSource,
-                    purpose: "start_gate_\(index)",
-                    analyzeForBreak: true
+                    purpose: "break_recheck_\(index)",
+                    analyzeForBreak: false
                 )
+                if checkResult.breakDetected {
+                    breakRecoveryPersonSamples = 0
+                    return true
+                }
 
-                // Only start once a person is positively seen. Motion or unverifiable frames do not count.
                 if lastRawPersonDetection == true {
-                    return false
+                    consecutivePersonSamples += 1
+                    breakRecoveryPersonSamples = consecutivePersonSamples
+                } else {
+                    consecutivePersonSamples = 0
+                    breakRecoveryPersonSamples = 0
                 }
             } catch {
-                addLog("Start gate preflight error (sample \(index): \(error.localizedDescription)); no person verified")
+                // Fail closed while break is enforced to avoid short record/re-offline
+                // flaps when recheck probes are transiently failing.
+                breakRecoveryPersonSamples = 0
+                pendingBreakOfflineReason = "Break hold: recheck failed (\(error.localizedDescription)); keeping stream offline"
+                addLog(pendingBreakOfflineReason ?? "Break hold: recheck failed; keeping stream offline")
+                return true
             }
 
             if index < sampleCount - 1 {
-                try? await Task.sleep(nanoseconds: UInt64(sampleDelaySeconds * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
 
-        addLog("Start gate: no person detected in \(sampleCount) samples; waiting for a person before starting")
+        if hasRecoveredFromBreak(requiringRepeatedPersonEvidence: isNoPersonBreak) {
+            clearBreakEnforcement()
+            addLog("Break cleared after sustained person+motion recovery")
+            return false
+        }
+
+        pendingBreakOfflineReason = "Break hold: still waiting for clear person+motion recovery"
         return true
     }
 
@@ -5388,7 +5630,13 @@ actor Channel {
         }
 
         let segmentURL = resolveSegmentURL(latestSegment.uri, playlistURL: playlist.playlistURL)
-        let segmentData = try await downloadSegmentWithRetry(httpClient: httpClient, url: segmentURL, maxRetries: 2)
+        let segmentData = try await downloadSegmentWithRetry(
+            httpClient: httpClient,
+            url: segmentURL,
+            maxRetries: 2,
+            allowPaused: true,
+            updateStreamHealth: false
+        )
 
         guard segmentData.count <= Self.pausedPreviewMaxSegmentBytes else {
             throw ChaturbateError.parsingError("Preflight segment too large")
@@ -5414,6 +5662,7 @@ actor Channel {
 
         if !analyzeForBreak {
             let personDetected = await detectHumanPresence(inVideoAtPath: tempSegmentPath)
+            lastRawPersonDetection = personDetected
             latestPersonDetected = personDetected
             lastPersonSeenAt = personDetected ? Date() : nil
         }
@@ -5421,15 +5670,14 @@ actor Channel {
         return await generateThumbnailDetailed(from: tempSegmentPath, analyzeForBreak: analyzeForBreak)
     }
 
-    private func hasRecoveredFromBreak() -> Bool {
-        let noPersonThresholdSeconds = TimeInterval(max(1, min(60, appConfig.breakNoPersonNoMotionThresholdMinutes))) * 60
-        let requiredMotionSeconds = max(30.0, min(180.0, noPersonThresholdSeconds / 2.0))
-
-        let hasPerson = latestPersonDetected == true
-        let hasMotion = activePersonMotionSeconds >= requiredMotionSeconds
-        let notStatic = staticFrameStreakSeconds == 0
-
-        return hasPerson && hasMotion && notStatic
+    private func hasRecoveredFromBreak(requiringRepeatedPersonEvidence: Bool) -> Bool {
+        return Self.shouldClearBreakRecovery(
+            repeatedPersonSamples: breakRecoveryPersonSamples,
+            hasPerson: latestPersonDetected == true,
+            activeMotionSeconds: activePersonMotionSeconds,
+            staticFrameSeconds: staticFrameStreakSeconds,
+            requiringRepeatedPersonEvidence: requiringRepeatedPersonEvidence
+        )
     }
 
     private func clearBreakEnforcement() {
@@ -5442,9 +5690,101 @@ actor Channel {
         isNoPersonLikely = false
         noPersonCarryExpiryAt = nil
         pendingBreakOfflineReason = nil
+        breakRecoveryPersonSamples = 0
+        breakScreenOCRSamples = 0
+        breakScreenOCRTask?.cancel()
+        breakScreenOCRTask = nil
+        isBreakScreenOCRRunning = false
     }
 
-    private func evaluateBreakSignalIfNeeded(frameImage: CGImage) -> Bool {
+    private func analyzeBreakFrameAndEvaluate(_ frameImage: CGImage) async -> Bool {
+        do {
+            let result = try await withTimeoutInterval(2.0) {
+                await Task.detached(priority: .utility) {
+                    Self.analyzeBreakFrameVision(frameImage)
+                }.value
+            }
+            return evaluateBreakSignalIfNeeded(frameImage: frameImage, visionResult: result)
+        } catch {
+            addLog("Break frame analysis timed out; skipping this sample")
+            return false
+        }
+    }
+
+    private func scheduleBreakScreenOCR(_ frameImage: CGImage) {
+        let now = Date()
+        guard appConfig.breakScreenOCREnabled,
+              now >= breakScreenOCRCircuitOpenUntil,
+              !isBreakScreenOCRRunning,
+              now.timeIntervalSince(lastBreakScreenOCRAttemptAt) >= TimeInterval(max(5, appConfig.breakScreenOCRIntervalSeconds)) else {
+            return
+        }
+
+        lastBreakScreenOCRAttemptAt = now
+        isBreakScreenOCRRunning = true
+        let timeout = TimeInterval(max(1, appConfig.breakScreenOCRTimeoutSeconds))
+        let keywords = appConfig.breakScreenOCRKeywords
+        breakScreenOCRTask?.cancel()
+        breakScreenOCRTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.withTimeoutInterval(timeout) {
+                    await Task.detached(priority: .utility) {
+                        Self.recognizeBreakScreenText(frameImage, keywords: keywords)
+                    }.value
+                }
+                await self.applyBreakScreenOCRResult(result)
+            } catch {
+                await self.recordBreakScreenOCRFailure("timed out")
+            }
+        }
+    }
+
+    private func applyBreakScreenOCRResult(_ result: BreakScreenOCRResult) {
+        isBreakScreenOCRRunning = false
+
+        guard result.succeeded else {
+            recordBreakScreenOCRFailure("failed")
+            return
+        }
+        breakScreenOCRConsecutiveFailures = 0
+
+        if result.matched {
+            breakScreenOCRSamples += 1
+        } else {
+            breakScreenOCRSamples = 0
+        }
+
+        let requiredMatches = max(1, appConfig.breakScreenOCRRequiredMatches)
+        guard breakScreenOCRSamples >= requiredMatches else { return }
+
+        breakEnforced = true
+        breakEnforcedAt = Date()
+        pendingBreakOfflineReason = "Break detection: break/end message detected on screen"
+        let preview = String(result.text.prefix(120)).trimmingCharacters(in: .whitespacesAndNewlines)
+        addLog(preview.isEmpty
+            ? pendingBreakOfflineReason!
+            : "\(pendingBreakOfflineReason!) (\(preview))")
+    }
+
+    private func recordBreakScreenOCRFailure(_ reason: String) {
+        isBreakScreenOCRRunning = false
+        breakScreenOCRConsecutiveFailures += 1
+
+        let failureLimit = max(1, appConfig.breakScreenOCRCircuitFailures)
+        let cooldownMinutes = max(1, appConfig.breakScreenOCRCircuitCooldownMinutes)
+        if breakScreenOCRConsecutiveFailures >= failureLimit {
+            breakScreenOCRCircuitOpenUntil = Date().addingTimeInterval(TimeInterval(cooldownMinutes * 60))
+            addLog("Break-screen OCR disabled for \(cooldownMinutes)m after \(failureLimit) consecutive \(reason) samples")
+        } else {
+            addLog("Break-screen OCR \(reason); failure \(breakScreenOCRConsecutiveFailures)/\(failureLimit)")
+        }
+    }
+
+    private func evaluateBreakSignalIfNeeded(
+        frameImage: CGImage,
+        visionResult: BreakFrameVisionResult
+    ) -> Bool {
         if manualBreakOverrideActive {
             if !breakEnforced {
                 breakEnforced = true
@@ -5505,11 +5845,14 @@ actor Channel {
         }
         lastBreakLumaFrame = currentLuma
 
-        let hasPerson = detectHumanPresence(in: frameImage)
+        let hasPerson = visionResult.hasPerson
         lastRawPersonDetection = hasPerson
         if hasPerson {
             latestPersonDetected = true
             lastPersonSeenAt = now
+            if activeRecordingFirstPersonDetectedAt == nil {
+                activeRecordingFirstPersonDetectedAt = now
+            }
             notePersonDetectionForActiveRecording(at: now)
         } else if let lastSeenAt = lastPersonSeenAt,
                   now.timeIntervalSince(lastSeenAt) <= personDetectionGraceSeconds {
@@ -5536,7 +5879,7 @@ actor Channel {
             noPersonStreakSeconds = 0
         }
 
-        if motionScore != nil, isStaticFrame {
+        if motionScore != nil, isStaticFrame, !effectivePersonDetected {
             staticFrameStreakSeconds += elapsed
         } else {
             staticFrameStreakSeconds = 0
@@ -5574,7 +5917,11 @@ actor Channel {
             return true
         }
 
-        if staticFrameStreakSeconds >= staticThresholdSeconds {
+        if Self.shouldEnforceStaticBreak(
+            staticFrameSeconds: staticFrameStreakSeconds,
+            staticThresholdSeconds: staticThresholdSeconds,
+            hasPerson: effectivePersonDetected
+        ) {
             breakEnforced = true
             breakEnforcedAt = now
             pendingBreakOfflineReason = "Break detection: stream has looked static for \(Int(staticFrameStreakSeconds))s"
@@ -5582,7 +5929,11 @@ actor Channel {
             return true
         }
 
-        if noPersonNoMotionStreakSeconds >= noPersonThresholdSeconds {
+        if Self.shouldEnforceNoPersonBreak(
+            noPersonNoMotionSeconds: noPersonNoMotionStreakSeconds,
+            staticFrameSeconds: staticFrameStreakSeconds,
+            noPersonThresholdSeconds: noPersonThresholdSeconds
+        ) {
             breakEnforced = true
             breakEnforcedAt = now
             pendingBreakOfflineReason = "Break detection: no person + minimal motion for \(Int(noPersonNoMotionStreakSeconds))s"
@@ -5623,7 +5974,45 @@ actor Channel {
         return Double(totalDifference) / Double(lhs.count * 255)
     }
 
+    nonisolated private static func analyzeBreakFrameVision(_ image: CGImage) -> BreakFrameVisionResult {
+        let hasPerson = detectHumanPresenceInImage(image)
+        return BreakFrameVisionResult(hasPerson: hasPerson)
+    }
+
+    nonisolated private static func recognizeBreakScreenText(
+        _ image: CGImage,
+        keywords: [String]
+    ) -> BreakScreenOCRResult {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .fast
+        request.revision = VNRecognizeTextRequestRevision3
+
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        do {
+            try handler.perform([request])
+            let recognizedLines = (request.results ?? []).compactMap { observation -> String? in
+                guard let candidate = observation.topCandidates(1).first,
+                      candidate.confidence >= 0.45 else {
+                    return nil
+                }
+                return candidate.string
+            }
+            let text = recognizedLines.joined(separator: "\n")
+            return BreakScreenOCRResult(
+                succeeded: true,
+                matched: containsBreakScreenMessage(text, additionalKeywords: keywords),
+                text: text
+            )
+        } catch {
+            return BreakScreenOCRResult(succeeded: false, matched: false, text: "")
+        }
+    }
+
     private func detectHumanPresence(in image: CGImage) -> Bool {
+        return Self.detectHumanPresenceInImage(image)
+    }
+
+    nonisolated private static func detectHumanPresenceInImage(_ image: CGImage) -> Bool {
         let faceRequest = VNDetectFaceRectanglesRequest()
         let fullBodyRequest = VNDetectHumanRectanglesRequest()
         fullBodyRequest.upperBodyOnly = false
@@ -5744,7 +6133,7 @@ actor Channel {
             }
             
             let cgImage = try await imageGenerator.image(at: targetTime).image
-            let breakDetected = analyzeForBreak ? evaluateBreakSignalIfNeeded(frameImage: cgImage) : false
+            let breakDetected = analyzeForBreak ? await analyzeBreakFrameAndEvaluate(cgImage) : false
             
             // Save thumbnail to persistent app support directory
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]

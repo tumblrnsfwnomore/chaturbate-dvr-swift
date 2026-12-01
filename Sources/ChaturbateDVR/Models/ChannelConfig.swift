@@ -263,6 +263,38 @@ enum SleepMode: String, Codable, CaseIterable, Identifiable {
 }
 
 struct AppConfig: Codable {
+    static let defaultBreakScreenOCRKeywords: [String] = [
+        "BRB",
+        "Be right back",
+        "Back soon",
+        "Back later",
+        "On break",
+        "Taking a break",
+        "Break time",
+        "Show is over",
+        "Stream is over",
+        "Livestream ending",
+        "Live stream ending",
+        "Stream ending",
+        "Broadcast is over",
+        "End of show",
+        "End of stream",
+        "Livestream ended",
+        "Live stream ended",
+        "Stream ended",
+        "Thanks for watching",
+        "Thank you for watching",
+        "See you next time",
+        "See you tomorrow",
+        "See you soon",
+        "See you later",
+        "Goodnight",
+        "Signing off",
+        "Going offline",
+        "I'm offline",
+        "Offline for the night"
+    ]
+
     var framerate: Int = 30
     var resolution: Int = 1080
     var outputDirectory: String = ""
@@ -283,6 +315,14 @@ struct AppConfig: Codable {
     var breakStaticThresholdMinutes: Int = 10
     var breakNoPersonNoMotionThresholdMinutes: Int = 3
     var breakAnalysisIntervalSeconds: Int = 10
+    var breakScreenOCREnabled: Bool = true
+    var breakScreenOCRIntervalSeconds: Int = 30
+    var breakScreenOCRTimeoutSeconds: Int = 3
+    var breakScreenOCRRequiredMatches: Int = 2
+    var breakScreenOCRCircuitFailures: Int = 3
+    var breakScreenOCRCircuitCooldownMinutes: Int = 15
+    var breakScreenOCRKeywords: [String] = AppConfig.defaultBreakScreenOCRKeywords
+    var breakScreenOCRSuggestedKeywords: [String] = []
     var webServerEnabled: Bool = false
     var webServerPort: Int = 8888
     var recordingEnabled: Bool = true
@@ -317,6 +357,17 @@ struct AppConfig: Codable {
         breakStaticThresholdMinutes = try container.decodeIfPresent(Int.self, forKey: .breakStaticThresholdMinutes) ?? 10
         breakNoPersonNoMotionThresholdMinutes = try container.decodeIfPresent(Int.self, forKey: .breakNoPersonNoMotionThresholdMinutes) ?? 3
         breakAnalysisIntervalSeconds = try container.decodeIfPresent(Int.self, forKey: .breakAnalysisIntervalSeconds) ?? 10
+        breakScreenOCREnabled = try container.decodeIfPresent(Bool.self, forKey: .breakScreenOCREnabled) ?? true
+        breakScreenOCRIntervalSeconds = try container.decodeIfPresent(Int.self, forKey: .breakScreenOCRIntervalSeconds) ?? 30
+        breakScreenOCRTimeoutSeconds = try container.decodeIfPresent(Int.self, forKey: .breakScreenOCRTimeoutSeconds) ?? 3
+        breakScreenOCRRequiredMatches = try container.decodeIfPresent(Int.self, forKey: .breakScreenOCRRequiredMatches) ?? 2
+        breakScreenOCRCircuitFailures = try container.decodeIfPresent(Int.self, forKey: .breakScreenOCRCircuitFailures) ?? 3
+        breakScreenOCRCircuitCooldownMinutes = try container.decodeIfPresent(Int.self, forKey: .breakScreenOCRCircuitCooldownMinutes) ?? 15
+        let decodedKeywords = try container.decodeIfPresent([String].self, forKey: .breakScreenOCRKeywords)
+        breakScreenOCRKeywords = (decodedKeywords?.isEmpty == false)
+            ? decodedKeywords!
+            : AppConfig.defaultBreakScreenOCRKeywords
+        breakScreenOCRSuggestedKeywords = try container.decodeIfPresent([String].self, forKey: .breakScreenOCRSuggestedKeywords) ?? []
         webServerEnabled = try container.decodeIfPresent(Bool.self, forKey: .webServerEnabled) ?? false
         webServerPort = try container.decodeIfPresent(Int.self, forKey: .webServerPort) ?? 8888
         recordingEnabled = try container.decodeIfPresent(Bool.self, forKey: .recordingEnabled) ?? true
@@ -342,6 +393,14 @@ struct AppConfig: Codable {
         case breakStaticThresholdMinutes
         case breakNoPersonNoMotionThresholdMinutes
         case breakAnalysisIntervalSeconds
+        case breakScreenOCREnabled
+        case breakScreenOCRIntervalSeconds
+        case breakScreenOCRTimeoutSeconds
+        case breakScreenOCRRequiredMatches
+        case breakScreenOCRCircuitFailures
+        case breakScreenOCRCircuitCooldownMinutes
+        case breakScreenOCRKeywords
+        case breakScreenOCRSuggestedKeywords
         case webServerEnabled
         case webServerPort
         case recordingEnabled

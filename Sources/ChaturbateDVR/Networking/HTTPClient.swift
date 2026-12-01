@@ -87,10 +87,16 @@ actor HTTPClient {
         }
 
         if httpResponse.statusCode == 401 {
+            if Self.isMediaURL(httpResponse.url) {
+                throw ChaturbateError.channelOffline
+            }
             throw ChaturbateError.authenticationRequired
         }
 
         if httpResponse.statusCode == 403 {
+            if Self.isMediaURL(httpResponse.url) {
+                throw ChaturbateError.channelOffline
+            }
             throw ChaturbateError.privateStream
         }
         
@@ -170,6 +176,16 @@ actor HTTPClient {
     static func loggablePath(_ url: URL?) -> String {
         guard let url else { return "nil" }
         return "\(url.host ?? "")\(url.path)"
+    }
+
+    nonisolated static func isMediaURL(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        let path = url.path.lowercased()
+        return path.hasSuffix(".m3u8")
+            || path.hasSuffix(".ts")
+            || path.hasSuffix(".m4s")
+            || path.hasSuffix(".mp4")
+            || path.contains("/hls/")
     }
 
     /// Logs non-200 media responses with the headers that distinguish CDN throttling, expiry, and auth.

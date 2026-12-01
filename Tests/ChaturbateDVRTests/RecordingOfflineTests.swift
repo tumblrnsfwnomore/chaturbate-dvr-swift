@@ -64,6 +64,12 @@ private final class RoomStatusServer: @unchecked Sendable {
 }
 
 final class RecordingOfflineTests: XCTestCase {
+    func testMedia403IsNotClassifiedAsPrivateRoomStatus() {
+        XCTAssertTrue(HTTPClient.isMediaURL(URL(string: "https://edge.example/live/playlist.m3u8")))
+        XCTAssertTrue(HTTPClient.isMediaURL(URL(string: "https://edge.example/hls/segment.ts")))
+        XCTAssertFalse(HTTPClient.isMediaURL(URL(string: "https://chaturbate.example/roomname")))
+    }
+
     func testOfflineConfirmationResetsAfterOnlineRecovery() {
         var confirmation = RecordingOfflineConfirmation()
         XCTAssertFalse(confirmation.shouldMarkOffline(wasOnline: true))

@@ -33,6 +33,151 @@ final class RecordingCoordinatorTests: XCTestCase {
         )
     }
 
+    func testBreakStateIsPreservedWhenSessionClosesForBreakDetection() {
+        XCTAssertTrue(
+            Channel.shouldPreserveBreakStateAfterSessionClose(terminationReason: "break_detection")
+        )
+        XCTAssertFalse(
+            Channel.shouldPreserveBreakStateAfterSessionClose(terminationReason: nil)
+        )
+    }
+
+    func testNoPersonBreakRecoveryRequiresThreePersonSamples() {
+        XCTAssertFalse(
+            Channel.shouldClearBreakRecovery(
+                repeatedPersonSamples: 2,
+                hasPerson: true,
+                activeMotionSeconds: 10,
+                staticFrameSeconds: 0,
+                requiringRepeatedPersonEvidence: true
+            )
+        )
+        XCTAssertTrue(
+            Channel.shouldClearBreakRecovery(
+                repeatedPersonSamples: 3,
+                hasPerson: true,
+                activeMotionSeconds: 10,
+                staticFrameSeconds: 0,
+                requiringRepeatedPersonEvidence: true
+            )
+        )
+        XCTAssertTrue(
+            Channel.shouldClearBreakRecovery(
+                repeatedPersonSamples: 1,
+                hasPerson: true,
+                activeMotionSeconds: 10,
+                staticFrameSeconds: 0,
+                requiringRepeatedPersonEvidence: false
+            )
+        )
+        XCTAssertFalse(
+            Channel.shouldClearBreakRecovery(
+                repeatedPersonSamples: 3,
+                hasPerson: true,
+                activeMotionSeconds: 10,
+                staticFrameSeconds: 30,
+                requiringRepeatedPersonEvidence: true
+            )
+        )
+    }
+
+    func testBreakDetectionHoldsAutomaticAndManualRecordingSessions() {
+        XCTAssertTrue(
+            Channel.shouldHoldRecordingSessionAfterBreak(
+                breakEnforced: true,
+                pendingReason: "Break detection: no person + minimal motion"
+            )
+        )
+        XCTAssertTrue(
+            Channel.shouldHoldRecordingSessionAfterBreak(
+                breakEnforced: false,
+                pendingReason: "Break hold: still waiting for clear person+motion recovery"
+            )
+        )
+        XCTAssertFalse(
+            Channel.shouldHoldRecordingSessionAfterBreak(
+                breakEnforced: false,
+                pendingReason: nil
+            )
+        )
+    }
+
+    func testNoPersonBreakRequiresConfirmedStaticFrames() {
+        XCTAssertFalse(
+            Channel.shouldEnforceNoPersonBreak(
+                noPersonNoMotionSeconds: 510,
+                staticFrameSeconds: 0,
+                noPersonThresholdSeconds: 180
+            )
+        )
+        XCTAssertTrue(
+            Channel.shouldEnforceNoPersonBreak(
+                noPersonNoMotionSeconds: 510,
+                staticFrameSeconds: 45,
+                noPersonThresholdSeconds: 180
+            )
+        )
+    }
+
+    func testStaticBreakDoesNotTriggerWhenPersonIsVisible() {
+        XCTAssertTrue(
+            Channel.shouldEnforceStaticBreak(
+                staticFrameSeconds: 62,
+                staticThresholdSeconds: 60,
+                hasPerson: false
+            )
+        )
+        XCTAssertFalse(
+            Channel.shouldEnforceStaticBreak(
+                staticFrameSeconds: 62,
+                staticThresholdSeconds: 60,
+                hasPerson: true
+            )
+        )
+    }
+
+    func testBreakScreenMessageDetection() {
+        XCTAssertTrue(Channel.containsBreakScreenMessage("SHOW IS OVER - SEE YOU TOMORROW"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("Taking a break"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("BRB"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("We are back soon"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("Livestream Ending"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("THANKS FOR WATCHING"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("See you next time"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("I WILL BE RIGHT BACK"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("tokens | EAM IS OVER"))
+        XCTAssertFalse(Channel.containsBreakScreenMessage("Interactive live show"))
+    }
+
+    func testBreakScreenOCRDefaultKeywordsArePrepopulated() {
+        let config = AppConfig()
+        XCTAssertFalse(config.breakScreenOCRKeywords.isEmpty)
+        XCTAssertTrue(config.breakScreenOCRKeywords.contains("Livestream ending"))
+        XCTAssertTrue(config.breakScreenOCRKeywords.contains("Thanks for watching"))
+        XCTAssertTrue(config.breakScreenOCRKeywords.contains("I'm offline"))
+
+        let migrated = try! JSONDecoder().decode(
+            AppConfig.self,
+            from: Data(#"{"breakScreenOCRKeywords":[]}"#.utf8)
+        )
+        XCTAssertFalse(migrated.breakScreenOCRKeywords.isEmpty)
+    }
+
+    func testPausedStatusWaitOnlyWakesWhenRecordingIsReenabled() {
+        XCTAssertTrue(
+            Channel.shouldWakePausedStatusCheck(
+                wasRecordingEnabled: false,
+                isRecordingEnabled: true
+            )
+        )
+        XCTAssertFalse(
+            Channel.shouldWakePausedStatusCheck(
+                wasRecordingEnabled: true,
+                isRecordingEnabled: true
+            )
+        )
+    }
+
     func testTransientRecordingFailuresBackOffBeforeForcingOffline() {
         XCTAssertFalse(
             Channel.shouldTreatTransientRecordingFailureAsOffline(
