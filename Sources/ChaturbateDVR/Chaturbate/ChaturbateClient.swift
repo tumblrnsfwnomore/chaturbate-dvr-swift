@@ -1,10 +1,10 @@
 import Foundation
 
-struct Stream {
+struct Stream: Sendable {
     let hlsSource: String
 }
 
-actor ChaturbateClient {
+actor ChaturbateClient: CamSiteClient {
     private let httpClient: HTTPClient
     private let config: AppConfig
     

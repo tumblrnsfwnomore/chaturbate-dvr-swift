@@ -1296,7 +1296,7 @@ actor Channel {
     private var currentWorkingFilename: String?
     private var monitoringTask: Task<Void, Never>?
     private var waitingForSlotStatusTask: Task<Void, Never>?
-    private var client: ChaturbateClient
+    private var client: any CamSiteClient
     private var mediaHTTPClient: HTTPClient
     private var appConfig: AppConfig
     private var previousOnlineState: Bool = false
@@ -1424,7 +1424,7 @@ actor Channel {
         self.config = config
         self.onRecordingFinalized = onRecordingFinalized
         self.appConfig = appConfig
-        self.client = ChaturbateClient(config: appConfig)
+        self.client = CamSiteRegistry.makeClient(for: config.siteID, config: appConfig)
         self.mediaHTTPClient = HTTPClient(config: appConfig)
         self.requestCoordinator = requestCoordinator
         self.recordingRequestCoordinator = recordingRequestCoordinator
@@ -1439,7 +1439,7 @@ actor Channel {
 
     func updateAppConfig(_ newAppConfig: AppConfig) {
         appConfig = newAppConfig
-        client = ChaturbateClient(config: newAppConfig)
+        client = CamSiteRegistry.makeClient(for: config.siteID, config: newAppConfig)
         mediaHTTPClient = HTTPClient(config: newAppConfig)
     }
     
@@ -1686,8 +1686,10 @@ actor Channel {
     func updateConfig(_ newConfig: ChannelConfig) {
         let wasRecording = config.isAutoRecordEnabled && isOnline
         let previous = config
+        let siteChanged = previous.siteID != newConfig.siteID
         
         // Update config fields (keep username as identifier)
+        config.siteID = newConfig.siteID
         config.outputDirectory = newConfig.outputDirectory
         config.framerate = newConfig.framerate
         config.resolution = newConfig.resolution
@@ -1698,6 +1700,9 @@ actor Channel {
         config.maxSessionFilesize = newConfig.maxSessionFilesize
         config.bioMetadata = newConfig.bioMetadata
         config.aliases = newConfig.aliases
+        if siteChanged {
+            client = CamSiteRegistry.makeClient(for: config.siteID, config: appConfig)
+        }
         
         // Metadata refreshes call this with unchanged values; only log real changes while recording.
         let changed = previous.outputDirectory != config.outputDirectory
@@ -1782,6 +1787,7 @@ actor Channel {
         let effectiveWaitingForSlot = (isWaitingForRecordingSlot || waitingBecauseGlobalPause) && (config.isAutoRecordEnabled || isManualRecordingRequest) && !shouldBlockRecordingThisSession
         
         return ChannelInfo(
+            siteID: config.siteID,
             isOnline: isOnline,
             isAutoRecordEnabled: config.isAutoRecordEnabled,
             isRecordingSessionBlocked: shouldBlockRecordingThisSession,

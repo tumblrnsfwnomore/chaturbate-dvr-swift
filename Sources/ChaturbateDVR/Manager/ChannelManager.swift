@@ -1747,6 +1747,7 @@ class ChannelManager: ObservableObject {
 
         let normalizedConfig = ChannelConfig(
             isAutoRecordEnabled: config.isAutoRecordEnabled,
+            siteID: config.siteID,
             username: sanitizedUsername,
             outputDirectory: config.outputDirectory,
             framerate: config.framerate,
@@ -1763,9 +1764,12 @@ class ChannelManager: ObservableObject {
             bioMetadata: config.bioMetadata,
             aliases: config.aliases
         )
+        guard CamSiteRegistry.descriptor(for: normalizedConfig.siteID) != nil else {
+            throw ChaturbateError.unsupportedSite(normalizedConfig.siteID.rawValue)
+        }
 
         // Validate channel existence (404 means it was deleted/never existed).
-        let validator = ChaturbateClient(config: appConfig)
+        let validator = CamSiteRegistry.makeClient(for: normalizedConfig.siteID, config: appConfig)
         do {
             try await validator.validateChannel(username: sanitizedUsername)
         } catch ChaturbateError.invalidChannel {
@@ -1865,6 +1869,9 @@ class ChannelManager: ObservableObject {
         guard !targetUsername.isEmpty else {
             throw ChaturbateError.networkError("Username cannot be empty")
         }
+        guard CamSiteRegistry.descriptor(for: newConfig.siteID) != nil else {
+            throw ChaturbateError.unsupportedSite(newConfig.siteID.rawValue)
+        }
 
         let shouldRename = targetUsername != username
         let currentAliases = await channel.config.aliases
@@ -1882,7 +1889,7 @@ class ChannelManager: ObservableObject {
                 throw ChaturbateError.networkError("Cannot rename while recording. Pause the channel first")
             }
 
-            let validator = ChaturbateClient(config: appConfig)
+            let validator = CamSiteRegistry.makeClient(for: newConfig.siteID, config: appConfig)
             do {
                 try await validator.validateChannel(username: targetUsername)
             } catch ChaturbateError.invalidChannel {
@@ -1894,6 +1901,7 @@ class ChannelManager: ObservableObject {
 
         let updatedConfig = ChannelConfig(
             isAutoRecordEnabled: newConfig.isAutoRecordEnabled,
+            siteID: newConfig.siteID,
             username: targetUsername,
             outputDirectory: newConfig.outputDirectory,
             framerate: newConfig.framerate,
@@ -2772,22 +2780,24 @@ class ChannelManager: ObservableObject {
     }
 
     func openChannelPage(username: String) {
-        guard let url = URL(string: "https://chaturbate.com/\(username)") else { return }
+        guard let channel = channels[username] else { return }
 
         Task {
+            let siteID = await channel.config.siteID
+            guard let url = CamSiteRegistry.channelURL(for: siteID, username: username) else { return }
             await FileLogger.shared.log("[manager] opening channel page", channel: username)
-        }
 
-        let browser = appConfig.selectedBrowser
-        if browser != .none,
-           let bundleId = browser.bundleIdentifier,
-           let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
-            let configuration = NSWorkspace.OpenConfiguration()
-            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration) { _, _ in }
-            return
-        }
+            let browser = appConfig.selectedBrowser
+            if browser != .none,
+               let bundleId = browser.bundleIdentifier,
+               let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+                let configuration = NSWorkspace.OpenConfiguration()
+                NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration) { _, _ in }
+                return
+            }
 
-        NSWorkspace.shared.open(url)
+            NSWorkspace.shared.open(url)
+        }
     }
 
     func importFollowedChannels() async throws -> (imported: Int, skipped: Int) {
