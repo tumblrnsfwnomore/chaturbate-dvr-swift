@@ -106,7 +106,11 @@ struct MaintenanceTasksView: View {
                     Label(entry.kind.title, systemImage: kindSymbol(for: entry.kind))
                     Label(entry.channel, systemImage: "dot.radiowaves.left.and.right")
                     Label {
-                        Text(entry.queuedAt, style: .relative)
+                        if entry.state.isFinished, let finishedAt = entry.finishedAt {
+                            Text(formatDuration(max(0, Int(finishedAt.timeIntervalSince(entry.queuedAt)))))
+                        } else {
+                            Text(entry.queuedAt, style: .relative)
+                        }
                     } icon: {
                         Image(systemName: "clock")
                     }
@@ -140,6 +144,30 @@ struct MaintenanceTasksView: View {
                         .lineLimit(2)
                         .textSelection(.enabled)
                 }
+
+                if let latestLogLine = entry.logLines.last {
+                    Text(latestLogLine)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if entry.logLines.count > 1 {
+                    DisclosureGroup("Earlier activity") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(entry.logLines.dropLast().enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(.top, 4)
+                    }
+                    .font(.caption)
+                }
             }
         }
         .padding(12)
@@ -166,6 +194,10 @@ struct MaintenanceTasksView: View {
         guard let startedAt = entry.startedAt else { return nil }
         let end = entry.finishedAt ?? Date()
         let seconds = max(0, Int(end.timeIntervalSince(startedAt)))
+        return formatDuration(seconds)
+    }
+
+    private func formatDuration(_ seconds: Int) -> String {
         if seconds < 60 {
             return "\(seconds)s"
         }

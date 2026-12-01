@@ -65,11 +65,12 @@ final class MaintenanceTaskCenter: ObservableObject {
         let queuedAt: Date
         var startedAt: Date?
         var finishedAt: Date?
+        var logLines: [String]
 
         static func == (lhs: Entry, rhs: Entry) -> Bool {
             lhs.id == rhs.id && lhs.state == rhs.state && lhs.stage == rhs.stage
                 && lhs.progress == rhs.progress && lhs.attempt == rhs.attempt
-                && lhs.lastError == rhs.lastError
+                && lhs.lastError == rhs.lastError && lhs.logLines == rhs.logLines
         }
     }
 
@@ -91,6 +92,14 @@ final class MaintenanceTaskCenter: ObservableObject {
 
     var queuedEntries: [Entry] {
         entries.filter { $0.state == .queued }
+    }
+
+    var pendingEntries: [Entry] {
+        entries.filter { $0.state == .queued || $0.state.isActive }
+    }
+
+    var pendingCount: Int {
+        pendingEntries.count
     }
 
     var failedEntries: [Entry] {
@@ -131,7 +140,8 @@ final class MaintenanceTaskCenter: ObservableObject {
             lastError: nil,
             queuedAt: Date(),
             startedAt: nil,
-            finishedAt: nil
+            finishedAt: nil,
+            logLines: ["Queued"]
         ))
         retryActions[id] = retry
     }
@@ -142,8 +152,10 @@ final class MaintenanceTaskCenter: ObservableObject {
             $0.attempt = attempt
             $0.stage = "Starting"
             $0.progress = nil
+            $0.lastError = nil
             $0.startedAt = Date()
             $0.finishedAt = nil
+            $0.logLines.append("Attempt \(attempt)")
         }
     }
 
@@ -151,6 +163,7 @@ final class MaintenanceTaskCenter: ObservableObject {
         mutate(path) {
             $0.stage = stage
             $0.progress = nil
+            $0.logLines.append(stage)
         }
     }
 
@@ -160,12 +173,20 @@ final class MaintenanceTaskCenter: ObservableObject {
         }
     }
 
+    func appendLog(path: String, _ line: String) {
+        mutate(path) {
+            $0.logLines.append(line)
+        }
+    }
+
     func markRetrying(path: String, error: String, delaySeconds: Int) {
         mutate(path) {
             $0.state = .retrying
             $0.lastError = error
             $0.stage = "Retrying in \(delaySeconds)s"
             $0.progress = nil
+            $0.logLines.append("Error: \(error)")
+            $0.logLines.append("Retrying in \(delaySeconds)s")
         }
     }
 
@@ -185,6 +206,7 @@ final class MaintenanceTaskCenter: ObservableObject {
                 $0.state = .failed
                 $0.stage = "Failed"
                 $0.lastError = reason
+                $0.logLines.append("Failed: \(reason)")
             }
         }
         if case .succeeded = outcome {

@@ -4,6 +4,32 @@ import XCTest
 @testable import ChaturbateDVR
 
 final class RecordingLedgerTests: XCTestCase {
+    func testBackfillIgnoresTemporaryTrimFiles() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let channelDirectory = directory.appendingPathComponent("alpha")
+        try FileManager.default.createDirectory(at: channelDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let temporaryPath = channelDirectory
+            .appendingPathComponent("alpha_2026-12-01_trim_\(UUID().uuidString).mp4")
+        let completedPath = channelDirectory
+            .appendingPathComponent("alpha_2026-12-01_trimmed_010000.mp4")
+        try Data("temporary".utf8).write(to: temporaryPath)
+        try Data("completed".utf8).write(to: completedPath)
+
+        let ledger = RecordingLedger(appFolder: directory)
+        await ledger.initialize()
+        let summary = await ledger.backfillExistingRecordings(
+            channelConfigs: [ChannelConfig(username: "alpha")],
+            defaultOutputRoot: directory.path,
+            repairedPaths: []
+        )
+        let entries = await ledger.fetchLibraryEntries(includeMissing: true)
+
+        XCTAssertEqual(summary.inserted, 1)
+        XCTAssertEqual(entries.map(\.path), [completedPath.path])
+    }
+
     func testFetchLatestRecordingTimestampsByChannel() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

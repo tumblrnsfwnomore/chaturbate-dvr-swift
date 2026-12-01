@@ -155,11 +155,7 @@ actor RecordingLedger {
     private static let visibleWorkingFilePrefix = "cbdvr_inprogress_"
 
     private static func isIgnoredInProgressFilename(_ fileName: String) -> Bool {
-        let lowerName = fileName.lowercased()
-        return lowerName.hasPrefix(workingFilePrefix)
-            || lowerName.hasPrefix(visibleWorkingFilePrefix)
-            || lowerName.contains("_finalizing_")
-            || lowerName.contains("_audiosync_")
+        RecordingFileClassifier.isTemporaryFileName(fileName)
     }
 
     private struct CatalogEntry {
@@ -195,7 +191,8 @@ actor RecordingLedger {
     }
 
     func initialize() async {
-        _ = openIfNeeded(databaseURL: databaseURL)
+        guard let database = openIfNeeded(databaseURL: databaseURL) else { return }
+        discardIgnoredTemporaryBackfillRecords(database: database)
     }
 
     deinit {
@@ -490,7 +487,9 @@ actor RecordingLedger {
             guard channelID > 0 else { continue }
 
             var discovered = Set<String>()
-            let historyPaths = config.recordingHistory.map { normalizePath(($0 as NSString).expandingTildeInPath) }
+            let historyPaths = config.recordingHistory
+                .map { normalizePath(($0 as NSString).expandingTildeInPath) }
+                .filter { !Self.isIgnoredInProgressFilename(URL(fileURLWithPath: $0).lastPathComponent) }
             for path in historyPaths {
                 discovered.insert(path)
             }
@@ -2666,6 +2665,38 @@ actor RecordingLedger {
             guard allowedExtensions.contains(ext) else { return nil }
             let fullPath = normalizePath((directoryPath as NSString).appendingPathComponent(filename))
             return FileManager.default.fileExists(atPath: fullPath) ? fullPath : nil
+        }
+    }
+
+    private func discardIgnoredTemporaryBackfillRecords(database: OpaquePointer) {
+        let select = """
+        SELECT id, file_path
+        FROM recordings
+        WHERE is_backfilled = 1
+          AND status NOT IN ('deleted', 'discarded')
+        """
+        guard let statement = prepare(database: database, sql: select) else { return }
+        var recordingIDs: [Int64] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let path = columnText(statement: statement, index: 1),
+                  RecordingFileClassifier.isTemporaryFileName(URL(fileURLWithPath: path).lastPathComponent) else {
+                continue
+            }
+            recordingIDs.append(sqlite3_column_int64(statement, 0))
+        }
+        sqlite3_finalize(statement)
+
+        for recordingID in recordingIDs {
+            let update = """
+            UPDATE recordings
+            SET status = 'discarded', missing_since = NULL, updated_at = ?
+            WHERE id = ?
+            """
+            guard let updateStatement = prepare(database: database, sql: update) else { continue }
+            sqlite3_bind_int64(updateStatement, 1, nowUnix())
+            sqlite3_bind_int64(updateStatement, 2, recordingID)
+            _ = sqlite3_step(updateStatement)
+            sqlite3_finalize(updateStatement)
         }
     }
 
