@@ -189,6 +189,10 @@ actor ChaturbateClient {
     }
     
     private func parseStream(_ body: String) throws -> Stream {
+        if body.localizedCaseInsensitiveContains("room has been banned") {
+            throw ChaturbateError.channelBanned
+        }
+
         let pattern = #"window\.initialRoomDossier = "(.*?)""#
         let regex = try NSRegularExpression(pattern: pattern, options: [])
         let nsString = body as NSString

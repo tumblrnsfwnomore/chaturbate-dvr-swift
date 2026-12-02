@@ -2,6 +2,7 @@ import Foundation
 
 enum ChaturbateError: LocalizedError {
     case invalidChannel
+    case channelBanned
     case channelOffline
     case authenticationRequired
     case cloudflareBlocked
@@ -16,6 +17,8 @@ enum ChaturbateError: LocalizedError {
         switch self {
         case .invalidChannel:
             return "Channel does not exist (404)"
+        case .channelBanned:
+            return "Channel is banned"
         case .channelOffline:
             return "Channel is offline"
         case .authenticationRequired:

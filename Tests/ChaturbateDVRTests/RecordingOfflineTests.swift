@@ -7,6 +7,7 @@ private final class RoomStatusServer: @unchecked Sendable {
     private let listener: NWListener
     private let lock = NSLock()
     private var online = false
+    private var banned = false
 
     init() throws {
         let parameters = NWParameters.tcp
@@ -37,11 +38,14 @@ private final class RoomStatusServer: @unchecked Sendable {
                     }
                     self.lock.lock()
                     let online = self.online
+                    let banned = self.banned
                     self.lock.unlock()
                     let dossier = online
                         ? #"\u007b\u0022hls_source\u0022:\u0022http://127.0.0.1/live.m3u8\u0022\u007d"#
                         : #"\u007b\u0022room_status\u0022:\u0022offline\u0022\u007d"#
-                    let body = #"window.initialRoomDossier = ""# + dossier + #"";"#
+                    let body = banned
+                        ? #"{"denied_message":"Access denied. This room has been banned."}"#
+                        : #"window.initialRoomDossier = ""# + dossier + #"";"#
                     let response = "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
                     connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
                         connection.cancel()
@@ -58,12 +62,64 @@ private final class RoomStatusServer: @unchecked Sendable {
         lock.unlock()
     }
 
+    func setBanned(_ value: Bool = true) {
+        lock.lock()
+        banned = value
+        lock.unlock()
+    }
+
     func stop() {
         listener.cancel()
     }
 }
 
 final class RecordingOfflineTests: XCTestCase {
+    func testBannedRoomIsClassifiedAsChannelBanned() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setBanned()
+
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:\(port)/"
+        let client = ChaturbateClient(config: config)
+
+        do {
+            _ = try await client.getStream(username: "florafitch")
+            XCTFail("Expected a banned channel error")
+        } catch ChaturbateError.channelBanned {
+            // Expected.
+        } catch {
+            XCTFail("Expected channelBanned, got \(error)")
+        }
+    }
+
+    func testBannedRoomMarksChannelInvalid() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setBanned()
+
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:\(port)/"
+        let channel = Channel(
+            config: ChannelConfig(isAutoRecordEnabled: false, username: "florafitch"),
+            appConfig: config,
+            requestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingRequestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingCoordinator: RecordingCoordinator(maxConcurrent: 1),
+            manualRecordingSlotManager: ManualRecordingSlotManager(),
+            recordingLedger: RecordingLedger(
+                appFolder: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+        )
+
+        await channel.refreshChannelStatus()
+        let markedInvalid = await waitForChannel(channel) { $0.isInvalid }
+        XCTAssertTrue(markedInvalid)
+        await channel.shutdownForTermination()
+    }
+
     func testMedia403IsNotClassifiedAsPrivateRoomStatus() {
         XCTAssertTrue(HTTPClient.isMediaURL(URL(string: "https://edge.example/live/playlist.m3u8")))
         XCTAssertTrue(HTTPClient.isMediaURL(URL(string: "https://edge.example/hls/segment.ts")))

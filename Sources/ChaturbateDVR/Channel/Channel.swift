@@ -1570,9 +1570,9 @@ actor Channel {
                 addLog("Manual status check: channel is online")
             } catch let cbError as ChaturbateError {
                 switch cbError {
-                case .invalidChannel:
+                case .invalidChannel, .channelBanned:
                     markChannelInvalid()
-                    addLog("Manual status check: channel is invalid (404)")
+                    addLog("Manual status check: \(cbError.localizedDescription)")
                 case .channelOffline:
                     markChannelOffline()
                     liveStreamURL = nil
@@ -1888,9 +1888,9 @@ actor Channel {
 
             if let cbError = error as? ChaturbateError {
                 switch cbError {
-                case .invalidChannel:
+                case .invalidChannel, .channelBanned:
                     markChannelInvalid()
-                    addLog("Background check: channel returned 404 (marked invalid)")
+                    addLog("Background check: \(cbError.localizedDescription) (marked invalid)")
                 case .authenticationRequired:
                     addLog("Background check: authentication required (session expired)")
                 default:
@@ -1943,7 +1943,7 @@ actor Channel {
                         return nil
                     }
                     return liveStreamURL
-                case .invalidChannel:
+                case .invalidChannel, .channelBanned:
                     markChannelInvalid()
                     liveStreamURL = nil
                     return nil
@@ -1993,7 +1993,7 @@ actor Channel {
                         liveStreamURL = nil
                         markOfflineAndClearDegradedState()
                     }
-                case .invalidChannel:
+                case .invalidChannel, .channelBanned:
                     markChannelInvalid()
                     liveStreamURL = nil
                     markOfflineAndClearDegradedState()
@@ -2266,10 +2266,10 @@ actor Channel {
                         recordingOfflineConfirmation.reset()
                     }
                     switch cbError {
-                    case .invalidChannel:
+                    case .invalidChannel, .channelBanned:
                         markChannelInvalid()
                         waitTime = max(waitTime, 30 * 60)
-                        addLog("Channel returned 404 (invalid/deleted). Retrying in \(formatWaitTime(waitTime))")
+                        addLog("\(cbError.localizedDescription). Retrying in \(formatWaitTime(waitTime))")
                         cloudflareBlockCount = 0
                     case .channelOffline:
                         let breakReason = consumePendingBreakOfflineReason()
@@ -2432,7 +2432,7 @@ actor Channel {
         } catch {
             if let cbError = error as? ChaturbateError {
                 switch cbError {
-                case .invalidChannel:
+                case .invalidChannel, .channelBanned:
                     markChannelInvalid()
                 case .channelOffline, .privateStream, .authenticationRequired:
                     markOfflineAndClearDegradedState()
@@ -2667,10 +2667,10 @@ actor Channel {
 
             if let cbError = error as? ChaturbateError {
                 switch cbError {
-                case .invalidChannel:
+                case .invalidChannel, .channelBanned:
                     markChannelInvalid()
                     endWaitingForSlotMonitoring()
-                    addLog("Waiting for slot: channel returned 404 (marked invalid)")
+                    addLog("Waiting for slot: \(cbError.localizedDescription) (marked invalid)")
                 case .channelOffline, .privateStream, .authenticationRequired:
                     waitingOfflineProbeFailures += 1
                     waitingTransientErrorCount = 0  // Reset transient counter on offline signals
