@@ -2,6 +2,7 @@ import Foundation
 import Combine
 import AppKit
 import AVFoundation
+import Darwin
 
 struct FollowedImportPreview {
     let found: [String]
@@ -17,6 +18,7 @@ struct BioBackfillProgress {
 
 enum RecordingEditError: LocalizedError {
     case invalidTrimRange
+    case invalidSplitPoints
     case invalidSelection
     case recordingMissing
     case recordingStillActive
@@ -28,6 +30,8 @@ enum RecordingEditError: LocalizedError {
         switch self {
         case .invalidTrimRange:
             return "Trim range is invalid. End time must be greater than start time."
+        case .invalidSplitPoints:
+            return "Split points must be unique and between the start and end of the recording."
         case .invalidSelection:
             return "Selection is invalid for this edit operation. Select at least two recordings to combine."
         case .recordingMissing:
@@ -40,6 +44,56 @@ enum RecordingEditError: LocalizedError {
             return "ffmpeg edit failed: \(details)"
         case .outputMissing:
             return "Edit output was not created."
+        }
+    }
+}
+
+enum RecordingOptimizationCodec: String, CaseIterable, Identifiable, Sendable {
+    case h264 = "H.264"
+    case hevc = "H.265 / HEVC"
+
+    var id: String { rawValue }
+}
+
+struct RecordingOptimizationOptions: Sendable {
+    let codec: RecordingOptimizationCodec
+    let crf: Int
+    let replaceOriginal: Bool
+
+    init(codec: RecordingOptimizationCodec, crf: Int, replaceOriginal: Bool = false) {
+        self.codec = codec
+        self.crf = crf
+        self.replaceOriginal = replaceOriginal
+    }
+}
+
+private final class OptimizationProcessRegistry: @unchecked Sendable {
+    static let shared = OptimizationProcessRegistry()
+    private let lock = NSLock()
+    private var processes: [String: Process] = [:]
+
+    func register(_ id: String, process: Process) {
+        lock.lock()
+        processes[id] = process
+        lock.unlock()
+    }
+
+    func unregister(_ id: String) {
+        lock.lock()
+        processes.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func cancel(_ id: String) {
+        lock.lock()
+        let process = processes[id]
+        lock.unlock()
+        guard let process, process.isRunning else { return }
+        process.terminate()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) {
+            if process.isRunning {
+                _ = Darwin.kill(process.processIdentifier, SIGKILL)
+            }
         }
     }
 }
@@ -708,6 +762,7 @@ class ChannelManager: ObservableObject {
         loadConfig()
         startPausedStatusChecks()
         startRedirectChecks()
+        startOfflineThumbnailBackfill()
 
         startRecordingLedgerMaintenance()
         startBackgroundWorkerWatchdog()
@@ -741,6 +796,15 @@ class ChannelManager: ObservableObject {
     func setAutoSleepQueueHold(_ enabled: Bool) async {
         await recordingCoordinator.setManualQueueHold(enabled)
         await FileLogger.shared.log("[manager] auto-sleep queue hold: \(enabled ? "enabled" : "disabled")")
+    }
+
+    func cancelPendingWorkForTermination() async {
+        await FileLogger.shared.log(
+            "[manager] shutdown deadline reached; cancelling pending finalizations",
+            level: "WARN"
+        )
+        await Channel.cancelPendingFinalizationsForTermination()
+        await saveConfig()
     }
 
     func shutdownForTermination() async {
@@ -1102,6 +1166,10 @@ class ChannelManager: ObservableObject {
 
         if let repairFailure {
             setRecordingRepairState(.failed(repairFailure), for: path)
+            await recordingLedger.markAutoRepairOutcome(
+                filePath: path,
+                failureReason: repairFailure
+            )
             return repairFailure
         }
         markRecordingAsRepaired(path: path)
@@ -2060,10 +2128,121 @@ class ChannelManager: ObservableObject {
         }
     }
 
-    func splitRecording(path: String, startSeconds: Double, endSeconds: Double, saveAsNewFile: Bool = true) async throws -> String {
-        try await runTrackedEdit(kind: .split, path: path) {
-            try await self.performTrimRecording(path: path, startSeconds: startSeconds, endSeconds: endSeconds, saveAsNewFile: saveAsNewFile)
+    func splitRecording(path: String, cutPoints: [Double]) async throws -> [String] {
+        let normalizedPath = (path as NSString).expandingTildeInPath
+        let taskID = "split:\(UUID().uuidString)"
+        let center = MaintenanceTaskCenter.shared
+        center.track(
+            id: taskID,
+            fileName: URL(fileURLWithPath: normalizedPath).lastPathComponent,
+            channel: URL(fileURLWithPath: normalizedPath).deletingLastPathComponent().lastPathComponent,
+            kind: .split
+        )
+        center.markStarted(path: taskID, attempt: 1)
+        center.setStage(path: taskID, "Running ffmpeg")
+
+        do {
+            let outputPaths = try await performSplitRecording(path: normalizedPath, cutPoints: cutPoints)
+            if let firstPath = outputPaths.first {
+                center.setRecordingPath(path: taskID, recordingPath: firstPath)
+            }
+            center.finish(path: taskID, outcome: .succeeded)
+            return outputPaths
+        } catch {
+            center.finish(path: taskID, outcome: .failed(error.localizedDescription))
+            throw error
         }
+    }
+
+    nonisolated static func normalizedSplitPoints(_ cutPoints: [Double], durationSeconds: Double) throws -> [Double] {
+        guard durationSeconds > 0, !cutPoints.isEmpty else {
+            throw RecordingEditError.invalidSplitPoints
+        }
+        let points = cutPoints
+            .filter(\.isFinite)
+            .sorted()
+        guard points.count == cutPoints.count else {
+            throw RecordingEditError.invalidSplitPoints
+        }
+
+        var normalized: [Double] = []
+        for point in points {
+            guard point > 0, point < durationSeconds else {
+                throw RecordingEditError.invalidSplitPoints
+            }
+            if let previous = normalized.last {
+                guard point - previous >= 0.01 else {
+                    throw RecordingEditError.invalidSplitPoints
+                }
+            }
+            normalized.append(point)
+        }
+        return normalized
+    }
+
+    private func performSplitRecording(path: String, cutPoints: [Double]) async throws -> [String] {
+        guard !cutPoints.isEmpty else {
+            throw RecordingEditError.invalidSplitPoints
+        }
+        guard let detail = await recordingLedger.fetchRecordingDetail(filePath: path) else {
+            throw RecordingEditError.recordingMissing
+        }
+        guard !detail.isActive, !detail.isFinalizing else {
+            throw RecordingEditError.recordingStillActive
+        }
+        guard detail.fileExists, FileManager.default.fileExists(atPath: path) else {
+            throw RecordingEditError.recordingMissing
+        }
+
+        let duration = detail.mediaDurationSeconds ?? detail.durationSeconds
+        let points = try Self.normalizedSplitPoints(cutPoints, durationSeconds: duration)
+        let boundaries = [0.0] + points + [duration]
+        let sourceURL = URL(fileURLWithPath: path)
+        var createdFiles: [String] = []
+        var createdResults: [(result: TrimResult, start: Double, end: Double)] = []
+
+        do {
+            for index in 0..<(boundaries.count - 1) {
+                let start = boundaries[index]
+                let end = boundaries[index + 1]
+                let destinationURL = Self.makeSplitOutputURL(
+                    for: sourceURL,
+                    part: index + 1,
+                    partCount: boundaries.count - 1
+                )
+                let result = try await Self.performTrim(
+                    inputPath: path,
+                    startSeconds: start,
+                    endSeconds: end,
+                    replaceOriginal: false,
+                    destinationURL: destinationURL
+                )
+                createdFiles.append(result.outputPath)
+                createdResults.append((result, start, end))
+            }
+        } catch {
+            for createdPath in createdFiles {
+                try? FileManager.default.removeItem(atPath: createdPath)
+            }
+            throw error
+        }
+
+        for created in createdResults {
+            await recordingLedger.registerManualTrimmedCopy(
+                sourceFilePath: path,
+                newFilePath: created.result.outputPath,
+                channelUsername: detail.channelUsername,
+                durationSeconds: created.result.durationSeconds,
+                fileSizeBytes: created.result.fileSizeBytes,
+                trimStartSeconds: created.start,
+                trimEndSeconds: created.end
+            )
+        }
+        await recordingLedger.groupManualSplitCopies(filePaths: createdFiles)
+        await FileLogger.shared.log(
+            "[manager] split recording \(sourceURL.lastPathComponent) at \(points.map { String(format: "%.2f", $0) }.joined(separator: ", "))s into \(createdFiles.count) files"
+        )
+        return createdFiles
     }
 
     /// Records a trim, split, or combine on the Tasks view for its whole run, including ledger updates.
@@ -2081,6 +2260,7 @@ class ChannelManager: ObservableObject {
         center.setStage(path: taskID, "Running ffmpeg")
         do {
             let result = try await operation()
+            center.setRecordingPath(path: taskID, recordingPath: result)
             center.finish(path: taskID, outcome: .succeeded)
             return result
         } catch {
@@ -2173,6 +2353,7 @@ class ChannelManager: ObservableObject {
                     center.setProgress(path: taskID, fraction: fraction)
                 }
             )
+            center.setRecordingPath(path: taskID, recordingPath: result)
             center.finish(path: taskID, outcome: .succeeded)
             return result
         } catch {
@@ -2346,6 +2527,292 @@ class ChannelManager: ObservableObject {
         await recordingLedger.updateMediaDuration(filePath: normalizedPath, mediaDurationSeconds: mediaDurationSeconds)
     }
 
+    func optimizeRecordings(
+        paths: [String],
+        options: RecordingOptimizationOptions
+    ) async {
+        for path in paths {
+            _ = await optimizeRecording(path: path, options: options)
+        }
+    }
+
+    func optimizeRecording(
+        path: String,
+        options: RecordingOptimizationOptions
+    ) async -> Bool {
+        let normalizedPath = (path as NSString).expandingTildeInPath
+        let taskID = "optimize:\(UUID().uuidString)"
+        let center = MaintenanceTaskCenter.shared
+        let retry: @Sendable () -> Void = { [weak self] in
+            Task { await self?.optimizeRecording(path: normalizedPath, options: options) }
+        }
+        let cancel: @Sendable () -> Void = {
+            OptimizationProcessRegistry.shared.cancel(taskID)
+        }
+
+        center.track(
+            id: taskID,
+            fileName: URL(fileURLWithPath: normalizedPath).lastPathComponent,
+            channel: URL(fileURLWithPath: normalizedPath).deletingLastPathComponent().lastPathComponent,
+            kind: .optimize,
+            recordingPath: normalizedPath,
+            cancel: cancel,
+            retry: retry
+        )
+        center.markStarted(path: taskID, attempt: 1)
+
+        do {
+            guard let detail = await recordingLedger.fetchRecordingDetail(filePath: normalizedPath) else {
+                throw RecordingEditError.recordingMissing
+            }
+            guard !detail.isActive, !detail.isFinalizing else {
+                throw RecordingEditError.recordingStillActive
+            }
+            guard detail.fileExists, FileManager.default.fileExists(atPath: normalizedPath) else {
+                throw RecordingEditError.recordingMissing
+            }
+            guard let ffmpegPath = Self.resolveFFMPEGPath() else {
+                throw RecordingEditError.ffmpegUnavailable
+            }
+
+            let sourceURL = URL(fileURLWithPath: normalizedPath)
+            let outputURL = Self.makeOptimizationOutputURL(for: sourceURL)
+            let duration = detail.mediaDurationSeconds ?? detail.durationSeconds
+            let args = Self.optimizationArguments(
+                inputPath: sourceURL.path,
+                outputPath: outputURL.path,
+                options: options
+            )
+
+            center.setStage(path: taskID, "Encoding \(options.codec.rawValue) at CRF \(options.crf)")
+            let result = await Self.runOptimizationProcess(
+                taskID: taskID,
+                executablePath: ffmpegPath,
+                arguments: args,
+                durationSeconds: duration
+            )
+            guard result.status == 0 else {
+                try? FileManager.default.removeItem(at: outputURL)
+                let details = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                throw RecordingEditError.ffmpegFailed(
+                    details.isEmpty ? "exit status \(result.status)" : details
+                )
+            }
+
+            center.setStage(path: taskID, "Validating optimized recording")
+            let outputAttributes = try FileManager.default.attributesOfItem(atPath: outputURL.path)
+            let outputSize = (outputAttributes[.size] as? NSNumber)?.int64Value ?? 0
+            let outputDuration = try await Self.mediaDurationSeconds(fileURL: outputURL)
+            guard outputSize > 0,
+                  duration <= 0 || outputDuration >= duration * 0.85 else {
+                try? FileManager.default.removeItem(at: outputURL)
+                throw RecordingEditError.outputMissing
+            }
+            guard outputSize < detail.fileSizeBytes else {
+                try? FileManager.default.removeItem(at: outputURL)
+                throw RecordingEditError.ffmpegFailed(
+                    "optimized output was not smaller than the original"
+                )
+            }
+
+            let finalOutputURL: URL
+            if options.replaceOriginal {
+                center.setStage(path: taskID, "Replacing original after verification")
+                finalOutputURL = try await replaceRecordingWithOptimizedOutput(
+                    recordingID: detail.id,
+                    sourceURL: sourceURL,
+                    optimizedURL: outputURL,
+                    durationSeconds: outputDuration,
+                    fileSizeBytes: outputSize
+                )
+                if let channel = channels[detail.channelUsername] {
+                    await channel.replaceRecordingHistoryPath(
+                        oldPath: normalizedPath,
+                        newPath: finalOutputURL.path
+                    )
+                }
+                await saveConfig()
+            } else {
+                center.setStage(path: taskID, "Registering optimized recording")
+                await recordingLedger.registerManualTrimmedCopy(
+                    sourceFilePath: normalizedPath,
+                    newFilePath: outputURL.path,
+                    channelUsername: detail.channelUsername,
+                    durationSeconds: outputDuration,
+                    fileSizeBytes: outputSize,
+                    trimStartSeconds: 0,
+                    trimEndSeconds: outputDuration,
+                    derivedEventType: "manual_optimize_created_copy",
+                    derivedEventMessage: "Optimized \(options.codec.rawValue) copy created at CRF \(options.crf)",
+                    sourceEventType: "manual_optimize_created_sibling",
+                    sourceEventMessage: "Created optimized sibling file: \(outputURL.lastPathComponent)"
+                )
+                finalOutputURL = outputURL
+            }
+            center.setRecordingPath(path: taskID, recordingPath: finalOutputURL.path)
+            center.finish(path: taskID, outcome: .succeeded)
+            await FileLogger.shared.log(
+                "[manager] optimized \(sourceURL.lastPathComponent) with \(options.codec.rawValue) CRF \(options.crf): \(detail.fileSizeBytes) -> \(outputSize) bytes\(options.replaceOriginal ? " (original replaced)" : "")",
+                channel: detail.channelUsername
+            )
+            return true
+        } catch {
+            if !center.isCancelled(path: taskID) {
+                center.finish(path: taskID, outcome: .failed(error.localizedDescription))
+            }
+            await FileLogger.shared.log(
+                "[manager] optimization failed for \(URL(fileURLWithPath: normalizedPath).lastPathComponent): \(error.localizedDescription)",
+                level: "WARN"
+            )
+            return false
+        }
+    }
+
+    nonisolated static func optimizationArguments(
+        inputPath: String,
+        outputPath: String,
+        options: RecordingOptimizationOptions
+    ) -> [String] {
+        let encoder = options.codec == .h264 ? "libx264" : "libx265"
+        return [
+            "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-progress", "pipe:1", "-nostats", "-y",
+            "-i", inputPath,
+            "-map", "0:v:0", "-map", "0:a:0?",
+            "-c:v", encoder, "-preset", "medium", "-crf", String(options.crf),
+            "-c:a", "copy",
+            "-movflags", "+faststart",
+            outputPath,
+        ]
+    }
+
+    nonisolated static func makeOptimizationOutputURL(for inputURL: URL) -> URL {
+        makeDerivedOutputURL(for: inputURL, suffix: "optimized", fileExtension: "mp4")
+    }
+
+    nonisolated static func optimizationReplacementURL(for inputURL: URL) -> URL {
+        inputURL
+            .deletingPathExtension()
+            .appendingPathExtension("mp4")
+    }
+
+    private func replaceRecordingWithOptimizedOutput(
+        recordingID: Int64,
+        sourceURL: URL,
+        optimizedURL: URL,
+        durationSeconds: Double,
+        fileSizeBytes: Int64
+    ) async throws -> URL {
+        let destinationURL = Self.optimizationReplacementURL(for: sourceURL)
+        if destinationURL.path != sourceURL.path,
+           FileManager.default.fileExists(atPath: destinationURL.path) {
+            throw RecordingEditError.ffmpegFailed(
+                "replacement destination already exists: \(destinationURL.lastPathComponent)"
+            )
+        }
+
+        let backupURL = sourceURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(
+                ".\(sourceURL.deletingPathExtension().lastPathComponent)_optimization_backup_\(UUID().uuidString).\(sourceURL.pathExtension)"
+            )
+
+        try FileManager.default.moveItem(at: sourceURL, to: backupURL)
+        do {
+            try FileManager.default.moveItem(at: optimizedURL, to: destinationURL)
+        } catch {
+            try? FileManager.default.moveItem(at: backupURL, to: sourceURL)
+            throw error
+        }
+
+        let updated = await recordingLedger.replaceRecordingFile(
+            recordingID: recordingID,
+            oldFilePath: sourceURL.path,
+            newFilePath: destinationURL.path,
+            durationSeconds: durationSeconds,
+            fileSizeBytes: fileSizeBytes
+        )
+        guard updated else {
+            try? FileManager.default.moveItem(at: destinationURL, to: optimizedURL)
+            try? FileManager.default.moveItem(at: backupURL, to: sourceURL)
+            throw RecordingEditError.outputMissing
+        }
+
+        var trashedURL: NSURL?
+        if (try? FileManager.default.trashItem(
+            at: backupURL,
+            resultingItemURL: &trashedURL
+        )) == nil {
+            await FileLogger.shared.log(
+                "[manager] optimized replacement succeeded, but original backup could not be moved to Trash: \(backupURL.path)",
+                level: "WARN"
+            )
+        }
+        return destinationURL
+    }
+
+    private nonisolated static func runOptimizationProcess(
+        taskID: String,
+        executablePath: String,
+        arguments: [String],
+        durationSeconds: Double
+    ) async -> ProcessResult {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: executablePath)
+                process.arguments = arguments
+                let stdout = Pipe()
+                let stderr = Pipe()
+                process.standardOutput = stdout
+                process.standardError = stderr
+                let stdoutCollector = ProcessOutputCollector()
+                let stderrCollector = ProcessOutputCollector()
+                var lastFraction = -1.0
+
+                stdout.fileHandleForReading.readabilityHandler = { handle in
+                    for line in stdoutCollector.append(handle.availableData) {
+                        guard let fraction = FFmpegProgressParser.fraction(
+                            fromLine: line,
+                            durationSeconds: durationSeconds
+                        ), abs(fraction - lastFraction) >= 0.005 else {
+                            continue
+                        }
+                        lastFraction = fraction
+                        MaintenanceTaskCenter.post {
+                            $0.setProgress(path: taskID, fraction: fraction)
+                        }
+                    }
+                }
+                stderr.fileHandleForReading.readabilityHandler = { handle in
+                    _ = stderrCollector.append(handle.availableData)
+                }
+
+                OptimizationProcessRegistry.shared.register(taskID, process: process)
+                let result: ProcessResult
+                do {
+                    try process.run()
+                    process.waitUntilExit()
+                    stdout.fileHandleForReading.readabilityHandler = nil
+                    stderr.fileHandleForReading.readabilityHandler = nil
+                    _ = stdoutCollector.append(stdout.fileHandleForReading.readDataToEndOfFile())
+                    _ = stderrCollector.append(stderr.fileHandleForReading.readDataToEndOfFile())
+                    result = ProcessResult(
+                        status: process.terminationStatus,
+                        stdout: String(decoding: stdoutCollector.output, as: UTF8.self),
+                        stderr: String(decoding: stderrCollector.output, as: UTF8.self)
+                    )
+                } catch {
+                    result = ProcessResult(status: -1, stdout: "", stderr: error.localizedDescription)
+                }
+                OptimizationProcessRegistry.shared.unregister(taskID)
+                DispatchQueue.main.async {
+                    continuation.resume(returning: result)
+                }
+            }
+        }
+    }
+
     private struct TrimResult {
         let outputPath: String
         let durationSeconds: Double
@@ -2361,7 +2828,13 @@ class ChannelManager: ObservableObject {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    private nonisolated static func performTrim(inputPath: String, startSeconds: Double, endSeconds: Double, replaceOriginal: Bool) async throws -> TrimResult {
+    private nonisolated static func performTrim(
+        inputPath: String,
+        startSeconds: Double,
+        endSeconds: Double,
+        replaceOriginal: Bool,
+        destinationURL explicitDestinationURL: URL? = nil
+    ) async throws -> TrimResult {
         guard let ffmpegPath = resolveFFMPEGPath() else {
             throw RecordingEditError.ffmpegUnavailable
         }
@@ -2373,7 +2846,7 @@ class ChannelManager: ObservableObject {
         let tempURL = inputURL
             .deletingLastPathComponent()
             .appendingPathComponent("\(base)_trim_\(UUID().uuidString).\(ext)")
-        let destinationURL = replaceOriginal ? inputURL : makeTrimmedOutputURL(for: inputURL)
+        let destinationURL = replaceOriginal ? inputURL : (explicitDestinationURL ?? makeTrimmedOutputURL(for: inputURL))
         let backupURL = inputURL
             .deletingLastPathComponent()
             .appendingPathComponent("\(base)_trim_backup_\(UUID().uuidString).\(ext)")
@@ -2464,7 +2937,7 @@ class ChannelManager: ObservableObject {
         return candidate
     }
 
-    private nonisolated static func makeDerivedOutputURL(for inputURL: URL, suffix: String) -> URL {
+    private nonisolated static func makeSplitOutputURL(for inputURL: URL, part: Int, partCount: Int) -> URL {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd_HHmmss"
         let stamp = formatter.string(from: Date())
@@ -2472,6 +2945,30 @@ class ChannelManager: ObservableObject {
         let folderURL = inputURL.deletingLastPathComponent()
         let base = inputURL.deletingPathExtension().lastPathComponent
         let ext = inputURL.pathExtension
+        let partLabel = "\(String(format: "%02d", part))-of-\(String(format: "%02d", partCount))"
+        var candidate = folderURL.appendingPathComponent("\(base)_split_\(stamp)_part_\(partLabel).\(ext)")
+        var suffix = 1
+
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = folderURL.appendingPathComponent("\(base)_split_\(stamp)_part_\(partLabel)_\(suffix).\(ext)")
+            suffix += 1
+        }
+
+        return candidate
+    }
+
+    private nonisolated static func makeDerivedOutputURL(
+        for inputURL: URL,
+        suffix: String,
+        fileExtension: String? = nil
+    ) -> URL {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        let stamp = formatter.string(from: Date())
+
+        let folderURL = inputURL.deletingLastPathComponent()
+        let base = inputURL.deletingPathExtension().lastPathComponent
+        let ext = fileExtension ?? inputURL.pathExtension
         var candidate = folderURL.appendingPathComponent("\(base)_\(suffix)_\(stamp).\(ext)")
         var counter = 1
 
@@ -3521,6 +4018,7 @@ class ChannelManager: ObservableObject {
         let newlyImported = Array(self.newlyImportedChannels)
         
         for username in newlyImported {
+            noteBackgroundWorkerHeartbeat(.thumbnailBackfill)
             guard let channel = channels[username] else {
                 // Channel was removed, clean up tracking
                 self.newlyImportedChannels.remove(username)
@@ -3528,6 +4026,7 @@ class ChannelManager: ObservableObject {
             }
             
             let info = await channel.getInfo()
+            noteBackgroundWorkerHeartbeat(.thumbnailBackfill)
             
             if info.isOnline && info.thumbnailPath == nil {
                 // Channel is online and needs a thumbnail; refresh it to trigger live preview generation
@@ -3554,7 +4053,9 @@ class ChannelManager: ObservableObject {
         }
 
         for (username, channel) in channels {
+            noteBackgroundWorkerHeartbeat(.thumbnailBackfill)
             let info = await channel.getInfo()
+            noteBackgroundWorkerHeartbeat(.thumbnailBackfill)
             let coolingDown = thumbnailBackfillCooldownUntil[username].map { $0 > now } ?? false
             if !coolingDown, !info.isOnline, info.thumbnailPath == nil {
                 candidates.append((username, channel))
