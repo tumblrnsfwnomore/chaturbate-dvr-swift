@@ -12,6 +12,8 @@ A native macOS application for recording Chaturbate streams, built with Swift an
 - Pause, resume, and stop recording controls
 - Customizable filename patterns
 - Automatic file splitting by duration or size
+- Trim a completed recording or split it into two or more files at draggable cut points
+- Optimize one recording or the current filtered library using H.264/H.265 with selectable quality
 - Native macOS SwiftUI interface
 - Persistent channel configuration
 
@@ -62,6 +64,8 @@ swift run
 - `Edit` → `Aliases`: Former or alternate usernames for a channel. Starting a channel under an alias is blocked, and renaming a channel keeps its old name as an alias.
 - `Edit` → `Merge…`: Folds a duplicate channel (for example, one that was renamed on Chaturbate) into another. Recording history moves to the kept channel and existing files stay in place. The source channel must not be recording.
 
+Completed recordings can also be edited from their detail view. `Trim` keeps the selected range, while `Split` partitions the full recording at one or more cut points into separate numbered files and preserves the original.
+
 Paused channels are checked in paced sweeps, including when recording is globally paused. A sweep schedules at most two checks per second and respects the shared request limit, so 600 channels take at least about five minutes to check; slow requests or other activity can extend this. The configured check interval sets the minimum time between sweep starts.
 
 ## Configuration
@@ -107,6 +111,9 @@ The app uses modern Swift concurrency features:
 - Check file permissions in the output directory
 - Verify the filename pattern is valid
 - Fragmented MP4 streams now record split audio renditions and mux audio+video on finalize when an audio group is advertised in the HLS master playlist
+- Finalize, repair, and audio-sync work can be cancelled from the Tasks screen; failed tasks can be retried there
+- Task history persists across app restarts; interrupted work is shown as failed and must be retried explicitly
+- Graceful shutdown waits for active finalization and ledger updates; remaining tasks are cancelled and awaited if shutdown exceeds five minutes
 
 ### Audit MP4 Timeline And Audio Health
 

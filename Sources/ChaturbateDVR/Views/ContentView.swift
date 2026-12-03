@@ -4,12 +4,23 @@ import AVKit
 import AVFoundation
 import ImageIO
 
-private enum DetailTab: String {
+private enum DetailTab: String, CaseIterable {
     case allChannels
     case channel
     case recordings
     case recording
     case tasks
+
+    var title: String {
+        switch self {
+        case .allChannels: "All Channels"
+        case .channel: "Channel"
+        case .recordings: "Recordings"
+        case .recording: "Recording"
+        case .tasks: "Tasks"
+        }
+    }
+
 }
 
 enum ChannelStatusFilter: String, CaseIterable, Identifiable {
@@ -35,6 +46,10 @@ enum ChannelSortOption: String, CaseIterable, Identifiable {
     case mostFollowers = "Most Followers"
 
     var id: String { rawValue }
+}
+
+private func formatFollowerCount(_ count: Int) -> String {
+    count.formatted(.number.notation(.compactName))
 }
 
 private struct ChannelTagFilterMenu: View {
@@ -153,7 +168,7 @@ enum ChannelListOrdering {
     static func matchesTagFilter(_ info: ChannelInfo, filters: Set<String>) -> Bool {
         guard !filters.isEmpty else { return true }
         let channelTags = Set((info.bioMetadata?.tags ?? []).map { $0.lowercased() })
-        return !channelTags.isDisjoint(with: filters.map { $0.lowercased() })
+        return filters.allSatisfy { channelTags.contains($0.lowercased()) }
     }
 
     private static func matchesSearch(_ info: ChannelInfo, query: String) -> Bool {
@@ -296,6 +311,7 @@ struct ContentView: View {
     @State private var recordingsRepairFilter: RecordingRepairFilter = .all
     @State private var recordingsSortOption: RecordingSortOption = .newest
     @State private var recordingsCurrentPage: Int = 0
+    @State private var recordingsLibraryCount: Int = 0
     @State private var recordingsIsGroupedByChannel: Bool = UserDefaults.standard.bool(forKey: "recordings.isGroupedByChannel")
     @State private var recordingsSelectedChannelGroup: String?
 
@@ -341,29 +357,10 @@ struct ContentView: View {
                     .background(Color.orange.opacity(0.08))
                 }
 
-                Picker("View", selection: $selectedDetailTab) {
-                    Text("All Channels").tag(DetailTab.allChannels)
-                    Text("Channel").tag(DetailTab.channel)
-                    Text("Recordings").tag(DetailTab.recordings)
-                    Text("Recording").tag(DetailTab.recording)
-                    Text("Tasks")
-                        .padding(.trailing, maintenanceTaskCenter.pendingCount > 0 ? 22 : 0)
-                        .overlay(alignment: .trailing) {
-                            if maintenanceTaskCenter.pendingCount > 0 {
-                                Text("\(maintenanceTaskCenter.pendingCount)")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.accentColor, in: Capsule())
-                            }
-                        }
-                        .tag(DetailTab.tasks)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
+                detailTabPicker
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 10)
 
                 Divider()
 
@@ -451,6 +448,101 @@ struct ContentView: View {
         channelInfos.map { $0.username }
     }
 
+    private var detailTabPicker: some View {
+        HStack(spacing: 12) {
+            Text("View")
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            HStack(spacing: 0) {
+                ForEach(DetailTab.allCases, id: \.self) { tab in
+                    Button {
+                        selectedDetailTab = tab
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(tab.title)
+                            if let badge = detailTabBadge(for: tab) {
+                                Text(badge.text)
+                                    .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: tab == .recording ? 180 : nil, alignment: .leading)
+                                    .foregroundStyle(selectedDetailTab == tab ? .white : .secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        selectedDetailTab == tab
+                                            ? Color.white.opacity(0.25)
+                                            : Color.secondary.opacity(0.16),
+                                        in: Capsule()
+                                    )
+                            }
+                        }
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(selectedDetailTab == tab ? .white : .primary)
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 10)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .background {
+                        if selectedDetailTab == tab {
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(Color.accentColor)
+                        }
+                    }
+                    .accessibilityLabel(
+                        detailTabAccessibilityLabel(for: tab)
+                    )
+                }
+            }
+            .padding(2)
+            .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
+
+            Spacer()
+        }
+    }
+
+    private func detailTabBadge(for tab: DetailTab) -> (text: String, accessibility: String)? {
+        switch tab {
+        case .allChannels:
+            return channelInfos.isEmpty ? nil : ("\(channelInfos.count)", "\(channelInfos.count) channels")
+        case .channel:
+            guard let username = selectedChannel else { return nil }
+            let recordingCount = channelInfos.first { $0.username == username }?.recordings.count ?? 0
+            return (username, "\(username), \(recordingCount) recordings")
+        case .recordings:
+            let count = recordingsLibraryCount
+            return count > 0 ? ("\(count)", "\(count) recordings") : nil
+        case .recording:
+            guard let selectedRecordingPath else { return nil }
+            let filename = URL(fileURLWithPath: selectedRecordingPath).lastPathComponent
+            return (filename, filename)
+        case .tasks:
+            let count = maintenanceTaskCenter.pendingCount
+            return count > 0 ? ("\(count)", "\(count) pending") : nil
+        }
+    }
+
+    private func detailTabAccessibilityLabel(for tab: DetailTab) -> String {
+        guard let badge = detailTabBadge(for: tab) else {
+            return tab.title
+        }
+        return "\(tab.title), \(badge.accessibility)"
+    }
+
+    private var recordingBackLabel: String {
+        switch lastNonRecordingDetailTab {
+        case .recordings:
+            return "Back to Recordings"
+        case .tasks:
+            return "Back to Tasks"
+        default:
+            return "Back to Channel"
+        }
+    }
+
     @ViewBuilder
     private var detailContent: some View {
         if selectedDetailTab == .allChannels {
@@ -471,7 +563,13 @@ struct ContentView: View {
                 }
             )
         } else if selectedDetailTab == .tasks {
-            MaintenanceTasksView()
+            MaintenanceTasksView { path, channel in
+                selectedChannel = channel
+                selectedRecordingPath = path
+                recordingNavigationPaths = [path]
+                lastNonRecordingDetailTab = .tasks
+                selectedDetailTab = .recording
+            }
         } else if selectedDetailTab == .recordings {
             RecordingsLibraryView(
                 manager: manager,
@@ -485,6 +583,7 @@ struct ContentView: View {
                 repairFilter: $recordingsRepairFilter,
                 sortOption: $recordingsSortOption,
                 currentPage: $recordingsCurrentPage,
+                libraryCount: $recordingsLibraryCount,
                 isGroupedByChannel: $recordingsIsGroupedByChannel,
                 selectedChannelGroup: $recordingsSelectedChannelGroup,
                 onOpenRecording: { path, channelUsername, navigationPaths in
@@ -505,7 +604,7 @@ struct ContentView: View {
                 recordingPath: recordingPath,
                 preferredChannelUsername: selectedChannel,
                 navigationPaths: recordingNavigationPaths,
-                backLabel: lastNonRecordingDetailTab == .recordings ? "Back to Recordings" : "Back to Channel",
+                backLabel: recordingBackLabel,
                 onBack: {
                     selectedDetailTab = lastNonRecordingDetailTab == .recording ? .channel : lastNonRecordingDetailTab
                 },
@@ -573,6 +672,10 @@ struct ContentView: View {
                 onViewAllRecordings: {
                     recordingsSelectedChannelFilter = username
                     selectedDetailTab = .recordings
+                },
+                onSelectTag: { tag in
+                    selectedTagFilters = [tag]
+                    selectedDetailTab = .allChannels
                 }
             )
             .id(username)
@@ -712,12 +815,32 @@ struct AllChannelsGridView: View {
             } else {
                 VStack(spacing: 0) {
                     VStack(spacing: 8) {
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        HStack(alignment: .center, spacing: 10) {
                             TextField("Filter by username or tag", text: $searchText)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(minWidth: 240, idealWidth: 380, maxWidth: 520)
 
-                            Spacer(minLength: 0)
+                            if selectedTagFilters.isEmpty {
+                                Spacer(minLength: 0)
+                            } else {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(selectedTagFilters.sorted(), id: \.self) { tag in
+                                            TagPill(tag: tag, isSelected: true, showsRemoveIcon: true) {
+                                                selectedTagFilters.remove(tag)
+                                            }
+                                        }
+                                        Button("Clear") {
+                                            selectedTagFilters.removeAll()
+                                        }
+                                        .font(.caption)
+                                        .buttonStyle(.plain)
+                                        .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.horizontal, 2)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                            }
 
                             ChannelTagFilterMenu(
                                 availableTags: availableTags,
@@ -805,6 +928,7 @@ struct AllChannelsGridView: View {
                             
                             Spacer(minLength: 0)
                         }
+
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 12)
@@ -827,13 +951,23 @@ struct AllChannelsGridView: View {
                         ScrollView {
                             LazyVGrid(columns: gridColumns, spacing: 14) {
                                 ForEach(filteredChannelInfos) { info in
-                                    Button {
+                                    ChannelPreviewCard(
+                                        manager: manager,
+                                        info: info,
+                                        isSelected: selectedChannel == info.username,
+                                        selectedTags: selectedTagFilters,
+                                        onToggleTag: { tag in
+                                            if selectedTagFilters.contains(tag) {
+                                                selectedTagFilters.remove(tag)
+                                            } else {
+                                                selectedTagFilters.insert(tag)
+                                            }
+                                        }
+                                    )
+                                    .onTapGesture {
                                         selectedChannel = info.username
                                         onOpenChannel?()
-                                    } label: {
-                                        ChannelPreviewCard(manager: manager, info: info, isSelected: selectedChannel == info.username)
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
                             .padding(16)
@@ -1368,6 +1502,75 @@ private struct SplitGroupsSheet: View {
     }
 }
 
+private struct RecordingOptimizationSheet: View {
+    let paths: [String]
+    let onOptimize: (RecordingOptimizationOptions) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var codec: RecordingOptimizationCodec = .h264
+    @State private var crf: Int = 22
+    @State private var replaceOriginal = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Optimize recordings")
+                    .font(.headline)
+                Spacer()
+                Button("Cancel") {
+                    dismiss()
+                }
+                .buttonStyle(.bordered)
+            }
+
+            Text("\(paths.count) completed recording\(paths.count == 1 ? "" : "s") selected from the current library filters.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+            Picker("Codec", selection: $codec) {
+                ForEach(RecordingOptimizationCodec.allCases) { codec in
+                    Text(codec.rawValue).tag(codec)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Picker("Quality", selection: $crf) {
+                Text("High · CRF 20").tag(20)
+                Text("Balanced · CRF 22").tag(22)
+                Text("Compact · CRF 24").tag(24)
+            }
+            .pickerStyle(.radioGroup)
+
+            Toggle("Replace original after verification", isOn: $replaceOriginal)
+                .toggleStyle(.checkbox)
+
+            Label(
+                replaceOriginal
+                    ? "The original recording is moved to Trash only after the MP4 validates and the existing recording metadata is updated. HEVC can take substantially longer and is less compatible with older players."
+                    : "Outputs are saved beside each original with an `_optimized` filename. Originals remain unchanged. HEVC can take substantially longer and is less compatible with older players.",
+                systemImage: "info.circle"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            HStack {
+                Spacer()
+                Button("Start Optimization") {
+                    onOptimize(RecordingOptimizationOptions(
+                        codec: codec,
+                        crf: crf,
+                        replaceOriginal: replaceOriginal
+                    ))
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(paths.isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(width: 520)
+    }
+}
+
 private struct RecordingLibraryItem: Identifiable {
     let path: String
     let filename: String
@@ -1891,6 +2094,7 @@ struct RecordingsLibraryView: View {
     @Binding var repairFilter: RecordingRepairFilter
     @Binding var sortOption: RecordingSortOption
     @Binding var currentPage: Int
+    @Binding var libraryCount: Int
     @Binding var isGroupedByChannel: Bool
     @Binding var selectedChannelGroup: String?
     var onOpenRecording: ((String, String, [String]) -> Void)? = nil
@@ -1933,6 +2137,7 @@ struct RecordingsLibraryView: View {
     @State private var combinePendingPaths: [String] = []
     @State private var combineMoveOriginals = true
     @State private var combineError: String?
+    @State private var isOptimizeSheetPresented = false
 
     private let gridColumns = [GridItem(.adaptive(minimum: Self.thumbnailCardMinimumWidth), spacing: Self.thumbnailCardSpacing)]
 
@@ -2097,6 +2302,14 @@ struct RecordingsLibraryView: View {
                             Label("Combine Splits", systemImage: "arrow.triangle.merge").frame(height: 22)
                         }
                         .buttonStyle(.bordered)
+
+                        Button {
+                            isOptimizeSheetPresented = true
+                        } label: {
+                            Label("Optimize", systemImage: "leaf.arrow.triangle.circlepath").frame(height: 22)
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(optimizablePaths.isEmpty)
 
                         Button {
                             manager.startRepairForFlaggedRecordings()
@@ -2311,6 +2524,18 @@ struct RecordingsLibraryView: View {
                 startCombineForSplitGroup(group)
             }
         }
+        .sheet(isPresented: $isOptimizeSheetPresented) {
+            RecordingOptimizationSheet(paths: optimizablePaths) { options in
+                let paths = optimizablePaths
+                onOpenTasks?()
+                Task {
+                    await manager.optimizeRecordings(paths: paths, options: options)
+                    await MainActor.run {
+                        loadAllRecordingsFromDatabase()
+                    }
+                }
+            }
+        }
         .onChange(of: repairFilter) { _, _ in
             currentPage = 0
             selectedChannelGroup = nil
@@ -2376,6 +2601,16 @@ struct RecordingsLibraryView: View {
         } else {
             combineSelection.insert(path)
         }
+    }
+
+    private var optimizablePaths: [String] {
+        cachedVisibleRecordings
+            .filter {
+                $0.isPreviewable
+                    && !$0.isMissing
+                    && $0.recordingStatus == "completed"
+            }
+            .map(\.path)
     }
 
     private func combineSelected() {
@@ -2771,6 +3006,7 @@ struct RecordingsLibraryView: View {
 
                 await MainActor.run {
                     allRecordings = recordings
+                    libraryCount = recordings.count
                     totalAllRecordingsBytes = recordings.reduce(0) { $0 + $1.sizeBytes }
                     availableChannelFilters = Array(Set(recordings.map { $0.channelName }))
                         .sorted { $0.lowercased() < $1.lowercased() }
@@ -2835,6 +3071,7 @@ struct RecordingsLibraryView: View {
                     if !Task.isCancelled {
                         await MainActor.run {
                             allRecordings = recordings
+                            libraryCount = recordings.count
                             totalAllRecordingsBytes = recordings.reduce(0) { $0 + $1.sizeBytes }
                             availableChannelFilters = Array(Set(recordings.map { $0.channelName }))
                                 .sorted { $0.lowercased() < $1.lowercased() }
@@ -2889,6 +3126,7 @@ struct RecordingsLibraryView: View {
                     if !Task.isCancelled {
                         await MainActor.run {
                             allRecordings = recordings
+                            libraryCount = recordings.count
                             availableChannelFilters = Array(Set(recordings.map { $0.channelName }))
                                 .sorted { $0.lowercased() < $1.lowercased() }
                             applySortOption()
@@ -2956,8 +3194,15 @@ struct RecordingsLibraryView: View {
         recomputeVisibleCaches()
     }
 
+    private nonisolated static func shouldUseChannelThumbnail(_ entry: RecordingLedgerEntry) -> Bool {
+        entry.isActive
+            || entry.isFinalizing
+            || entry.status == "completed_invalid"
+            || entry.status == "completed_with_remux_warning"
+    }
+
     private func loadActiveChannelThumbnails(entries: [RecordingLedgerEntry]) async -> [String: String] {
-        let activeUsernames = Set(entries.filter(\.isActive).map(\.channelUsername))
+        let activeUsernames = Set(entries.filter(Self.shouldUseChannelThumbnail).map(\.channelUsername))
         var activeChannelThumbnails: [String: String] = [:]
         activeChannelThumbnails.reserveCapacity(activeUsernames.count)
 
@@ -3032,14 +3277,12 @@ struct RecordingsLibraryView: View {
             let workingExists = workingPath.map { fileManager.fileExists(atPath: $0) } ?? false
             let isActivelyFinalizing = entry.isFinalizing && activelyFinalizingPaths.contains(finalPath)
             let isMissing = !entry.isActive && !entry.isFinalizing && !finalExists && !workingExists
+            let shouldUseChannelThumbnail = Self.shouldUseChannelThumbnail(entry)
             // Active recordings use channel thumbnails; their working file is still open.
             // Finalizing recordings don't generate thumbnails to avoid blocking the UI during remux.
             // Once finalization completes, thumbnails will be generated normally.
             let thumbnailSourcePath: String?
-            if entry.isActive {
-                thumbnailSourcePath = nil
-            } else if entry.isFinalizing {
-                // Skip thumbnail for finalizing recordings — will be generated after completion
+            if shouldUseChannelThumbnail {
                 thumbnailSourcePath = nil
             } else {
                 thumbnailSourcePath = finalExists ? finalPath : (workingExists ? workingPath : nil)
@@ -3059,8 +3302,8 @@ struct RecordingsLibraryView: View {
                 endedAt: entry.endedAt,
                 modifiedAt: entry.modifiedAt,
                 thumbnailSourcePath: thumbnailSourcePath,
-                channelThumbnailPath: entry.isActive ? activeChannelThumbnails[entry.channelUsername] : nil,
-                isInProgress: entry.isActive,
+                channelThumbnailPath: shouldUseChannelThumbnail ? activeChannelThumbnails[entry.channelUsername] : nil,
+                isInProgress: shouldUseChannelThumbnail,
                 isActivelyFinalizing: isActivelyFinalizing,
                 isMissing: isMissing,
                 isPreviewable: finalExists,
@@ -3678,10 +3921,42 @@ struct GenderFilterButtonStyle: ButtonStyle {
     }
 }
 
+private struct TagPill: View {
+    let tag: String
+    var isSelected = false
+    var showsRemoveIcon = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Text("#\(tag)")
+                if showsRemoveIcon {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                }
+            }
+            .font(.caption2.weight(.medium))
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .foregroundStyle(isSelected ? .white : .blue)
+            .background(
+                (isSelected ? Color.blue : Color.blue.opacity(0.12)),
+                in: Capsule()
+            )
+        }
+        .buttonStyle(.plain)
+        .help(isSelected ? "Remove tag filter \(tag)" : "Filter by \(tag)")
+    }
+}
+
 struct ChannelPreviewCard: View {
     @ObservedObject var manager: ChannelManager
     let info: ChannelInfo
     let isSelected: Bool
+    let selectedTags: Set<String>
+    var onToggleTag: ((String) -> Void)? = nil
 
     private var isWaitingForRecordingSlot: Bool { info.isWaitingForRecordingSlot }
     private var isWaitingOnline: Bool { isWaitingForRecordingSlot && info.isOnline }
@@ -3908,6 +4183,10 @@ struct ChannelPreviewCard: View {
             }
 
             HStack(spacing: 10) {
+                if let followers = info.bioMetadata?.followers {
+                    Label(formatFollowerCount(followers), systemImage: "person.2")
+                        .help("\(followers.formatted()) followers")
+                }
                 Label(info.duration, systemImage: "clock")
                 Label(info.filesize, systemImage: "doc")
                 Spacer(minLength: 0)
@@ -3915,6 +4194,21 @@ struct ChannelPreviewCard: View {
             .font(.caption)
             .foregroundColor(.secondary)
             .frame(height: 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(info.bioMetadata?.tags ?? [], id: \.self) { tag in
+                        TagPill(
+                            tag: tag,
+                            isSelected: selectedTags.contains(tag)
+                        ) {
+                            onToggleTag?(tag)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: 22)
 
             Text("Last online: \(info.lastOnlineAt ?? "-")")
                 .font(.caption2)
@@ -4786,6 +5080,7 @@ struct ChannelDetailView: View {
     var onDeleted: (() -> Void)? = nil
     var onOpenRecording: ((String, [String]) -> Void)? = nil
     var onViewAllRecordings: (() -> Void)? = nil
+    var onSelectTag: ((String) -> Void)? = nil
     @State private var info: ChannelInfo?
     @State private var timer: Timer?
     @State private var showingDeleteConfirmation = false
@@ -4812,7 +5107,8 @@ struct ChannelDetailView: View {
         onEdit: (() -> Void)? = nil,
         onDeleted: (() -> Void)? = nil,
         onOpenRecording: ((String, [String]) -> Void)? = nil,
-        onViewAllRecordings: (() -> Void)? = nil
+        onViewAllRecordings: (() -> Void)? = nil,
+        onSelectTag: ((String) -> Void)? = nil
     ) {
         self.manager = manager
         self.username = username
@@ -4826,6 +5122,7 @@ struct ChannelDetailView: View {
         self.onDeleted = onDeleted
         self.onOpenRecording = onOpenRecording
         self.onViewAllRecordings = onViewAllRecordings
+        self.onSelectTag = onSelectTag
         _info = State(initialValue: initialInfo)
     }
     
@@ -4980,7 +5277,12 @@ struct ChannelDetailView: View {
                         .disabled(!canGoNext)
                     }
 
-                    BioMetadataView(info: info, manager: manager, username: username)
+                    BioMetadataView(
+                        info: info,
+                        manager: manager,
+                        username: username,
+                        onSelectTag: onSelectTag
+                    )
 
                     ChannelInfoView(info: info)
 
@@ -5690,6 +5992,7 @@ struct RecordingDetailView: View {
     @State private var activeEditMode: RecordingEditMode = .trim
     @State private var trimStartSecondsText = ""
     @State private var trimEndSecondsText = ""
+    @State private var splitPointSecondsTexts: [String] = []
     @State private var trimErrorMessage: String?
     @State private var trimSaveAsNewFile = false
     @State private var trimPreviewPositionSeconds: Double = 0
@@ -5698,6 +6001,7 @@ struct RecordingDetailView: View {
     @State private var activeTrimTrackInteraction: TrimTrackInteraction?
     @State private var remuxErrorMessage: String?
     @State private var showingRemuxError = false
+    @State private var isOptimizeSheetPresented = false
 
     private enum PlayerPreparationError: LocalizedError {
         case timedOut
@@ -5734,6 +6038,7 @@ struct RecordingDetailView: View {
         case startHandle(initialStart: Double, fixedEnd: Double)
         case endHandle(fixedStart: Double, initialEnd: Double)
         case selectedRange(initialStart: Double, initialEnd: Double, initialPreview: Double)
+        case splitPoint(index: Int, initialPoint: Double)
         case playhead
     }
 
@@ -5788,6 +6093,14 @@ struct RecordingDetailView: View {
             Button("OK") { }
         } message: {
             Text(remuxErrorMessage ?? "Unknown error during remux")
+        }
+        .sheet(isPresented: $isOptimizeSheetPresented) {
+            RecordingOptimizationSheet(paths: [recordingPath]) { options in
+                onOpenTasks()
+                Task {
+                    await manager.optimizeRecording(path: recordingPath, options: options)
+                }
+            }
         }
     }
 
@@ -5967,6 +6280,14 @@ struct RecordingDetailView: View {
                 .buttonStyle(.bordered)
                 .disabled(!detail.fileExists)
 
+                Button {
+                    isOptimizeSheetPresented = true
+                } label: {
+                    Label("Optimize", systemImage: "leaf.arrow.triangle.circlepath")
+                }
+                .buttonStyle(.bordered)
+                .disabled(!shouldAllowPlayback(detail))
+
                 Button(role: .destructive) {
                     moveRecordingToTrash(detail)
                 } label: {
@@ -6051,7 +6372,9 @@ struct RecordingDetailView: View {
                             .foregroundColor(.white)
                         Text(detail.isFinalizing
                                 ? "Finalization is still in progress. Playback will be available when the file is complete."
-                                : "This recording is still in progress. Playback is disabled until the file is finalized.")
+                                : detail.status == "completed_invalid" || detail.status == "completed_with_remux_warning"
+                                    ? "This recording needs repair. Playback is disabled to avoid probing a damaged media file."
+                                    : "This recording is still in progress. Playback is disabled until the file is finalized.")
                             .font(.caption)
                             .foregroundColor(.white)
                             .multilineTextAlignment(.center)
@@ -6538,7 +6861,11 @@ struct RecordingDetailView: View {
     }
 
     private func shouldAllowPlayback(_ detail: RecordingLedgerDetail) -> Bool {
-        detail.fileExists && !detail.isActive && !detail.isFinalizing
+        detail.fileExists
+            && !detail.isActive
+            && !detail.isFinalizing
+            && detail.status != "completed_invalid"
+            && detail.status != "completed_with_remux_warning"
     }
 
     private func loadIsReadableWithTimeout(_ asset: AVURLAsset, timeoutSeconds: Double) async throws -> Bool {
@@ -6563,7 +6890,7 @@ struct RecordingDetailView: View {
     }
 
     private func resolveObservedMediaDurationSeconds(for detail: RecordingLedgerDetail) async -> Double? {
-        guard detail.fileExists else { return nil }
+        guard shouldAllowPlayback(detail) else { return detail.mediaDurationSeconds }
 
         let fileURL = URL(fileURLWithPath: (detail.path as NSString).expandingTildeInPath)
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
@@ -6650,35 +6977,67 @@ struct RecordingDetailView: View {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text(activeEditMode == .split ? "Split Recording" : "Trim Recording")
                     .font(.headline)
-                Text(activeEditMode == .split ? "Create a new segment while preserving the original." : "Edit in place while watching the preview.")
+                Text(activeEditMode == .split ? "Choose cut points; each section becomes a separate file and the original is kept." : "Edit in place while watching the preview.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                 Spacer(minLength: 0)
             }
 
-            HStack(alignment: .bottom, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Start (s)")
+            if activeEditMode == .split {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text("Cut points (s)")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    TextField("0", text: $trimStartSecondsText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 110)
+                    ForEach(splitPointSecondsTexts.indices, id: \.self) { index in
+                        HStack(spacing: 4) {
+                            TextField("60", text: $splitPointSecondsTexts[index])
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 82)
+                                .onSubmit {
+                                    sortSplitPointFields()
+                                }
+                            Button {
+                                splitPointSecondsTexts.remove(at: index)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundColor(.secondary)
+                            .accessibilityLabel("Remove cut point \(index + 1)")
+                        }
+                    }
+                    Button {
+                        addSplitPoint(at: trimPreviewPositionSeconds)
+                    } label: {
+                        Label("Add at Playhead", systemImage: "plus")
+                    }
+                    .buttonStyle(.bordered)
                 }
+            } else {
+                HStack(alignment: .bottom, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Start (s)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        TextField("0", text: $trimStartSecondsText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 110)
+                    }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("End (s)")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("End (s)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        TextField("120", text: $trimEndSecondsText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 110)
+                    }
+
+                    Toggle("Save as new file", isOn: $trimSaveAsNewFile)
                         .font(.caption)
-                        .foregroundColor(.secondary)
-                    TextField("120", text: $trimEndSecondsText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 110)
+
+                    Spacer(minLength: 0)
                 }
-
-                Toggle("Save as new file", isOn: $trimSaveAsNewFile)
-                    .font(.caption)
-
-                Spacer(minLength: 0)
             }
 
             if trimPreviewDurationSeconds > 0 {
@@ -6693,9 +7052,15 @@ struct RecordingDetailView: View {
                         Spacer(minLength: 0)
                     }
 
-                    trimRangeMarkerTrack
+                    if activeEditMode == .split {
+                        splitMarkerTrack
+                    } else {
+                        trimRangeMarkerTrack
+                    }
 
-                    Text("Drag the start/end handles or the playhead directly. Type values only if you need precise fallback edits.")
+                    Text(activeEditMode == .split
+                        ? "Drag cut points or the playhead. Add more points to create more than two parts."
+                        : "Drag the start/end handles or the playhead directly. Type values only if you need precise fallback edits.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -6722,10 +7087,11 @@ struct RecordingDetailView: View {
                     applyTrim()
                 } label: {
                     Text(activeEditMode == .split
-                        ? (trimSaveAsNewFile ? "Split & Save As New" : "Split & Keep Original")
+                        ? "Split into \(splitPointSecondsTexts.count + 1) Files"
                         : (trimSaveAsNewFile ? "Trim & Save As New" : "Trim & Replace"))
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(activeEditMode == .split && splitPointSecondsTexts.isEmpty)
             }
         }
         .padding(12)
@@ -6798,6 +7164,80 @@ struct RecordingDetailView: View {
         }
         .frame(height: 24)
         .accessibilityHidden(true)
+    }
+
+    private var splitMarkerTrack: some View {
+        GeometryReader { proxy in
+            let width = max(proxy.size.width, 1)
+            let points = resolvedSplitPointsSeconds
+            let current = min(max(trimPreviewPositionSeconds, 0), trimPreviewDurationSeconds)
+            let currentX = width * (current / trimPreviewDurationSeconds)
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.18))
+                    .frame(height: 8)
+
+                ForEach(points.indices, id: \.self) { index in
+                    let pointX = width * (points[index] / trimPreviewDurationSeconds)
+                    Rectangle()
+                        .fill(Color.accentColor)
+                        .frame(width: 3, height: 22)
+                        .overlay(
+                            Text("\(index + 1)")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 3)
+                                .background(Circle().fill(Color.accentColor))
+                                .offset(y: -13)
+                        )
+                        .offset(x: pointX - 1.5)
+                }
+
+                Rectangle()
+                    .fill(Color.primary.opacity(0.85))
+                    .frame(width: 2, height: 16)
+                    .offset(x: max(currentX - 1, 0))
+
+                Circle()
+                    .fill(Color.primary)
+                    .frame(width: 8, height: 8)
+                    .offset(x: max(currentX - 4, 0), y: -7)
+
+                Rectangle()
+                    .fill(Color.clear)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                handleSplitTrackDragChanged(
+                                    startLocationX: value.startLocation.x,
+                                    currentLocationX: value.location.x,
+                                    translationX: value.translation.width,
+                                    trackWidth: width
+                                )
+                            }
+                            .onEnded { _ in
+                                finishTrimTrackInteraction()
+                            }
+                    )
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        }
+        .frame(height: 32)
+        .accessibilityHidden(true)
+    }
+
+    private var resolvedSplitPointsSeconds: [Double] {
+        splitPointSecondsTexts.compactMap { raw in
+            guard let value = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  value.isFinite,
+                  value > 0,
+                  value < trimPreviewDurationSeconds else {
+                return nil
+            }
+            return value
+        }.sorted()
     }
 
     private var resolvedTrimRangeSeconds: (start: Double, end: Double) {
@@ -6902,6 +7342,49 @@ struct RecordingDetailView: View {
             let seconds = clampedSecondsToTrimRange(trimSeconds(for: currentLocationX, trackWidth: trackWidth))
             trimPreviewPositionSeconds = seconds
             seekTrimPreview(to: seconds)
+        case .splitPoint:
+            break
+        }
+    }
+
+    private func handleSplitTrackDragChanged(startLocationX: CGFloat, currentLocationX: CGFloat, translationX: CGFloat, trackWidth: CGFloat) {
+        let points = resolvedSplitPointsSeconds
+        if activeTrimTrackInteraction == nil {
+            let pointHit = points.enumerated().min { lhs, rhs in
+                let lhsX = CGFloat(lhs.element / max(trimPreviewDurationSeconds, 0.0001)) * trackWidth
+                let rhsX = CGFloat(rhs.element / max(trimPreviewDurationSeconds, 0.0001)) * trackWidth
+                return abs(startLocationX - lhsX) < abs(startLocationX - rhsX)
+            }
+            if let pointHit {
+                let pointX = CGFloat(pointHit.element / max(trimPreviewDurationSeconds, 0.0001)) * trackWidth
+                if abs(startLocationX - pointX) <= 14 {
+                    activeTrimTrackInteraction = .splitPoint(index: pointHit.offset, initialPoint: pointHit.element)
+                } else {
+                    activeTrimTrackInteraction = .playhead
+                }
+            } else {
+                activeTrimTrackInteraction = .playhead
+            }
+        }
+
+        switch activeTrimTrackInteraction {
+        case let .splitPoint(index, initialPoint):
+            guard index < splitPointSecondsTexts.count else { return }
+            let lower = index > 0 ? points[index - 1] + trimMinimumGapSeconds : trimMinimumGapSeconds
+            let upper = index + 1 < points.count
+                ? points[index + 1] - trimMinimumGapSeconds
+                : trimPreviewDurationSeconds - trimMinimumGapSeconds
+            let moved = initialPoint + trimSeconds(forDelta: translationX, trackWidth: trackWidth)
+            let clamped = min(max(moved, lower), max(lower, upper))
+            splitPointSecondsTexts[index] = String(format: "%.2f", clamped)
+            trimPreviewPositionSeconds = clamped
+            seekTrimPreview(to: clamped)
+        case .playhead:
+            let seconds = min(max(trimSeconds(for: currentLocationX, trackWidth: trackWidth), 0), trimPreviewDurationSeconds)
+            trimPreviewPositionSeconds = seconds
+            seekTrimPreview(to: seconds)
+        default:
+            break
         }
     }
 
@@ -6918,8 +7401,18 @@ struct RecordingDetailView: View {
             trimPreviewPositionSeconds = clampedSecondsToTrimRange(trimPreviewPositionSeconds)
             seekTrimPreview(to: trimPreviewPositionSeconds)
         case .playhead:
-            trimPreviewPositionSeconds = clampedSecondsToTrimRange(trimPreviewPositionSeconds)
+            if activeEditMode == .trim {
+                trimPreviewPositionSeconds = clampedSecondsToTrimRange(trimPreviewPositionSeconds)
+            }
             seekTrimPreview(to: trimPreviewPositionSeconds)
+        case .splitPoint:
+            let points = resolvedSplitPointsSeconds
+            if let nearest = points.min(by: {
+                abs($0 - trimPreviewPositionSeconds) < abs($1 - trimPreviewPositionSeconds)
+            }) {
+                trimPreviewPositionSeconds = nearest
+                seekTrimPreview(to: nearest)
+            }
         case nil:
             break
         }
@@ -6958,6 +7451,24 @@ struct RecordingDetailView: View {
         trimPreviewPositionSeconds = min(max(trimPreviewPositionSeconds, clampedStart), clampedEnd)
     }
 
+    private func addSplitPoint(at seconds: Double) {
+        let candidate = min(max(seconds, trimMinimumGapSeconds), trimPreviewDurationSeconds - trimMinimumGapSeconds)
+        var points = resolvedSplitPointsSeconds
+        if !points.contains(where: { abs($0 - candidate) < trimMinimumGapSeconds }) {
+            points.append(candidate)
+        }
+        points.sort()
+        splitPointSecondsTexts = points.map { String(format: "%.2f", $0) }
+    }
+
+    private func sortSplitPointFields() {
+        let parsed = splitPointSecondsTexts.compactMap {
+            Double($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        guard parsed.count == splitPointSecondsTexts.count else { return }
+        splitPointSecondsTexts = parsed.sorted().map { String(format: "%.2f", $0) }
+    }
+
     private func prepareTrimForm(_ detail: RecordingLedgerDetail, mode: RecordingEditMode = .trim) {
         if isTrimEditorActive && activeEditMode == mode {
             isTrimEditorActive = false
@@ -6972,7 +7483,10 @@ struct RecordingDetailView: View {
         } else {
             trimEndSecondsText = ""
         }
-        trimSaveAsNewFile = mode == .split
+        splitPointSecondsTexts = mode == .split && duration > 0
+            ? [String(format: "%.2f", duration / 2)]
+            : []
+        trimSaveAsNewFile = false
         trimErrorMessage = nil
         trimPreviewDurationSeconds = duration
         trimPreviewPositionSeconds = min(trimPreviewPositionSeconds, max(duration, 0))
@@ -6980,7 +7494,7 @@ struct RecordingDetailView: View {
     }
 
     private func canTrim(_ detail: RecordingLedgerDetail) -> Bool {
-        detail.fileExists && !detail.isActive && !detail.isFinalizing
+        shouldAllowPlayback(detail)
     }
 
     private func applyTrim() {
@@ -6989,9 +7503,43 @@ struct RecordingDetailView: View {
             return
         }
 
+        if activeEditMode == .split {
+            let cutPoints = splitPointSecondsTexts.compactMap {
+                Double($0.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            guard cutPoints.count == splitPointSecondsTexts.count else {
+                trimErrorMessage = "Enter a valid time for every cut point."
+                return
+            }
+            do {
+                let normalized = try ChannelManager.normalizedSplitPoints(
+                    cutPoints,
+                    durationSeconds: trimPreviewDurationSeconds
+                )
+                trimErrorMessage = nil
+                isTrimEditorActive = false
+                onOpenTasks()
+
+                Task {
+                    do {
+                        let outputPaths = try await manager.splitRecording(path: detail.path, cutPoints: normalized)
+                        if let firstPath = outputPaths.first {
+                            await MainActor.run {
+                                onSelectRecording(firstPath, detail.channelUsername)
+                            }
+                        }
+                    } catch {
+                        // Failures are recorded in the Tasks view.
+                    }
+                }
+            } catch {
+                trimErrorMessage = error.localizedDescription
+            }
+            return
+        }
+
         let startRaw = trimStartSecondsText.trimmingCharacters(in: .whitespacesAndNewlines)
         let endRaw = trimEndSecondsText.trimmingCharacters(in: .whitespacesAndNewlines)
-
         guard let start = Double(startRaw),
               let end = Double(endRaw),
               start >= 0,
@@ -7006,22 +7554,12 @@ struct RecordingDetailView: View {
 
         Task {
             do {
-                let outputPath: String
-                if activeEditMode == .split {
-                    outputPath = try await manager.splitRecording(
-                        path: detail.path,
-                        startSeconds: start,
-                        endSeconds: end,
-                        saveAsNewFile: trimSaveAsNewFile
-                    )
-                } else {
-                    outputPath = try await manager.trimRecording(
-                        path: detail.path,
-                        startSeconds: start,
-                        endSeconds: end,
-                        saveAsNewFile: trimSaveAsNewFile
-                    )
-                }
+                let outputPath = try await manager.trimRecording(
+                    path: detail.path,
+                    startSeconds: start,
+                    endSeconds: end,
+                    saveAsNewFile: trimSaveAsNewFile
+                )
 
                 if trimSaveAsNewFile {
                     await MainActor.run {
@@ -7850,6 +8388,7 @@ struct BioMetadataView: View {
     let info: ChannelInfo
     let manager: ChannelManager
     let username: String
+    var onSelectTag: ((String) -> Void)? = nil
     @State private var isFetchingBio = false
     @State private var localBioMetadata: BioMetadata?
     
@@ -7869,7 +8408,11 @@ struct BioMetadataView: View {
                     }
 
                     if let followers = bioMetadata.followers {
-                        InfoCard(title: "Followers", value: String(followers), icon: "person.2")
+                        InfoCard(
+                            title: "Followers",
+                            value: followers.formatted(),
+                            icon: "person.2"
+                        )
                     }
 
                     if let location = bioMetadata.location {
@@ -7889,7 +8432,23 @@ struct BioMetadataView: View {
                     }
 
                     if let tags = bioMetadata.tags, !tags.isEmpty {
-                        InfoCard(title: "Tags", value: tags.map { "#\($0)" }.joined(separator: " "), icon: "tag")
+                        VStack(alignment: .leading, spacing: 5) {
+                            Label("Tags", systemImage: "tag")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            FlowLayout(horizontalSpacing: 5, verticalSpacing: 5) {
+                                ForEach(tags, id: \.self) { tag in
+                                    TagPill(tag: tag) {
+                                        onSelectTag?(tag)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(NSColor.controlBackgroundColor))
+                        .cornerRadius(8)
                     }
                 }
             } else {
