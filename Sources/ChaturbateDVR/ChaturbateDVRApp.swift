@@ -8,8 +8,9 @@ struct TerminationProgressStatus: Sendable {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let minimumMainWindowSize = NSSize(width: 1200, height: 820)
-    private let terminationGracePeriodSeconds: UInt64 = 20
+    private let terminationGracePeriodSeconds: UInt64 = 300
     var gracefulShutdownHandler: (() async -> Void)?
+    var terminationCancellationHandler: (() async -> Void)?
     var terminationStatusProvider: (() async -> TerminationProgressStatus)?
     private var hasStartedTermination = false
     private var hasCompletedTermination = false
@@ -90,6 +91,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
 
+            if let cancellationHandler = self.terminationCancellationHandler {
+                await cancellationHandler()
+            }
+
             await MainActor.run {
                 guard self.hasStartedTermination, !self.hasCompletedTermination else { return }
 
@@ -99,7 +104,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.terminationTimeoutTask = nil
                 self.dismissTerminationProgressWindow()
                 Task {
-                    await FileLogger.shared.log("[app] termination grace period expired; allowing quit to continue", level: "WARN")
+                    await FileLogger.shared.log(
+                        "[app] termination deadline reached; cancelled remaining work",
+                        level: "WARN"
+                    )
                 }
                 NSApp.reply(toApplicationShouldTerminate: true)
             }

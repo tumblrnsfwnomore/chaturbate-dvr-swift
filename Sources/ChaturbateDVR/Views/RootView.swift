@@ -25,6 +25,9 @@ struct RootView: View {
             appDelegate.terminationStatusProvider = { [manager] in
                 await manager.terminationProgressStatus()
             }
+            appDelegate.terminationCancellationHandler = { [manager] in
+                await manager.cancelPendingWorkForTermination()
+            }
         }
         .sheet(isPresented: $showingLoginSheet) {
             ChaturbateLoginSheet(manager: manager, isPresented: $showingLoginSheet)
