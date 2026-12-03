@@ -2,6 +2,37 @@ import XCTest
 @testable import ChaturbateDVR
 
 final class RecordingCoordinatorTests: XCTestCase {
+    func testOptimizationArgumentsUseSelectedEncoderAndQuality() {
+        let h264 = ChannelManager.optimizationArguments(
+            inputPath: "/tmp/source.mp4",
+            outputPath: "/tmp/output.mp4",
+            options: RecordingOptimizationOptions(codec: .h264, crf: 22)
+        )
+        let hevc = ChannelManager.optimizationArguments(
+            inputPath: "/tmp/source.mp4",
+            outputPath: "/tmp/output.mp4",
+            options: RecordingOptimizationOptions(codec: .hevc, crf: 24)
+        )
+
+        XCTAssertTrue(h264.contains("libx264"))
+        XCTAssertTrue(hevc.contains("libx265"))
+        XCTAssertTrue(h264.contains("22"))
+        XCTAssertTrue(hevc.contains("24"))
+        XCTAssertTrue(h264.contains("0:a:0?"))
+        XCTAssertEqual(h264.suffix(2), ["+faststart", "/tmp/output.mp4"])
+    }
+
+    func testOptimizationAlwaysProducesMP4Output() {
+        for sourceName in ["source-recording.mkv", "legacy-recording.ts", "recording.mov"] {
+            let output = ChannelManager.makeOptimizationOutputURL(
+                for: URL(fileURLWithPath: "/tmp/\(sourceName)")
+            )
+
+            XCTAssertEqual(output.pathExtension, "mp4")
+            XCTAssertTrue(output.lastPathComponent.contains("_optimized_"))
+        }
+    }
+
     func testQueuedSlotEventuallyTimesOutAndIsRejected() async throws {
         let coordinator = RecordingCoordinator(maxConcurrent: 1, staleWaitTimeoutSeconds: 0.05)
 
@@ -316,16 +347,31 @@ final class RecordingCoordinatorTests: XCTestCase {
         )
     }
 
-    func testSplitRecordingRejectsInvalidRanges() async throws {
+    func testSplitRecordingRejectsInvalidPoints() async throws {
         let manager = await MainActor.run { makeIsolatedManager() }
 
         do {
-            _ = try await manager.splitRecording(path: "/tmp/does-not-exist.mp4", startSeconds: 2, endSeconds: 1, saveAsNewFile: true)
-            XCTFail("Expected invalid trim range to be rejected")
-        } catch RecordingEditError.invalidTrimRange {
+            _ = try await manager.splitRecording(path: "/tmp/does-not-exist.mp4", cutPoints: [])
+            XCTFail("Expected invalid split points to be rejected")
+        } catch RecordingEditError.invalidSplitPoints {
             // expected
         } catch {
             XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testNormalizedSplitPointsSortsAndValidatesCutPoints() throws {
+        XCTAssertEqual(
+            try ChannelManager.normalizedSplitPoints([30, 10, 20], durationSeconds: 40),
+            [10, 20, 30]
+        )
+
+        XCTAssertThrowsError(
+            try ChannelManager.normalizedSplitPoints([20, 20.005], durationSeconds: 40)
+        ) { error in
+            guard case RecordingEditError.invalidSplitPoints = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
         }
     }
 

@@ -106,13 +106,35 @@ private final class FinalizerProcessRegistry {
         lock.unlock()
     }
 
-    func terminateAll(for sourcePaths: [String]) {
+    func terminateAll(for sourcePaths: [String], immediately: Bool = false) {
         lock.lock()
         let allProcesses = sourcePaths.flatMap { activeProcesses[$0] ?? [] }
         lock.unlock()
 
-        for process in allProcesses where process.isRunning {
-            process.terminate()
+        for process in allProcesses {
+            terminate(process, immediately: immediately)
+        }
+    }
+
+    func terminateAll(for sourcePath: String) {
+        lock.lock()
+        let processes = activeProcesses[sourcePath] ?? []
+        lock.unlock()
+        for process in processes {
+            terminate(process)
+        }
+    }
+
+    private func terminate(_ process: Process, immediately: Bool = false) {
+        guard process.isRunning else { return }
+        if immediately {
+            _ = Darwin.kill(process.processIdentifier, SIGKILL)
+            return
+        }
+        process.terminate()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) {
+            guard process.isRunning else { return }
+            _ = Darwin.kill(process.processIdentifier, SIGKILL)
         }
     }
 
@@ -156,7 +178,7 @@ private actor MP4Finalizer {
         let preferRetimingOnFailure: Bool
         let audioDelaySeconds: Double?
         let queuedAt: Date
-        let onCompletion: (@Sendable (RepairOutcome) -> Void)?
+        let onCompletion: (@Sendable (RepairOutcome) async -> Void)?
     }
 
     private struct ActiveJob {
@@ -185,6 +207,7 @@ private actor MP4Finalizer {
     private var activeTasks: [String: Task<RepairOutcome, Never>] = [:]
     private var pendingJobs: [PendingJob] = []
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+    private var cancelRequestedPaths: Set<String> = []
     private var maxConcurrentFinalizations: Int = 1
 
     static func cleanupStaleFinalizingTempFiles(for sourcePath: String) {
@@ -259,7 +282,7 @@ private actor MP4Finalizer {
         channel: String,
         preferRetimingOnFailure: Bool = false,
         audioDelaySeconds: Double? = nil,
-        onCompletion: (@Sendable (RepairOutcome) -> Void)? = nil
+        onCompletion: (@Sendable (RepairOutcome) async -> Void)? = nil
     ) {
         let canonicalSourcePath = ChannelManager.canonicalRecordingPath(sourcePath)
         let canonicalDestinationPath = ChannelManager.canonicalRecordingPath(destinationPath)
@@ -291,7 +314,22 @@ private actor MP4Finalizer {
                 )
             }
         }
-        MaintenanceTaskCenter.post { $0.track(path: canonicalSourcePath, channel: channel, kind: kind, retry: retry) }
+        let cancel: @Sendable () -> Void = {
+            Task {
+                await MP4Finalizer.shared.cancel(path: canonicalSourcePath)
+            }
+        }
+        MaintenanceTaskCenter.post {
+            $0.track(
+                id: canonicalSourcePath,
+                fileName: URL(fileURLWithPath: canonicalDestinationPath).lastPathComponent,
+                channel: channel,
+                kind: kind,
+                recordingPath: canonicalDestinationPath,
+                cancel: cancel,
+                retry: retry
+            )
+        }
         startNextJobsIfPossible()
     }
 
@@ -316,7 +354,12 @@ private actor MP4Finalizer {
         let retry: @Sendable () -> Void = {
             Task { _ = await Channel.repairExistingMP4(path: canonicalPath, channel: channel) }
         }
-        MaintenanceTaskCenter.post { $0.track(path: canonicalPath, channel: channel, kind: .repair, retry: retry) }
+        let cancel: @Sendable () -> Void = {
+            Task { await MP4Finalizer.shared.cancel(path: canonicalPath) }
+        }
+        MaintenanceTaskCenter.post {
+            $0.track(path: canonicalPath, channel: channel, kind: .repair, cancel: cancel, retry: retry)
+        }
 
         return await runTrackedAttempts(sourcePath: canonicalPath, channel: channel) {
             await self.finalize(
@@ -338,7 +381,27 @@ private actor MP4Finalizer {
             inFlightPaths.remove(canonicalPath)
         }
 
-        MaintenanceTaskCenter.post { $0.track(path: canonicalPath, channel: channel, kind: .audioSync) }
+        let retry: @Sendable () -> Void = {
+            Task {
+                _ = await MP4Finalizer.shared.repairAudioSync(
+                    path: canonicalPath,
+                    channel: channel,
+                    detectedAudioDelaySeconds: detectedAudioDelaySeconds
+                )
+            }
+        }
+        let cancel: @Sendable () -> Void = {
+            Task { await MP4Finalizer.shared.cancel(path: canonicalPath) }
+        }
+        MaintenanceTaskCenter.post {
+            $0.track(
+                path: canonicalPath,
+                channel: channel,
+                kind: .audioSync,
+                cancel: cancel,
+                retry: retry
+            )
+        }
 
         return await runTrackedAttempts(sourcePath: canonicalPath, channel: channel) {
             await self.finalizeWithForceRetime(
@@ -367,7 +430,16 @@ private actor MP4Finalizer {
 
         for attemptNumber in 1...Self.maxAutomaticAttempts {
             MaintenanceTaskCenter.post { $0.markStarted(path: path, attempt: attemptNumber) }
+            if Task.isCancelled || cancelRequestedPaths.contains(path) {
+                outcome = .skipped("Cancelled by user")
+                break
+            }
             outcome = await attempt()
+
+            if cancelRequestedPaths.contains(path) {
+                outcome = .skipped("Cancelled by user")
+                break
+            }
 
             guard case .skipped(let reason) = outcome,
                   Self.isRetryableFailure(reason),
@@ -389,7 +461,10 @@ private actor MP4Finalizer {
         }
 
         let taskOutcome: MaintenanceTaskCenter.Outcome
+        let wasCancelled = cancelRequestedPaths.contains(path)
         switch outcome {
+        case .skipped(let reason) where wasCancelled:
+            taskOutcome = .cancelled(reason)
         case .succeeded:
             taskOutcome = .succeeded
         case .skipped(let reason) where reason == "source file missing":
@@ -398,6 +473,7 @@ private actor MP4Finalizer {
             taskOutcome = .failed(reason)
         }
         MaintenanceTaskCenter.post { $0.finish(path: path, outcome: taskOutcome) }
+        cancelRequestedPaths.remove(path)
         return outcome
     }
 
@@ -819,7 +895,8 @@ private actor MP4Finalizer {
                 "-show_entries", "stream=index",
                 "-of", "default=nokey=1:noprint_wrappers=1",
                 fileURL.path,
-            ]
+            ],
+            sourcePath: fileURL.path
         )
 
         guard result.status == 0 else { return false }
@@ -950,7 +1027,8 @@ private actor MP4Finalizer {
             ] {
                 let result = await runProcess(
                     executablePath: ffprobePath,
-                    arguments: ["-v", "error"] + probeArguments + ["-of", "default=nokey=1:noprint_wrappers=1", fileURL.path]
+                    arguments: ["-v", "error"] + probeArguments + ["-of", "default=nokey=1:noprint_wrappers=1", fileURL.path],
+                    sourcePath: fileURL.path
                 )
                 if result.status == 0,
                    let raw = result.stdout.split(whereSeparator: \ .isNewline).first,
@@ -1010,6 +1088,7 @@ private actor MP4Finalizer {
                 let progressStateLock = NSLock()
                 var lastProgressChangeAt = Date()
                 var lastProgressFraction: Double = -1
+                var lastOutputTimeMicroseconds: Double = -1
                 var stalledWarningLogged = false
                 var stalledTerminationStarted = false
 
@@ -1043,28 +1122,55 @@ private actor MP4Finalizer {
                             }
                         }
                         process.terminate()
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) {
+                            guard process.isRunning else { return }
+                            if let sourcePath {
+                                MaintenanceTaskCenter.post {
+                                    $0.appendLog(path: sourcePath, "ffmpeg did not exit; sending SIGKILL")
+                                }
+                            }
+                            _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                        }
                     }
                 }
 
-                if let sourcePath, let progressDurationSeconds {
+                if let sourcePath {
                     stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
                         let data = handle.availableData
                         guard !data.isEmpty else { return }
                         for line in stdoutCollector.append(data) {
-                            guard let fraction = FFmpegProgressParser.fraction(
-                                fromLine: line,
-                                durationSeconds: progressDurationSeconds
-                            ) else { continue }
+                            guard let outputTime = FFmpegProgressParser.outputTimeMicroseconds(fromLine: line) else {
+                                continue
+                            }
                             progressStateLock.lock()
-                            if abs(fraction - lastProgressFraction) >= 0.001 {
-                                lastProgressFraction = fraction
+                            let didProgress = outputTime > lastOutputTimeMicroseconds
+                            if didProgress {
+                                lastOutputTimeMicroseconds = outputTime
                                 lastProgressChangeAt = Date()
                                 stalledWarningLogged = false
                                 stalledTerminationStarted = false
                             }
                             progressStateLock.unlock()
-                            MaintenanceTaskCenter.post { $0.setProgress(path: sourcePath, fraction: fraction) }
+                            if didProgress, let progressDurationSeconds,
+                               let fraction = FFmpegProgressParser.fraction(
+                                   fromLine: line,
+                                   durationSeconds: progressDurationSeconds
+                               ),
+                               abs(fraction - lastProgressFraction) >= 0.001 {
+                                lastProgressFraction = fraction
+                                MaintenanceTaskCenter.post {
+                                    $0.setProgress(path: sourcePath, fraction: fraction)
+                                }
+                            }
                         }
+                    }
+                }
+
+                let stderrCollector = ProcessOutputCollector()
+                stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+                    let data = handle.availableData
+                    if !data.isEmpty {
+                        _ = stderrCollector.append(data)
                     }
                 }
 
@@ -1077,14 +1183,16 @@ private actor MP4Finalizer {
                     progressWatchdog?.resume()
                     process.waitUntilExit()
                     stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                    stderrPipe.fileHandleForReading.readabilityHandler = nil
                     let remainingStdout = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
                     _ = stdoutCollector.append(remainingStdout)
-                    let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    let remainingStderr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    _ = stderrCollector.append(remainingStderr)
 
                     result = ProcessResult(
                         status: process.terminationStatus,
                         stdout: String(decoding: stdoutCollector.output, as: UTF8.self),
-                        stderr: String(decoding: stderrData, as: UTF8.self)
+                        stderr: String(decoding: stderrCollector.output, as: UTF8.self)
                     )
                 } catch {
                     result = ProcessResult(status: -1, stdout: "", stderr: error.localizedDescription)
@@ -1102,26 +1210,71 @@ private actor MP4Finalizer {
         }
     }
 
-    func cancelAll() {
+    func cancelAll() async {
+        let activeTaskSnapshot = Array(activeTasks.values)
+        let activePathSnapshot = Array(activeJobs.keys)
+        for path in activePathSnapshot {
+            cancelRequestedPaths.insert(path)
+        }
         for task in activeTasks.values {
             task.cancel()
         }
-        activeTasks.removeAll(keepingCapacity: true)
 
-        let staleSources = Array(Set(activeJobs.keys).union(pendingJobs.map(\.sourcePath)))
+        let staleSources = Array(Set(activePathSnapshot).union(pendingJobs.map(\.sourcePath)))
         for source in staleSources {
             Self.cleanupStaleFinalizingTempFiles(for: source)
         }
 
-        FinalizerProcessRegistry.shared.terminateAll(for: Array(activeJobs.keys) + pendingJobs.map(\.sourcePath))
-        FinalizerProcessRegistry.shared.clear()
+        FinalizerProcessRegistry.shared.terminateAll(
+            for: activePathSnapshot + pendingJobs.map(\.sourcePath),
+            immediately: true
+        )
 
+        for job in pendingJobs {
+            await job.onCompletion?(.skipped("Cancelled during app shutdown"))
+            MaintenanceTaskCenter.post {
+                $0.finish(path: job.sourcePath, outcome: .cancelled("Cancelled during app shutdown"))
+            }
+        }
         pendingJobs.removeAll(keepingCapacity: true)
+
+        for task in activeTaskSnapshot {
+            _ = await task.value
+        }
+
+        FinalizerProcessRegistry.shared.clear()
+        activeTasks.removeAll(keepingCapacity: true)
         activelyProcessingPaths.removeAll(keepingCapacity: true)
         activeJobs.removeAll(keepingCapacity: true)
-        inFlightPaths.removeAll(keepingCapacity: true)
+        cancelRequestedPaths.removeAll(keepingCapacity: true)
+        for sourcePath in staleSources {
+            inFlightPaths.remove(sourcePath)
+        }
         resumeIdleWaitersIfNeeded()
         MaintenanceTaskCenter.post { $0.cancelActive(reason: "Cancelled") }
+    }
+
+    func cancel(path: String) async {
+        let canonicalPath = ChannelManager.canonicalRecordingPath(path)
+        cancelRequestedPaths.insert(canonicalPath)
+
+        if let pendingIndex = pendingJobs.firstIndex(where: { $0.sourcePath == canonicalPath }) {
+            let job = pendingJobs.remove(at: pendingIndex)
+            inFlightPaths.remove(canonicalPath)
+            cancelRequestedPaths.remove(canonicalPath)
+            Self.cleanupStaleFinalizingTempFiles(for: canonicalPath)
+            await job.onCompletion?(.skipped("Cancelled by user"))
+            MaintenanceTaskCenter.post {
+                $0.finish(path: canonicalPath, outcome: .cancelled("Cancelled by user"))
+            }
+            startNextJobsIfPossible()
+            resumeIdleWaitersIfNeeded()
+            return
+        }
+
+        activeTasks[canonicalPath]?.cancel()
+        FinalizerProcessRegistry.shared.terminateAll(for: canonicalPath)
+        MaintenanceTaskCenter.post { $0.setStage(path: canonicalPath, "Cancelling") }
     }
 
     func waitUntilIdle() async {
@@ -1157,8 +1310,8 @@ private actor MP4Finalizer {
                         audioDelaySeconds: job.audioDelaySeconds
                     )
                 }
+                await job.onCompletion?(outcome)
                 finishJob(sourcePath: job.sourcePath)
-                job.onCompletion?(outcome)
                 return outcome
             }
             activeTasks[job.sourcePath] = task
@@ -1296,6 +1449,7 @@ actor Channel {
     private var currentWorkingFilename: String?
     private var monitoringTask: Task<Void, Never>?
     private var waitingForSlotStatusTask: Task<Void, Never>?
+    private var pendingFinalizationSetupTasks: [UUID: Task<Void, Never>] = [:]
     private var client: ChaturbateClient
     private var mediaHTTPClient: HTTPClient
     private var appConfig: AppConfig
@@ -1441,6 +1595,14 @@ actor Channel {
         appConfig = newAppConfig
         client = ChaturbateClient(config: newAppConfig)
         mediaHTTPClient = HTTPClient(config: newAppConfig)
+    }
+
+    func replaceRecordingHistoryPath(oldPath: String, newPath: String) {
+        let normalizedOldPath = ChannelManager.canonicalRecordingPath(oldPath)
+        let normalizedNewPath = ChannelManager.canonicalRecordingPath(newPath)
+        config.recordingHistory = config.recordingHistory.map {
+            ChannelManager.canonicalRecordingPath($0) == normalizedOldPath ? normalizedNewPath : $0
+        }
     }
     
     private nonisolated static func findExistingThumbnail(username: String) -> String? {
@@ -1644,12 +1806,20 @@ actor Channel {
         markChannelOffline()
         closeCurrentFile(resetStats: true)
         clearRecordingPreviewState(removeTempFile: true)
-        await Self.mp4Finalizer.cancelAll()
+        let setupTasks = Array(pendingFinalizationSetupTasks.values)
+        for task in setupTasks {
+            await task.value
+        }
+        pendingFinalizationSetupTasks.removeAll(keepingCapacity: true)
     }
 
     static func waitForMP4FinalizationToComplete() async {
         await Task.yield()
         await mp4Finalizer.waitUntilIdle()
+    }
+
+    static func cancelPendingFinalizationsForTermination() async {
+        await mp4Finalizer.cancelAll()
     }
 
     static func terminationProgressStatus() async -> TerminationProgressStatus {
@@ -1673,8 +1843,30 @@ actor Channel {
         )
     }
 
+    static func enqueueExistingMP4Finalization(
+        sourcePath: String,
+        destinationPath: String,
+        channel: String
+    ) async {
+        await mp4Finalizer.enqueue(
+            sourcePath: sourcePath,
+            destinationPath: destinationPath,
+            channel: channel
+        )
+    }
+
     static func repairExistingMP4(path: String, channel: String) async -> String? {
         let outcome = await mp4Finalizer.repair(path: path, channel: channel)
+        switch outcome {
+        case .succeeded:
+            return nil
+        case .skipped(let reason):
+            return reason
+        }
+    }
+
+    static func repairExistingAudioSync(path: String, channel: String) async -> String? {
+        let outcome = await mp4Finalizer.repairAudioSync(path: path, channel: channel)
         switch outcome {
         case .succeeded:
             return nil
@@ -4298,7 +4490,8 @@ actor Channel {
                 }
             }
             
-            Task {
+            let setupTaskID = UUID()
+            let setupTask = Task {
                 if let recordingID {
                     await recordingLedger.markFinalizing(recordingID: recordingID)
                 }
@@ -4317,77 +4510,76 @@ actor Channel {
                     audioDelaySeconds: remuxAudioDelaySeconds
                 ) { outcome in
                     guard let recordingID else { return }
-                    Task {
-                        let resolvedPath: String
-                        if FileManager.default.fileExists(atPath: finalPath) {
-                            resolvedPath = finalPath
-                        } else if FileManager.default.fileExists(atPath: workingPath) {
-                            do {
-                                if FileManager.default.fileExists(atPath: finalPath) {
-                                    try FileManager.default.removeItem(atPath: finalPath)
-                                }
-                                try FileManager.default.moveItem(atPath: workingPath, toPath: finalPath)
-                                resolvedPath = finalPath
-                            } catch {
-                                resolvedPath = workingPath
+                    let resolvedPath: String
+                    if FileManager.default.fileExists(atPath: finalPath) {
+                        resolvedPath = finalPath
+                    } else if FileManager.default.fileExists(atPath: workingPath) {
+                        do {
+                            if FileManager.default.fileExists(atPath: finalPath) {
+                                try FileManager.default.removeItem(atPath: finalPath)
                             }
-                        } else {
+                            try FileManager.default.moveItem(atPath: workingPath, toPath: finalPath)
+                            resolvedPath = finalPath
+                        } catch {
                             resolvedPath = workingPath
                         }
-
-                        await self.appendRecordingHistoryIfPresent(path: resolvedPath)
-
-                        let remuxed = outcome == .succeeded
-                        let status: String
-                        if remuxed {
-                            status = "completed"
-                        } else if recordingTimingWasSuspect {
-                            status = "completed_invalid"
-                        } else {
-                            status = "completed_with_remux_warning"
-                        }
-                        await recordingLedger.finishRecording(
-                            recordingID: recordingID,
-                            endedAt: endedAt,
-                            durationSeconds: durationSnapshot,
-                            fileSizeBytes: Int64(filesizeSnapshot),
-                            finalPath: resolvedPath,
-                            wasRemuxed: remuxed,
-                            status: status
-                        )
-                        if case .skipped(let reason) = outcome {
-                            await recordingLedger.appendEvent(
-                                recordingID: recordingID,
-                                level: "WARN",
-                                eventType: recordingTimingWasSuspect ? "recording_invalid" : "remux_skipped",
-                                message: recordingTimingWasSuspect && !recordingTimingIssueSummary.isEmpty
-                                    ? "\(reason) [timing=\(recordingTimingIssueSummary)]"
-                                    : reason
-                            )
-                        } else if recordingTimingWasSuspect && !recordingTimingIssueSummary.isEmpty {
-                            await recordingLedger.appendEvent(
-                                recordingID: recordingID,
-                                level: "WARN",
-                                eventType: "retime_repair_applied",
-                                message: "Applied retime fallback after timing issues [timing=\(recordingTimingIssueSummary)]"
-                            )
-                        }
-                        
-                        // Log audio/video sync diagnostics in ledger
-                        if audioVideoDriftDetectionsSnapshot > 0 {
-                            let syncSummary = "sync_drifts=\(audioVideoDriftDetectionsSnapshot),max_audio_lead=\(String(format: "%.2f", maxAudioLeadSnapshot))s"
-                            let level = audioVideoDriftDetectionsSnapshot > 2 ? "WARN" : "INFO"
-                            await recordingLedger.appendEvent(
-                                recordingID: recordingID,
-                                level: level,
-                                eventType: "audio_video_sync_diagnostics",
-                                message: "[\(syncSummary)]"
-                            )
-                        }
-                        recordingFinalizedCallback?(resolvedPath)
+                    } else {
+                        resolvedPath = workingPath
                     }
+
+                    await self.appendRecordingHistoryIfPresent(path: resolvedPath)
+
+                    let remuxed = outcome == .succeeded
+                    let status: String
+                    if remuxed {
+                        status = "completed"
+                    } else if recordingTimingWasSuspect {
+                        status = "completed_invalid"
+                    } else {
+                        status = "completed_with_remux_warning"
+                    }
+                    await recordingLedger.finishRecording(
+                        recordingID: recordingID,
+                        endedAt: endedAt,
+                        durationSeconds: durationSnapshot,
+                        fileSizeBytes: Int64(filesizeSnapshot),
+                        finalPath: resolvedPath,
+                        wasRemuxed: remuxed,
+                        status: status
+                    )
+                    if case .skipped(let reason) = outcome {
+                        await recordingLedger.appendEvent(
+                            recordingID: recordingID,
+                            level: "WARN",
+                            eventType: recordingTimingWasSuspect ? "recording_invalid" : "remux_skipped",
+                            message: recordingTimingWasSuspect && !recordingTimingIssueSummary.isEmpty
+                                ? "\(reason) [timing=\(recordingTimingIssueSummary)]"
+                                : reason
+                        )
+                    } else if recordingTimingWasSuspect && !recordingTimingIssueSummary.isEmpty {
+                        await recordingLedger.appendEvent(
+                            recordingID: recordingID,
+                            level: "WARN",
+                            eventType: "retime_repair_applied",
+                            message: "Applied retime fallback after timing issues [timing=\(recordingTimingIssueSummary)]"
+                        )
+                    }
+
+                    if audioVideoDriftDetectionsSnapshot > 0 {
+                        let syncSummary = "sync_drifts=\(audioVideoDriftDetectionsSnapshot),max_audio_lead=\(String(format: "%.2f", maxAudioLeadSnapshot))s"
+                        let level = audioVideoDriftDetectionsSnapshot > 2 ? "WARN" : "INFO"
+                        await recordingLedger.appendEvent(
+                            recordingID: recordingID,
+                            level: level,
+                            eventType: "audio_video_sync_diagnostics",
+                            message: "[\(syncSummary)]"
+                        )
+                    }
+                    recordingFinalizedCallback?(resolvedPath)
                 }
+                finalizationSetupFinished(setupTaskID)
             }
+            pendingFinalizationSetupTasks[setupTaskID] = setupTask
         } else if let workingPath, let finalPath,
                   workingPath != finalPath,
                   FileManager.default.fileExists(atPath: workingPath) {
@@ -5332,6 +5524,10 @@ actor Channel {
         } else {
             return String(format: "%d:%02d", minutes, secs)
         }
+    }
+
+    private func finalizationSetupFinished(_ id: UUID) {
+        pendingFinalizationSetupTasks.removeValue(forKey: id)
     }
     
     private func formatFilesize(_ bytes: Int) -> String {

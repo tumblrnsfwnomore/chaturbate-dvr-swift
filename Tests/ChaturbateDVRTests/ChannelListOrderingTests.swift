@@ -61,10 +61,11 @@ final class ChannelListOrderingTests: XCTestCase {
         XCTAssertEqual(result.map(\.username), ["newer", "older", "none"])
     }
 
-    func testTagFilterMatchesAnySelectedTagAndSearchMatchesTags() {
+    func testTagFilterMatchesAllSelectedTagsAndSearchMatchesTags() {
         let channelInfos = [
             makeInfo(username: "alpha", tags: ["blonde", "tease"]),
-            makeInfo(username: "beta", tags: ["heels"]),
+            makeInfo(username: "beta", tags: ["tease", "heels"]),
+            makeInfo(username: "delta", tags: ["tease"]),
             makeInfo(username: "gamma")
         ]
 
@@ -77,7 +78,7 @@ final class ChannelListOrderingTests: XCTestCase {
             sortOption: .default,
             lastRecordedAtByUsername: [:]
         )
-        XCTAssertEqual(filtered.map(\.username), ["alpha", "beta"])
+        XCTAssertEqual(filtered.map(\.username), ["beta"])
 
         let searched = ChannelListOrdering.filteredAndSorted(
             channelInfos,
