@@ -136,6 +136,10 @@ tests that only restate constants or framework behavior.
 ## Change discipline
 
 - Make surgical changes; preserve unrelated work already present in the tree.
+- Create logical commits proactively as work is completed: split independent
+  features, fixes, refactors, tests, and documentation when they are separable,
+  and do not wait for the user to request commits. Preserve unrelated working
+  tree changes in place and commit only files from the current task.
 - Keep user-facing state consistent across SwiftUI, the manager, and the local
   web API when behavior changes.
 - Update `README.md` for user-visible features, settings, or operational
