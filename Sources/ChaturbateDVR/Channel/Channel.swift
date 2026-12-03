@@ -91,13 +91,43 @@ private final class FinalizerProcessRegistry {
     private let lock = NSLock()
     private var activeProcesses: [String: [Process]] = [:]
 
+    // Callers pass raw and canonical paths interchangeably, so key on the canonical form.
+    private func key(_ path: String) -> String {
+        ChannelManager.canonicalRecordingPath(path)
+    }
+
+    private var cancelledPaths: Set<String> = []
+
+    func markCancelled(_ path: String) {
+        let path = key(path)
+        lock.lock()
+        cancelledPaths.insert(path)
+        lock.unlock()
+    }
+
+    func clearCancelled(_ path: String) {
+        let path = key(path)
+        lock.lock()
+        cancelledPaths.remove(path)
+        lock.unlock()
+    }
+
+    func isCancelled(_ path: String) -> Bool {
+        let path = key(path)
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelledPaths.contains(path)
+    }
+
     func register(sourcePath: String, process: Process) {
+        let sourcePath = key(sourcePath)
         lock.lock()
         activeProcesses[sourcePath, default: []].append(process)
         lock.unlock()
     }
 
     func unregister(sourcePath: String, process: Process) {
+        let sourcePath = key(sourcePath)
         lock.lock()
         activeProcesses[sourcePath]?.removeAll { $0 === process }
         if activeProcesses[sourcePath]?.isEmpty == true {
@@ -107,8 +137,9 @@ private final class FinalizerProcessRegistry {
     }
 
     func terminateAll(for sourcePaths: [String], immediately: Bool = false) {
+        let keys = sourcePaths.map { key($0) }
         lock.lock()
-        let allProcesses = sourcePaths.flatMap { activeProcesses[$0] ?? [] }
+        let allProcesses = keys.flatMap { activeProcesses[$0] ?? [] }
         lock.unlock()
 
         for process in allProcesses {
@@ -117,6 +148,7 @@ private final class FinalizerProcessRegistry {
     }
 
     func terminateAll(for sourcePath: String) {
+        let sourcePath = key(sourcePath)
         lock.lock()
         let processes = activeProcesses[sourcePath] ?? []
         lock.unlock()
@@ -141,6 +173,7 @@ private final class FinalizerProcessRegistry {
     func clear() {
         lock.lock()
         activeProcesses.removeAll(keepingCapacity: true)
+        cancelledPaths.removeAll(keepingCapacity: true)
         lock.unlock()
     }
 }
@@ -474,6 +507,7 @@ private actor MP4Finalizer {
         }
         MaintenanceTaskCenter.post { $0.finish(path: path, outcome: taskOutcome) }
         cancelRequestedPaths.remove(path)
+        FinalizerProcessRegistry.shared.clearCancelled(path)
         return outcome
     }
 
@@ -1179,6 +1213,10 @@ private actor MP4Finalizer {
                     progressWatchdog?.cancel()
                 }
                 do {
+                    // A cancel that landed between stages has no process to kill yet.
+                    if let sourcePath, FinalizerProcessRegistry.shared.isCancelled(sourcePath) {
+                        throw CancellationError()
+                    }
                     try process.run()
                     progressWatchdog?.resume()
                     process.waitUntilExit()
@@ -1215,6 +1253,7 @@ private actor MP4Finalizer {
         let activePathSnapshot = Array(activeJobs.keys)
         for path in activePathSnapshot {
             cancelRequestedPaths.insert(path)
+            FinalizerProcessRegistry.shared.markCancelled(path)
         }
         for task in activeTasks.values {
             task.cancel()
@@ -1257,11 +1296,13 @@ private actor MP4Finalizer {
     func cancel(path: String) async {
         let canonicalPath = ChannelManager.canonicalRecordingPath(path)
         cancelRequestedPaths.insert(canonicalPath)
+        FinalizerProcessRegistry.shared.markCancelled(canonicalPath)
 
         if let pendingIndex = pendingJobs.firstIndex(where: { $0.sourcePath == canonicalPath }) {
             let job = pendingJobs.remove(at: pendingIndex)
             inFlightPaths.remove(canonicalPath)
             cancelRequestedPaths.remove(canonicalPath)
+            FinalizerProcessRegistry.shared.clearCancelled(canonicalPath)
             Self.cleanupStaleFinalizingTempFiles(for: canonicalPath)
             await job.onCompletion?(.skipped("Cancelled by user"))
             MaintenanceTaskCenter.post {
@@ -5895,7 +5936,7 @@ actor Channel {
 
     private func analyzeBreakFrameAndEvaluate(_ frameImage: CGImage) async -> Bool {
         do {
-            let result = try await withTimeoutInterval(2.0) {
+            let result = try await withTimeoutInterval(8.0) {
                 await Task.detached(priority: .utility) {
                     Self.analyzeBreakFrameVision(frameImage)
                 }.value
@@ -6362,23 +6403,39 @@ actor Channel {
         }
     }
     
+    // Races the operation against a timer without waiting for a non-cancellable
+    // operation (e.g. a detached Vision request) to finish after the timeout.
     private func withTimeoutInterval<T>(_ seconds: TimeInterval, _ operation: @escaping () async throws -> T) async throws -> T {
-        try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask {
-                try await operation()
+        let state = TimeoutRaceState()
+        return try await withCheckedThrowingContinuation { continuation in
+            let work = Task {
+                do {
+                    let value = try await operation()
+                    if state.claim() { continuation.resume(returning: value) }
+                } catch {
+                    if state.claim() { continuation.resume(throwing: error) }
+                }
             }
-            
-            group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                throw TimeoutError()
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                if state.claim() {
+                    work.cancel()
+                    continuation.resume(throwing: TimeoutError())
+                }
             }
-            
-            if let result = try await group.next() {
-                group.cancelAll()
-                return result
-            }
-            throw TimeoutError()
         }
+    }
+}
+
+private final class TimeoutRaceState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }
 
