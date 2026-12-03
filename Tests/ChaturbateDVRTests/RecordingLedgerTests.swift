@@ -4,6 +4,147 @@ import XCTest
 @testable import ChaturbateDVR
 
 final class RecordingLedgerTests: XCTestCase {
+    func testOptimizedSiblingUsesOptimizationEvents() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let sourceURL = directory.appendingPathComponent("source.mp4")
+        let optimizedURL = directory.appendingPathComponent("source_optimized.mp4")
+        try Data("source".utf8).write(to: sourceURL)
+        try Data("optimized".utf8).write(to: optimizedURL)
+        let ledger = RecordingLedger(appFolder: directory)
+        await ledger.initialize()
+        let startedID = await ledger.startRecording(
+            channelUsername: "test",
+            filePath: sourceURL.path,
+            workingFilePath: nil,
+            container: "mp4",
+            startedAt: Date()
+        )
+        let recordingID = try XCTUnwrap(startedID)
+        await ledger.finishRecording(
+            recordingID: recordingID,
+            endedAt: Date(),
+            durationSeconds: 60,
+            fileSizeBytes: 6,
+            finalPath: sourceURL.path,
+            wasRemuxed: false,
+            status: "completed"
+        )
+
+        await ledger.registerManualTrimmedCopy(
+            sourceFilePath: sourceURL.path,
+            newFilePath: optimizedURL.path,
+            channelUsername: "test",
+            durationSeconds: 60,
+            fileSizeBytes: 9,
+            trimStartSeconds: 0,
+            trimEndSeconds: 60,
+            derivedEventType: "manual_optimize_created_copy",
+            derivedEventMessage: "Optimized H.264 copy created at CRF 22",
+            sourceEventType: "manual_optimize_created_sibling",
+            sourceEventMessage: "Created optimized sibling file: \(optimizedURL.lastPathComponent)"
+        )
+
+        let source = await ledger.fetchRecordingDetail(filePath: sourceURL.path)
+        let optimized = await ledger.fetchRecordingDetail(filePath: optimizedURL.path)
+        XCTAssertTrue(source?.events.contains { $0.eventType == "manual_optimize_created_sibling" } == true)
+        XCTAssertTrue(optimized?.events.contains { $0.eventType == "manual_optimize_created_copy" } == true)
+        XCTAssertFalse(optimized?.events.contains { $0.eventType == "manual_trim_created_copy" } == true)
+    }
+
+    func testReplacingRecordingFilePreservesMetadataAndEvents() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let oldURL = directory.appendingPathComponent("legacy.ts")
+        let newURL = directory.appendingPathComponent("legacy.mp4")
+        try Data("old".utf8).write(to: oldURL)
+        try Data("new recording".utf8).write(to: newURL)
+
+        let ledger = RecordingLedger(appFolder: directory)
+        await ledger.initialize()
+        let startedID = await ledger.startRecording(
+            channelUsername: "test",
+            filePath: oldURL.path,
+            workingFilePath: nil,
+            container: "ts",
+            startedAt: Date(timeIntervalSince1970: 1_000)
+        )
+        let recordingID = try XCTUnwrap(startedID)
+        await ledger.appendEvent(
+            recordingID: recordingID,
+            level: "INFO",
+            eventType: "original_event",
+            message: "preserve me"
+        )
+        await ledger.finishRecording(
+            recordingID: recordingID,
+            endedAt: Date(timeIntervalSince1970: 1_060),
+            durationSeconds: 60,
+            fileSizeBytes: 3,
+            finalPath: oldURL.path,
+            wasRemuxed: false,
+            status: "completed"
+        )
+
+        let replaced = await ledger.replaceRecordingFile(
+            recordingID: recordingID,
+            oldFilePath: oldURL.path,
+            newFilePath: newURL.path,
+            durationSeconds: 59.8,
+            fileSizeBytes: 13
+        )
+        let detail = await ledger.fetchRecordingDetail(filePath: newURL.path)
+        let oldDetail = await ledger.fetchRecordingDetail(filePath: oldURL.path)
+
+        XCTAssertTrue(replaced)
+        XCTAssertNil(oldDetail)
+        XCTAssertEqual(detail?.id, recordingID)
+        XCTAssertEqual(detail?.fileExtension, "mp4")
+        XCTAssertEqual(detail?.fileSizeBytes, 13)
+        XCTAssertEqual(detail?.durationSeconds, 59.8)
+        XCTAssertTrue(detail?.events.contains { $0.eventType == "original_event" } == true)
+        XCTAssertTrue(detail?.events.contains { $0.eventType == "recording_optimized_in_place" } == true)
+    }
+
+    func testAutomaticRepairFailureRemainsFailedUntilManualRetry() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let path = directory.appendingPathComponent("damaged.mp4").path
+        let ledger = RecordingLedger(appFolder: directory)
+        await ledger.initialize()
+        let startedID = await ledger.startRecording(
+            channelUsername: "test",
+            filePath: path,
+            workingFilePath: nil,
+            container: "mp4",
+            startedAt: Date()
+        )
+        let recordingID = try XCTUnwrap(startedID)
+        await ledger.finishRecording(
+            recordingID: recordingID,
+            endedAt: Date(),
+            durationSeconds: 60,
+            fileSizeBytes: 100,
+            finalPath: path,
+            wasRemuxed: false,
+            status: "completed_with_remux_warning"
+        )
+
+        await ledger.markAutoRepairOutcome(filePath: path, failureReason: "ffmpeg failed")
+        let failedDetail = await ledger.fetchRecordingDetail(filePath: path)
+        XCTAssertEqual(failedDetail?.status, "completed_invalid")
+
+        await ledger.requeueInvalidForRepair(filePath: path)
+        let retriedDetail = await ledger.fetchRecordingDetail(filePath: path)
+        XCTAssertEqual(retriedDetail?.status, "completed_with_remux_warning")
+    }
+
     func testBackfillIgnoresTemporaryTrimFiles() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let channelDirectory = directory.appendingPathComponent("alpha")

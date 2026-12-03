@@ -1421,7 +1421,11 @@ actor RecordingLedger {
         durationSeconds: Double,
         fileSizeBytes: Int64,
         trimStartSeconds: Double,
-        trimEndSeconds: Double
+        trimEndSeconds: Double,
+        derivedEventType: String = "manual_trim_created_copy",
+        derivedEventMessage: String? = nil,
+        sourceEventType: String = "manual_trim_created_sibling",
+        sourceEventMessage: String? = nil
     ) async {
         guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
@@ -1541,8 +1545,9 @@ actor RecordingLedger {
             appendSystemEvent(
                 recordingID: newRecordingID,
                 level: "INFO",
-                eventType: "manual_trim_created_copy",
-                message: String(format: "Trimmed copy created from %.2fs-%.2fs", trimStartSeconds, trimEndSeconds),
+                eventType: derivedEventType,
+                message: derivedEventMessage
+                    ?? String(format: "Trimmed copy created from %.2fs-%.2fs", trimStartSeconds, trimEndSeconds),
                 database: database
             )
         }
@@ -1551,8 +1556,9 @@ actor RecordingLedger {
             appendSystemEvent(
                 recordingID: sourceRecordingID,
                 level: "INFO",
-                eventType: "manual_trim_created_sibling",
-                message: "Created trimmed sibling file: \(URL(fileURLWithPath: normalizedNewPath).lastPathComponent)",
+                eventType: sourceEventType,
+                message: sourceEventMessage
+                    ?? "Created trimmed sibling file: \(URL(fileURLWithPath: normalizedNewPath).lastPathComponent)",
                 database: database
             )
         }
@@ -1676,6 +1682,18 @@ actor RecordingLedger {
         }
     }
 
+    func groupManualSplitCopies(filePaths: [String]) async {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else { return }
+        let recordingIDs = Array(Set(filePaths.compactMap {
+            recordingID(forPath: normalizePath($0), database: database)
+        })).sorted()
+        guard recordingIDs.count >= 2, let groupID = recordingIDs.first else { return }
+
+        for recordingID in recordingIDs {
+            setSplitGroup(recordingID: recordingID, groupID: groupID, database: database)
+        }
+    }
+
     func fetchStatusByPath(paths: [String]) async -> [String: String] {
         guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return [:]
@@ -1776,6 +1794,72 @@ actor RecordingLedger {
         _ = sqlite3_step(statement)
     }
 
+    func replaceRecordingFile(
+        recordingID: Int64,
+        oldFilePath: String,
+        newFilePath: String,
+        durationSeconds: Double,
+        fileSizeBytes: Int64
+    ) async -> Bool {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else {
+            return false
+        }
+
+        let normalizedOldPath = normalizePath(oldFilePath)
+        let normalizedNewPath = normalizePath(newFilePath)
+        let attributes = try? FileManager.default.attributesOfItem(atPath: normalizedNewPath)
+        let modifiedAt = ((attributes?[.modificationDate] as? Date)?.timeIntervalSince1970)
+            .map(Int64.init) ?? nowUnix()
+        let now = nowUnix()
+        let container = URL(fileURLWithPath: normalizedNewPath).pathExtension.lowercased()
+        let sql = """
+        UPDATE recordings
+        SET duration_seconds = ?,
+            media_duration_seconds = ?,
+            media_duration_checked_at = ?,
+            file_size_bytes = ?,
+            file_path = ?,
+            working_file_path = NULL,
+            container = ?,
+            status = 'completed',
+            is_remuxed = 1,
+            remuxed_at = ?,
+            missing_since = NULL,
+            file_last_seen_at = ?,
+            file_last_modified_at = ?,
+            file_exists = 1,
+            updated_at = ?
+        WHERE id = ? AND file_path = ?
+        """
+
+        guard let statement = prepare(database: database, sql: sql) else { return false }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_double(statement, 1, durationSeconds)
+        sqlite3_bind_double(statement, 2, durationSeconds)
+        sqlite3_bind_int64(statement, 3, now)
+        sqlite3_bind_int64(statement, 4, fileSizeBytes)
+        bindText(statement: statement, index: 5, value: normalizedNewPath)
+        bindText(statement: statement, index: 6, value: container)
+        sqlite3_bind_int64(statement, 7, now)
+        sqlite3_bind_int64(statement, 8, now)
+        sqlite3_bind_int64(statement, 9, modifiedAt)
+        sqlite3_bind_int64(statement, 10, now)
+        sqlite3_bind_int64(statement, 11, recordingID)
+        bindText(statement: statement, index: 12, value: normalizedOldPath)
+
+        guard sqlite3_step(statement) == SQLITE_DONE, sqlite3_changes(database) == 1 else {
+            return false
+        }
+        appendSystemEvent(
+            recordingID: recordingID,
+            level: "INFO",
+            eventType: "recording_optimized_in_place",
+            message: "Optimized replacement created: \(URL(fileURLWithPath: normalizedNewPath).lastPathComponent)",
+            database: database
+        )
+        return true
+    }
+
     func markAutoRepairOutcome(filePath: String, failureReason: String?) async {
         guard let database = openIfNeeded(databaseURL: databaseURL) else {
             return
@@ -1785,6 +1869,20 @@ actor RecordingLedger {
         let now = nowUnix()
 
         if let failureReason {
+            let sql = """
+            UPDATE recordings
+            SET status = 'completed_invalid',
+                updated_at = ?
+            WHERE file_path = ?
+            """
+
+            if let statement = prepare(database: database, sql: sql) {
+                sqlite3_bind_int64(statement, 1, now)
+                bindText(statement: statement, index: 2, value: normalizedPath)
+                _ = sqlite3_step(statement)
+                sqlite3_finalize(statement)
+            }
+
             if let recordingID = recordingID(forPath: normalizedPath, database: database) {
                 appendSystemEvent(
                     recordingID: recordingID,
