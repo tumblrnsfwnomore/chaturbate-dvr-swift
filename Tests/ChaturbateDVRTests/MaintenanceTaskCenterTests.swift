@@ -119,6 +119,33 @@ final class MaintenanceTaskCenterTests: XCTestCase {
         XCTAssertEqual(center.entries.compactMap(\.recordingPath), [])
     }
 
+    func testNewRemuxTaskReplacesFinishedTaskForSameRecording() {
+        let center = MaintenanceTaskCenter()
+        center.track(
+            id: "/tmp/cbdvr_inprogress_lena.mp4",
+            fileName: "lena.mp4",
+            channel: "lena",
+            kind: .finalize
+        )
+        center.markStarted(path: "/tmp/cbdvr_inprogress_lena.mp4", attempt: 1)
+        center.finish(
+            path: "/tmp/cbdvr_inprogress_lena.mp4",
+            outcome: .cancelled("Interrupted by app restart")
+        )
+
+        center.track(
+            id: "/tmp/lena.mp4",
+            fileName: "lena.mp4",
+            channel: "lena",
+            kind: .repair
+        )
+
+        XCTAssertEqual(center.entries.count, 1)
+        XCTAssertEqual(center.entries.first?.id, "/tmp/lena.mp4")
+        XCTAssertEqual(center.entries.first?.kind, .repair)
+        XCTAssertEqual(center.entries.first?.state, .queued)
+    }
+
     func testTaskCanRecordOutputPathForNavigation() {
         let center = MaintenanceTaskCenter()
         center.track(

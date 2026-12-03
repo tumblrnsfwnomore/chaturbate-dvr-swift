@@ -17,6 +17,10 @@ final class MaintenanceTaskCenter: ObservableObject {
         case combine
         case optimize
 
+        var isRemuxMaintenance: Bool {
+            self == .finalize || self == .repair || self == .audioSync
+        }
+
         var title: String {
             switch self {
             case .finalize: return "Finalize"
@@ -175,6 +179,35 @@ final class MaintenanceTaskCenter: ObservableObject {
         cancel: (@Sendable () -> Void)? = nil,
         retry: (@Sendable () -> Void)? = nil
     ) {
+        if kind.isRemuxMaintenance {
+            let matchingIndexes = entries.indices.filter { index in
+                let entry = entries[index]
+                return entry.channel == channel
+                    && entry.fileName == fileName
+                    && entry.kind.isRemuxMaintenance
+            }
+
+            for index in matchingIndexes.reversed() where entries[index].state.isFinished {
+                let finishedID = entries[index].id
+                entries.remove(at: index)
+                retryActions[finishedID] = nil
+                cancelActions[finishedID] = nil
+            }
+
+            if let activeIndex = entries.indices.first(where: { index in
+                let entry = entries[index]
+                return entry.channel == channel
+                    && entry.fileName == fileName
+                    && entry.kind.isRemuxMaintenance
+                    && !entry.state.isFinished
+            }) {
+                retryActions[entries[activeIndex].id] = retry
+                cancelActions[entries[activeIndex].id] = cancel
+                persist()
+                return
+            }
+        }
+
         if let index = index(of: id) {
             if entries[index].state.isFinished {
                 entries.remove(at: index)
