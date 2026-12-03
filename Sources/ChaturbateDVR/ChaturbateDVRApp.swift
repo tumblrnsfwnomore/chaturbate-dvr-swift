@@ -91,9 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return
             }
 
-            if let cancellationHandler = self.terminationCancellationHandler {
-                await cancellationHandler()
-            }
+            await self.runCancellationHandlerWithDeadline()
 
             await MainActor.run {
                 guard self.hasStartedTermination, !self.hasCompletedTermination else { return }
@@ -111,6 +109,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 NSApp.reply(toApplicationShouldTerminate: true)
             }
+        }
+    }
+
+    /// Cancellation can hang if a child process ignores termination, so never wait on it past a short deadline.
+    private func runCancellationHandlerWithDeadline(seconds: UInt64 = 5) async {
+        guard let handler = terminationCancellationHandler else { return }
+        // A task group would wait for the hung handler on exit, so race unstructured tasks instead.
+        let gate = ResumeOnce()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            gate.set(continuation)
+            Task { await handler(); gate.fire() }
+            Task { try? await Task.sleep(nanoseconds: seconds * 1_000_000_000); gate.fire() }
+        }
+    }
+
+    @objc private func quitNowClicked(_ sender: Any?) {
+        guard hasStartedTermination, !hasCompletedTermination else { return }
+        hasCompletedTermination = true
+        terminationDetailLabel?.stringValue = "Cancelling remaining work..."
+        terminationProgressPollingTask?.cancel()
+        terminationProgressPollingTask = nil
+        terminationTimeoutTask?.cancel()
+        terminationTimeoutTask = nil
+
+        Task { @MainActor in
+            await FileLogger.shared.log("[app] user chose Quit Now; cancelling remaining work", level: "WARN")
+            await self.runCancellationHandlerWithDeadline()
+            self.dismissTerminationProgressWindow()
+            NSApp.reply(toApplicationShouldTerminate: true)
         }
     }
 
@@ -150,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let panelSize = NSSize(width: 470, height: 150)
+        let panelSize = NSSize(width: 470, height: 170)
         let panel = NSWindow(
             contentRect: NSRect(origin: .zero, size: panelSize),
             styleMask: [.titled],
@@ -161,14 +188,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isReleasedWhenClosed = false
         panel.level = .modalPanel
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .moveToActiveSpace]
+        panel.collectionBehavior = [.canJoinAllSpaces]
         panel.standardWindowButton(.closeButton)?.isHidden = true
         panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
         panel.standardWindowButton(.zoomButton)?.isHidden = true
         panel.center()
 
         let container = NSView(frame: NSRect(origin: .zero, size: panelSize))
-        container.translatesAutoresizingMaskIntoConstraints = false
 
         let spinner = NSProgressIndicator()
         spinner.style = .spinning
@@ -191,6 +217,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         container.addSubview(spinner)
         container.addSubview(titleLabel)
         container.addSubview(detailLabel)
+        let quitNowButton = NSButton(title: "Quit Now", target: self, action: #selector(quitNowClicked(_:)))
+        quitNowButton.bezelStyle = .rounded
+        quitNowButton.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(quitNowButton)
         panel.contentView = container
 
         NSLayoutConstraint.activate([
@@ -203,7 +233,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
             detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 8),
-            detailLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor)
+            detailLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+
+            quitNowButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -20),
+            quitNowButton.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -16)
         ])
 
         terminationProgressWindow = panel
@@ -280,5 +313,26 @@ struct ChaturbateDVRApp: App {
         .commands {
             CommandGroup(replacing: .newItem) {}
         }
+    }
+}
+
+private final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var fired = false
+
+    func set(_ continuation: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.continuation = continuation
+    }
+
+    func fire() {
+        lock.lock()
+        let c = fired ? nil : continuation
+        fired = true
+        continuation = nil
+        lock.unlock()
+        c?.resume()
     }
 }
