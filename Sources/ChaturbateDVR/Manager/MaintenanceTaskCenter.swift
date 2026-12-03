@@ -3,18 +3,19 @@ import Foundation
 /// Tracks finalize, repair, and audio-sync work on MP4 files so the Tasks tab can show a live queue.
 @MainActor
 final class MaintenanceTaskCenter: ObservableObject {
-    static let shared = MaintenanceTaskCenter()
+    static let shared = MaintenanceTaskCenter(storageURL: defaultStorageURL())
 
     /// Total attempts for automatic retries of retryable failures.
     nonisolated static let maxAttempts = 3
 
-    enum Kind: String, Sendable {
+    enum Kind: String, Codable, Sendable {
         case finalize
         case repair
         case audioSync
         case trim
         case split
         case combine
+        case optimize
 
         var title: String {
             switch self {
@@ -24,24 +25,26 @@ final class MaintenanceTaskCenter: ObservableObject {
             case .trim: return "Trim"
             case .split: return "Split"
             case .combine: return "Combine"
+            case .optimize: return "Optimize"
             }
         }
     }
 
-    enum State: Sendable {
+    enum State: String, Codable, Sendable {
         case queued
         case running
         case retrying
         case succeeded
         case skipped
         case failed
+        case cancelled
 
         var isActive: Bool {
             self == .running || self == .retrying
         }
 
         var isFinished: Bool {
-            self == .succeeded || self == .skipped || self == .failed
+            self == .succeeded || self == .skipped || self == .failed || self == .cancelled
         }
     }
 
@@ -49,13 +52,15 @@ final class MaintenanceTaskCenter: ObservableObject {
         case succeeded
         case skipped(String)
         case failed(String)
+        case cancelled(String)
     }
 
-    struct Entry: Identifiable, Equatable {
+    struct Entry: Identifiable, Equatable, Codable {
         let id: String
         let kind: Kind
         let fileName: String
         let channel: String
+        var recordingPath: String?
         var state: State
         var stage: String
         var progress: Double?
@@ -71,13 +76,37 @@ final class MaintenanceTaskCenter: ObservableObject {
             lhs.id == rhs.id && lhs.state == rhs.state && lhs.stage == rhs.stage
                 && lhs.progress == rhs.progress && lhs.attempt == rhs.attempt
                 && lhs.lastError == rhs.lastError && lhs.logLines == rhs.logLines
+                && lhs.recordingPath == rhs.recordingPath
         }
     }
 
     @Published private(set) var entries: [Entry] = []
     private var retryActions: [String: @Sendable () -> Void] = [:]
+    private var cancelActions: [String: @Sendable () -> Void] = [:]
+    private let storageURL: URL?
 
-    init() {}
+    init(storageURL: URL? = nil) {
+        self.storageURL = storageURL
+        restore()
+    }
+
+    private struct PersistentSnapshot: Codable {
+        let version: Int
+        let entries: [Entry]
+    }
+
+    nonisolated static func defaultStorageURL() -> URL? {
+        let environment = ProcessInfo.processInfo.environment
+        let isTestHost = environment["XCTestConfigurationFilePath"] != nil
+            || Bundle.main.bundleURL.pathExtension == "xctest"
+            || NSClassFromString("XCTestCase") != nil
+        guard !isTestHost else {
+            return nil
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ChaturbateDVR")
+            .appendingPathComponent("maintenance-tasks.json")
+    }
 
     /// Runs a mutation on the shared center from any isolation context.
     nonisolated static func post(_ update: @escaping @Sendable @MainActor (MaintenanceTaskCenter) -> Void) {
@@ -106,6 +135,10 @@ final class MaintenanceTaskCenter: ObservableObject {
         entries.filter { $0.state == .failed }
     }
 
+    var cancelledEntries: [Entry] {
+        entries.filter { $0.state == .cancelled }
+    }
+
     var finishedEntries: [Entry] {
         entries.filter { $0.state == .succeeded || $0.state == .skipped }
     }
@@ -114,12 +147,34 @@ final class MaintenanceTaskCenter: ObservableObject {
         !finishedEntries.isEmpty
     }
 
-    func track(path: String, channel: String, kind: Kind, retry: (@Sendable () -> Void)? = nil) {
-        track(id: path, fileName: URL(fileURLWithPath: path).lastPathComponent, channel: channel, kind: kind, retry: retry)
+    func track(
+        path: String,
+        channel: String,
+        kind: Kind,
+        cancel: (@Sendable () -> Void)? = nil,
+        retry: (@Sendable () -> Void)? = nil
+    ) {
+        track(
+            id: path,
+            fileName: URL(fileURLWithPath: path).lastPathComponent,
+            channel: channel,
+            kind: kind,
+            recordingPath: path,
+            cancel: cancel,
+            retry: retry
+        )
     }
 
     /// Tracks work under an explicit id, so several operations can run against the same file.
-    func track(id: String, fileName: String, channel: String, kind: Kind, retry: (@Sendable () -> Void)? = nil) {
+    func track(
+        id: String,
+        fileName: String,
+        channel: String,
+        kind: Kind,
+        recordingPath: String? = nil,
+        cancel: (@Sendable () -> Void)? = nil,
+        retry: (@Sendable () -> Void)? = nil
+    ) {
         if let index = index(of: id) {
             if entries[index].state.isFinished {
                 entries.remove(at: index)
@@ -132,6 +187,7 @@ final class MaintenanceTaskCenter: ObservableObject {
             kind: kind,
             fileName: fileName,
             channel: channel,
+            recordingPath: recordingPath,
             state: .queued,
             stage: "Waiting",
             progress: nil,
@@ -144,6 +200,8 @@ final class MaintenanceTaskCenter: ObservableObject {
             logLines: ["Queued"]
         ))
         retryActions[id] = retry
+        cancelActions[id] = cancel
+        persist()
     }
 
     func markStarted(path: String, attempt: Int) {
@@ -164,6 +222,12 @@ final class MaintenanceTaskCenter: ObservableObject {
             $0.stage = stage
             $0.progress = nil
             $0.logLines.append(stage)
+        }
+    }
+
+    func setRecordingPath(path: String, recordingPath: String) {
+        mutate(path) {
+            $0.recordingPath = recordingPath
         }
     }
 
@@ -207,23 +271,29 @@ final class MaintenanceTaskCenter: ObservableObject {
                 $0.stage = "Failed"
                 $0.lastError = reason
                 $0.logLines.append("Failed: \(reason)")
+            case .cancelled(let reason):
+                $0.state = .cancelled
+                $0.stage = "Cancelled"
+                $0.lastError = nil
+                $0.logLines.append("Cancelled: \(reason)")
             }
         }
         if case .succeeded = outcome {
             retryActions[path] = nil
         }
+        cancelActions[path] = nil
     }
 
-    /// Marks any running or queued work as failed when the user cancels everything.
+    /// Marks any running or queued work as cancelled during a global shutdown/cancel operation.
     func cancelActive(reason: String) {
         for entry in entries where !entry.state.isFinished {
-            finish(path: entry.id, outcome: .failed(reason))
+            finish(path: entry.id, outcome: .cancelled(reason))
         }
     }
 
     func canRetry(path: String) -> Bool {
         guard let entry = entries.first(where: { $0.id == path }) else { return false }
-        return entry.state == .failed && retryActions[path] != nil
+        return (entry.state == .failed || entry.state == .cancelled) && retryActions[path] != nil
     }
 
     func retry(path: String) {
@@ -231,8 +301,32 @@ final class MaintenanceTaskCenter: ObservableObject {
         action()
     }
 
+    func canCancel(path: String) -> Bool {
+        guard let entry = entries.first(where: { $0.id == path }) else { return false }
+        return (entry.state == .queued || entry.state.isActive) && cancelActions[path] != nil
+    }
+
+    func cancel(path: String) {
+        guard canCancel(path: path), let action = cancelActions[path] else { return }
+        finish(path: path, outcome: .cancelled("Cancelled by user"))
+        action()
+    }
+
     func clearCompleted() {
         entries.removeAll { $0.state == .succeeded || $0.state == .skipped }
+        persist()
+    }
+
+    func clear(path: String) {
+        guard let index = index(of: path), entries[index].state.isFinished else { return }
+        entries.remove(at: index)
+        retryActions[path] = nil
+        cancelActions[path] = nil
+        persist()
+    }
+
+    func isCancelled(path: String) -> Bool {
+        entries.first(where: { $0.id == path })?.state == .cancelled
     }
 
     private func index(of path: String) -> Int? {
@@ -242,16 +336,118 @@ final class MaintenanceTaskCenter: ObservableObject {
     private func mutate(_ path: String, _ change: (inout Entry) -> Void) {
         guard let index = index(of: path) else { return }
         change(&entries[index])
+        persist()
+    }
+
+    private func restore() {
+        guard let storageURL,
+              FileManager.default.fileExists(atPath: storageURL.path) else {
+            return
+        }
+
+        do {
+            let snapshot = try JSONDecoder().decode(
+                PersistentSnapshot.self,
+                from: Data(contentsOf: storageURL)
+            )
+            entries = snapshot.entries
+            for index in entries.indices where !entries[index].state.isFinished {
+                let previousState = entries[index].state
+                entries[index].state = .failed
+                entries[index].stage = "Interrupted"
+                entries[index].progress = nil
+                entries[index].finishedAt = Date()
+                entries[index].lastError = previousState == .queued
+                    ? "App restarted before the task started"
+                    : "App restarted while the task was running"
+                entries[index].logLines.append("Interrupted by app restart")
+            }
+            for entry in entries where entry.state == .failed || entry.state == .cancelled {
+                if let retry = restoredRetryAction(for: entry) {
+                    retryActions[entry.id] = retry
+                }
+            }
+            persist()
+        } catch {
+            Task {
+                await FileLogger.shared.log(
+                    "[tasks] could not restore persistent task history: \(error.localizedDescription)",
+                    level: "WARN"
+                )
+            }
+        }
+    }
+
+    private func persist() {
+        guard let storageURL else { return }
+
+        do {
+            try FileManager.default.createDirectory(
+                at: storageURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let snapshot = PersistentSnapshot(version: 1, entries: entries)
+            let data = try JSONEncoder().encode(snapshot)
+            try data.write(to: storageURL, options: .atomic)
+        } catch {
+            Task {
+                await FileLogger.shared.log(
+                    "[tasks] could not save task history: \(error.localizedDescription)",
+                    level: "WARN"
+                )
+            }
+        }
+    }
+
+    private func restoredRetryAction(for entry: Entry) -> (@Sendable () -> Void)? {
+        switch entry.kind {
+        case .finalize:
+            guard let destinationPath = entry.recordingPath else { return nil }
+            let sourcePath = entry.id
+            let channel = entry.channel
+            return {
+                Task {
+                    await Channel.enqueueExistingMP4Finalization(
+                        sourcePath: sourcePath,
+                        destinationPath: destinationPath,
+                        channel: channel
+                    )
+                }
+            }
+        case .repair:
+            let path = entry.id
+            let channel = entry.channel
+            return {
+                Task {
+                    _ = await Channel.repairExistingMP4(path: path, channel: channel)
+                }
+            }
+        case .audioSync:
+            let path = entry.id
+            let channel = entry.channel
+            return {
+                Task {
+                    _ = await Channel.repairExistingAudioSync(path: path, channel: channel)
+                }
+            }
+        case .trim, .split, .combine, .optimize:
+            return nil
+        }
     }
 }
 
 /// Parses `ffmpeg -progress pipe:1` key=value output into a completion fraction.
 enum FFmpegProgressParser {
     static func fraction(fromLine line: String, durationSeconds: Double) -> Double? {
-        guard durationSeconds > 0, line.hasPrefix("out_time_us=") else { return nil }
+        guard durationSeconds > 0, let microseconds = outputTimeMicroseconds(fromLine: line) else { return nil }
+        return min(max(microseconds / 1_000_000 / durationSeconds, 0), 1)
+    }
+
+    static func outputTimeMicroseconds(fromLine line: String) -> Double? {
+        guard line.hasPrefix("out_time_us=") else { return nil }
         let value = line.dropFirst("out_time_us=".count).trimmingCharacters(in: .whitespaces)
         guard let microseconds = Double(value) else { return nil }
-        return min(max(microseconds / 1_000_000 / durationSeconds, 0), 1)
+        return microseconds
     }
 }
 

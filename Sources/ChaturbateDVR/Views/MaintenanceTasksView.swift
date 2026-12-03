@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MaintenanceTasksView: View {
     @ObservedObject private var center = MaintenanceTaskCenter.shared
+    var onOpenRecording: ((String, String) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -14,7 +15,10 @@ struct MaintenanceTasksView: View {
                     section("Active", entries: newestFirst(center.activeEntries))
                     section("Queued", entries: newestFirst(center.queuedEntries))
                     section("Failed", entries: newestFirst(center.failedEntries))
-                    section("Completed", entries: newestFirst(center.finishedEntries.filter { $0.state != .failed }))
+                    section("Cancelled", entries: newestFirst(center.cancelledEntries))
+                    section("Completed", entries: newestFirst(center.finishedEntries.filter {
+                        $0.state == .succeeded || $0.state == .skipped
+                    }))
                 }
                 .listStyle(.inset)
             }
@@ -31,6 +35,7 @@ struct MaintenanceTasksView: View {
             summaryBadge("Active", count: center.activeEntries.count, color: .blue)
             summaryBadge("Queued", count: center.queuedEntries.count, color: .secondary)
             summaryBadge("Failed", count: center.failedEntries.count, color: .red)
+            summaryBadge("Cancelled", count: center.cancelledEntries.count, color: .secondary)
             Button("Clear Completed") {
                 center.clearCompleted()
             }
@@ -73,8 +78,9 @@ struct MaintenanceTasksView: View {
         }
     }
 
+    @ViewBuilder
     private func row(for entry: MaintenanceTaskCenter.Entry) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+        let content = HStack(alignment: .top, spacing: 12) {
             Image(systemName: kindSymbol(for: entry.kind))
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(stateColor(for: entry.state))
@@ -100,19 +106,27 @@ struct MaintenanceTasksView: View {
                         }
                         .controlSize(.small)
                     }
+                    if entry.state.isFinished {
+                        Button("Clear") {
+                            center.clear(path: entry.id)
+                        }
+                        .help("Clear this task")
+                    }
+                    if center.canCancel(path: entry.id) {
+                        Button("Cancel", role: .destructive) {
+                            center.cancel(path: entry.id)
+                        }
+                        .controlSize(.small)
+                    }
                 }
 
                 HStack(spacing: 10) {
                     Label(entry.kind.title, systemImage: kindSymbol(for: entry.kind))
                     Label(entry.channel, systemImage: "dot.radiowaves.left.and.right")
                     Label {
-                        if entry.state.isFinished, let finishedAt = entry.finishedAt {
-                            Text(formatDuration(max(0, Int(finishedAt.timeIntervalSince(entry.queuedAt)))))
-                        } else {
-                            Text(entry.queuedAt, style: .relative)
-                        }
+                        Text(entry.queuedAt, format: .dateTime.month(.abbreviated).day().hour().minute())
                     } icon: {
-                        Image(systemName: "clock")
+                        Image(systemName: "calendar.badge.clock")
                     }
                     if let duration = elapsedDuration(for: entry) {
                         Label(duration, systemImage: "stopwatch")
@@ -145,34 +159,31 @@ struct MaintenanceTasksView: View {
                         .textSelection(.enabled)
                 }
 
-                if let latestLogLine = entry.logLines.last {
+                if let latestLogLine = entry.logLines.last, latestLogLine != entry.stage {
                     Text(latestLogLine)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-
-                if entry.logLines.count > 1 {
-                    DisclosureGroup("Earlier activity") {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(Array(entry.logLines.dropLast().enumerated()), id: \.offset) { _, line in
-                                Text(line)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                        .padding(.top, 4)
-                    }
-                    .font(.caption)
-                }
             }
         }
         .padding(12)
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
         .padding(.vertical, 3)
+
+        if entry.state == .succeeded || entry.state == .skipped,
+           let recordingPath = entry.recordingPath {
+            Button {
+                onOpenRecording?(recordingPath, entry.channel)
+            } label: {
+                content
+            }
+            .buttonStyle(.plain)
+            .help("Open \(entry.fileName)")
+        } else {
+            content
+        }
     }
 
     private func newestFirst(_ entries: [MaintenanceTaskCenter.Entry]) -> [MaintenanceTaskCenter.Entry] {
@@ -187,6 +198,7 @@ struct MaintenanceTasksView: View {
         case .trim: return "scissors"
         case .split: return "rectangle.split.2x1"
         case .combine: return "square.stack.3d.up"
+        case .optimize: return "leaf.arrow.triangle.circlepath"
         }
     }
 
@@ -229,6 +241,7 @@ struct MaintenanceTasksView: View {
         case .succeeded: return "Done"
         case .skipped: return "Skipped"
         case .failed: return "Failed"
+        case .cancelled: return "Cancelled"
         }
     }
 
@@ -239,6 +252,7 @@ struct MaintenanceTasksView: View {
         case .retrying: return .orange
         case .succeeded: return .green
         case .failed: return .red
+        case .cancelled: return .secondary
         }
     }
 }
