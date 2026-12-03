@@ -2768,10 +2768,61 @@ class ChannelManager: ObservableObject {
                 process.standardError = stderr
                 let stdoutCollector = ProcessOutputCollector()
                 let stderrCollector = ProcessOutputCollector()
+                let progressStateLock = NSLock()
+                var lastProgressChangeAt = Date()
+                var lastOutputTimeMicroseconds: Double = -1
+                var stalledWarningLogged = false
+                var stalledTerminationStarted = false
+                let progressWatchdog = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                progressWatchdog.schedule(deadline: .now() + 30, repeating: 30)
+                progressWatchdog.setEventHandler {
+                    progressStateLock.lock()
+                    let idleSeconds = Date().timeIntervalSince(lastProgressChangeAt)
+                    let shouldWarn = idleSeconds >= 120 && !stalledWarningLogged
+                    let shouldTerminate = idleSeconds >= 600 && !stalledTerminationStarted
+                    if shouldWarn {
+                        stalledWarningLogged = true
+                    }
+                    if shouldTerminate {
+                        stalledTerminationStarted = true
+                    }
+                    progressStateLock.unlock()
+
+                    if shouldWarn {
+                        MaintenanceTaskCenter.post {
+                            $0.appendLog(path: taskID, "No encoding progress reported for \(Int(idleSeconds))s")
+                        }
+                    }
+                    if shouldTerminate {
+                        MaintenanceTaskCenter.post {
+                            $0.appendLog(path: taskID, "Stopping ffmpeg after 10 minutes without encoding progress")
+                        }
+                        process.terminate()
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) {
+                            guard process.isRunning else { return }
+                            MaintenanceTaskCenter.post {
+                                $0.appendLog(path: taskID, "ffmpeg did not exit; sending SIGKILL")
+                            }
+                            _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                        }
+                    }
+                }
                 var lastFraction = -1.0
 
                 stdout.fileHandleForReading.readabilityHandler = { handle in
                     for line in stdoutCollector.append(handle.availableData) {
+                        guard let outputTime = FFmpegProgressParser.outputTimeMicroseconds(fromLine: line) else {
+                            continue
+                        }
+                        progressStateLock.lock()
+                        let didProgress = outputTime > lastOutputTimeMicroseconds
+                        if didProgress {
+                            lastOutputTimeMicroseconds = outputTime
+                            lastProgressChangeAt = Date()
+                            stalledWarningLogged = false
+                        }
+                        progressStateLock.unlock()
+                        guard didProgress else { continue }
                         guard let fraction = FFmpegProgressParser.fraction(
                             fromLine: line,
                             durationSeconds: durationSeconds
@@ -2791,20 +2842,27 @@ class ChannelManager: ObservableObject {
                 OptimizationProcessRegistry.shared.register(taskID, process: process)
                 let result: ProcessResult
                 do {
+                    progressWatchdog.resume()
                     try process.run()
                     process.waitUntilExit()
                     stdout.fileHandleForReading.readabilityHandler = nil
                     stderr.fileHandleForReading.readabilityHandler = nil
                     _ = stdoutCollector.append(stdout.fileHandleForReading.readDataToEndOfFile())
                     _ = stderrCollector.append(stderr.fileHandleForReading.readDataToEndOfFile())
+                    progressStateLock.lock()
+                    let stoppedForStall = stalledTerminationStarted
+                    progressStateLock.unlock()
                     result = ProcessResult(
-                        status: process.terminationStatus,
+                        status: stoppedForStall ? -1 : process.terminationStatus,
                         stdout: String(decoding: stdoutCollector.output, as: UTF8.self),
-                        stderr: String(decoding: stderrCollector.output, as: UTF8.self)
+                        stderr: stoppedForStall
+                            ? "ffmpeg stopped after 10 minutes without encoding progress"
+                            : String(decoding: stderrCollector.output, as: UTF8.self)
                     )
                 } catch {
                     result = ProcessResult(status: -1, stdout: "", stderr: error.localizedDescription)
                 }
+                progressWatchdog.cancel()
                 OptimizationProcessRegistry.shared.unregister(taskID)
                 DispatchQueue.main.async {
                     continuation.resume(returning: result)
