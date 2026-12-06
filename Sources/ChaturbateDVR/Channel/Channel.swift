@@ -5911,13 +5911,20 @@ actor Channel {
         guard let work = VisionWorkLimiter.shared.start(key: visionWorkID, operation: {
             Self.detectHumanPresenceInImage(image)
         }) else {
-            logVisionFailure("Person analysis busy; skipping sample")
+            let state = VisionWorkLimiter.shared.snapshot(key: visionWorkID)
+            if state.keyIsActive {
+                logVisionFailure("Break person analysis skipped: this channel's previous Vision analysis is still running (\(state.active)/\(state.limit) Vision slots in use app-wide)")
+            } else {
+                logVisionFailure("Break person analysis skipped: all \(state.limit) app-wide Vision slots are busy with other channels")
+            }
             return nil
         }
+        let startedAt = Date()
         do {
             return try await withTimeoutInterval(8.0) { await work.value }
         } catch {
-            logVisionFailure("Person analysis timed out; skipping sample until work finishes")
+            let elapsed = Int(Date().timeIntervalSince(startedAt))
+            logVisionFailure("Break person analysis (Vision, not OCR) did not finish within \(elapsed)s; skipping sample and holding this channel's slot until it completes")
             return nil
         }
     }

@@ -1,7 +1,7 @@
 import Foundation
 
 final class VisionWorkLimiter: @unchecked Sendable {
-    static let shared = VisionWorkLimiter(limit: 2)
+    static let shared = VisionWorkLimiter(limit: max(2, min(4, ProcessInfo.processInfo.activeProcessorCount / 2)))
 
     private let lock = NSLock()
     private let limit: Int
@@ -28,6 +28,12 @@ final class VisionWorkLimiter: @unchecked Sendable {
             defer { finish(key: key) }
             return operation()
         }
+    }
+
+    func snapshot(key: UUID) -> (active: Int, limit: Int, keyIsActive: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (activeKeys.count, limit, activeKeys.contains(key))
     }
 
     private func finish(key: UUID) {
