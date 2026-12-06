@@ -341,7 +341,7 @@ private actor MP4Finalizer {
         preferRetimingOnFailure: Bool = false,
         audioDelaySeconds: Double? = nil,
         onCompletion: (@Sendable (RepairOutcome) async -> Void)? = nil
-    ) {
+    ) async {
         let canonicalSourcePath = ChannelManager.canonicalRecordingPath(sourcePath)
         let canonicalDestinationPath = ChannelManager.canonicalRecordingPath(destinationPath)
         let canonicalAudioSourcePath = audioSourcePath.map(ChannelManager.canonicalRecordingPath)
@@ -377,8 +377,8 @@ private actor MP4Finalizer {
                 await MP4Finalizer.shared.cancel(path: canonicalSourcePath)
             }
         }
-        MaintenanceTaskCenter.post {
-            $0.track(
+        await MainActor.run {
+            MaintenanceTaskCenter.shared.track(
                 id: canonicalSourcePath,
                 fileName: URL(fileURLWithPath: canonicalDestinationPath).lastPathComponent,
                 channel: channel,
@@ -460,8 +460,8 @@ private actor MP4Finalizer {
         let cancel: @Sendable () -> Void = {
             Task { await MP4Finalizer.shared.cancel(path: canonicalPath) }
         }
-        MaintenanceTaskCenter.post {
-            $0.track(
+        await MainActor.run {
+            MaintenanceTaskCenter.shared.track(
                 path: canonicalPath,
                 channel: channel,
                 kind: .audioSync,
