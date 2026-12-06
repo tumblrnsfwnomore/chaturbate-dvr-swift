@@ -447,9 +447,10 @@ private actor MP4Finalizer {
     }
 
     private static let maxAutomaticAttempts = MaintenanceTaskCenter.maxAttempts
+    private static let mediaDurationTimeoutSeconds: TimeInterval = 20
 
     private static func isRetryableFailure(_ reason: String) -> Bool {
-        reason != "source file missing"
+        reason != "source file missing" && !reason.contains("Media duration load timed out")
     }
 
     /// Runs `attempt` with automatic retries for transient failures and reports each step to `MaintenanceTaskCenter`.
@@ -462,7 +463,9 @@ private actor MP4Finalizer {
         var outcome: RepairOutcome = .skipped("source file missing")
 
         for attemptNumber in 1...Self.maxAutomaticAttempts {
-            MaintenanceTaskCenter.post { $0.markStarted(path: path, attempt: attemptNumber) }
+            await MainActor.run {
+                MaintenanceTaskCenter.shared.markStarted(path: path, attempt: attemptNumber)
+            }
             if Task.isCancelled || cancelRequestedPaths.contains(path) {
                 outcome = .skipped("Cancelled by user")
                 break
@@ -538,11 +541,17 @@ private actor MP4Finalizer {
             .appendingPathComponent("\(sourceURL.deletingPathExtension().lastPathComponent)_finalizing_\(UUID().uuidString).mp4")
 
         do {
+            await MainActor.run {
+                MaintenanceTaskCenter.shared.setStage(path: sourceURL.path, "Reading source metadata")
+            }
             let sourceAttributes = try? FileManager.default.attributesOfItem(atPath: sourceURL.path)
             let sourceMetrics = try await loadMediaMetrics(for: sourceURL)
             var finalizedWithRetiming = false
+            let destinationMetrics: MediaMetrics
 
             do {
+                try Task.checkCancellation()
+                if cancelRequestedPaths.contains(sourceURL.path) { throw CancellationError() }
                 MaintenanceTaskCenter.post { $0.setStage(path: sourceURL.path, "Exporting (stream copy)") }
                 try await exportPassthrough(
                     sourceURL: sourceURL,
@@ -552,9 +561,12 @@ private actor MP4Finalizer {
                 MaintenanceTaskCenter.post { $0.setStage(path: sourceURL.path, "Validating export") }
                 let exportedMetrics = try await loadMediaMetrics(for: tempURL)
                 try validateExport(source: sourceMetrics, exported: exportedMetrics)
+                destinationMetrics = exportedMetrics
             } catch {
                 try? FileManager.default.removeItem(at: tempURL)
 
+                try Task.checkCancellation()
+                if error is AsyncDeadlineExceeded { throw error }
                 guard preferRetimingOnFailure else {
                     throw error
                 }
@@ -576,9 +588,12 @@ private actor MP4Finalizer {
 
                 let retimedMetrics = try await loadMediaMetrics(for: tempURL)
                 try validateExport(source: sourceMetrics, exported: retimedMetrics)
+                destinationMetrics = retimedMetrics
                 finalizedWithRetiming = true
             }
 
+            try Task.checkCancellation()
+            if cancelRequestedPaths.contains(sourceURL.path) { throw CancellationError() }
             if FileManager.default.fileExists(atPath: sourceURL.path) {
                 try FileManager.default.removeItem(at: sourceURL)
             }
@@ -602,7 +617,6 @@ private actor MP4Finalizer {
                 try? FileManager.default.removeItem(at: audioSourceURL)
             }
 
-            let destinationMetrics = try await loadMediaMetrics(for: destinationURL)
             if finalizedWithRetiming {
                 await FileLogger.shared.log(
                     "[recording] finalized mp4 via retime fallback (duration \(formatSeconds(destinationMetrics.durationSeconds)) size \(destinationMetrics.sizeBytes) bytes)",
@@ -648,6 +662,9 @@ private actor MP4Finalizer {
             .appendingPathComponent("\(sourceURL.deletingPathExtension().lastPathComponent)_audiosync_\(UUID().uuidString).mp4")
 
         do {
+            await MainActor.run {
+                MaintenanceTaskCenter.shared.setStage(path: sourceURL.path, "Reading source metadata")
+            }
             let sourceAttributes = try? FileManager.default.attributesOfItem(atPath: sourceURL.path)
             let sourceMetrics = try await loadMediaMetrics(for: sourceURL)
 
@@ -696,6 +713,8 @@ private actor MP4Finalizer {
             let retimedMetrics = try await loadMediaMetrics(for: tempURL)
             try validateExport(source: sourceMetrics, exported: retimedMetrics)
 
+            try Task.checkCancellation()
+            if cancelRequestedPaths.contains(sourceURL.path) { throw CancellationError() }
             if FileManager.default.fileExists(atPath: sourceURL.path) {
                 try FileManager.default.removeItem(at: sourceURL)
             }
@@ -720,9 +739,8 @@ private actor MP4Finalizer {
                 try? FileManager.default.removeItem(atPath: audioSidecarPath)
             }
 
-            let destinationMetrics = try await loadMediaMetrics(for: destinationURL)
             await FileLogger.shared.log(
-                "[recording] finalized mp4 with audio sync correction (duration \(formatSeconds(destinationMetrics.durationSeconds)) size \(destinationMetrics.sizeBytes) bytes)",
+                "[recording] finalized mp4 with audio sync correction (duration \(formatSeconds(retimedMetrics.durationSeconds)) size \(retimedMetrics.sizeBytes) bytes)",
                 channel: channel,
                 level: "WARN"
             )
@@ -811,7 +829,7 @@ private actor MP4Finalizer {
             ]
         }
 
-        let durationSeconds = (try? await loadMediaMetrics(for: sourceURL))?.durationSeconds
+        let durationSeconds = try await loadMediaMetrics(for: sourceURL).durationSeconds
         MaintenanceTaskCenter.post { $0.setStage(path: sourceURL.path, "Remuxing (ffmpeg)") }
         let result = await runProcess(
             executablePath: ffmpegPath,
@@ -901,7 +919,7 @@ private actor MP4Finalizer {
             ]
         }
 
-        let durationSeconds = (try? await loadMediaMetrics(for: sourceURL))?.durationSeconds
+        let durationSeconds = try await loadMediaMetrics(for: sourceURL).durationSeconds
         MaintenanceTaskCenter.post { $0.setStage(path: sourceURL.path, "Retiming (ffmpeg)") }
         let result = await runProcess(
             executablePath: ffmpegPath,
@@ -946,12 +964,21 @@ private actor MP4Finalizer {
 
         for attempt in 1...3 {
             do {
-                let durationTime = try await asset.load(.duration)
+                let durationTime = try await withAsyncDeadline(
+                    seconds: Self.mediaDurationTimeoutSeconds,
+                    cancelOperation: { asset.cancelLoading() }
+                ) {
+                    try await asset.load(.duration)
+                }
                 let rawDuration = CMTimeGetSeconds(durationTime)
                 let duration = rawDuration.isFinite && rawDuration > 0 ? rawDuration : nil
 
                 return MediaMetrics(durationSeconds: duration, sizeBytes: size)
             } catch {
+                if error is AsyncDeadlineExceeded || error is CancellationError {
+                    throw error
+                }
+                try Task.checkCancellation()
                 lastError = error
                 if attempt < 3 {
                     try? await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
