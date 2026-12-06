@@ -167,19 +167,6 @@ final class RecordingCoordinatorTests: XCTestCase {
         )
     }
 
-    func testBreakScreenMessageDetection() {
-        XCTAssertTrue(Channel.containsBreakScreenMessage("SHOW IS OVER - SEE YOU TOMORROW"))
-        XCTAssertTrue(Channel.containsBreakScreenMessage("Taking a break"))
-        XCTAssertTrue(Channel.containsBreakScreenMessage("BRB"))
-        XCTAssertTrue(Channel.containsBreakScreenMessage("We are back soon"))
-        XCTAssertTrue(Channel.containsBreakScreenMessage("Livestream Ending"))
-        XCTAssertTrue(Channel.containsBreakScreenMessage("THANKS FOR WATCHING"))
-        XCTAssertTrue(Channel.containsBreakScreenMessage("See you next time"))
-        XCTAssertTrue(Channel.containsBreakScreenMessage("I WILL BE RIGHT BACK"))
-        XCTAssertTrue(Channel.containsBreakScreenMessage("tokens | EAM IS OVER"))
-        XCTAssertFalse(Channel.containsBreakScreenMessage("Interactive live show"))
-    }
-
     func testBreakScreenOCRDefaultKeywordsArePrepopulated() {
         let config = AppConfig()
         XCTAssertFalse(config.breakScreenOCRKeywords.isEmpty)

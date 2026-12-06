@@ -72,6 +72,8 @@ Paused channels are checked in paced sweeps, including when recording is globall
 
 Single-pass recording is enabled by default and requires ffmpeg. Turn it off in Settings to use segment-based recording. Existing saved preferences are preserved; changes apply to new recordings.
 
+Break detection uses person and motion analysis; it no longer reads text from stream frames. Person analysis is limited across channels, so samples may be skipped when Vision is busy or unresponsive.
+
 Channel configurations are automatically saved to:
 
 ```text

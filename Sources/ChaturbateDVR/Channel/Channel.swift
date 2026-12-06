@@ -1383,11 +1383,6 @@ actor Channel {
         let hasPerson: Bool
     }
 
-    private struct BreakScreenOCRResult: Sendable {
-        let succeeded: Bool
-        let matched: Bool
-        let text: String
-    }
 
     private static let workingFilePrefix = "cbdvr_inprogress_"
 
@@ -1557,12 +1552,8 @@ actor Channel {
     private var noPersonEvidenceExpiryAt: Date?
     private var activePersonMotionSeconds: TimeInterval = 0
     private var breakRecoveryPersonSamples: Int = 0
-    private var breakScreenOCRSamples: Int = 0
-    private var breakScreenOCRTask: Task<Void, Never>?
-    private var isBreakScreenOCRRunning: Bool = false
-    private var lastBreakScreenOCRAttemptAt: Date = .distantPast
-    private var breakScreenOCRConsecutiveFailures: Int = 0
-    private var breakScreenOCRCircuitOpenUntil: Date = .distantPast
+    private let visionWorkID = UUID()
+    private var lastVisionFailureLogAt: Date = .distantPast
     private var breakEnforced: Bool = false
     private var breakEnforcedAt: Date?
     private var manualBreakOverrideActive: Bool = false
@@ -3071,7 +3062,7 @@ actor Channel {
             defer { try? FileManager.default.removeItem(at: tempSegmentURL) }
 
             let personDetected = await detectHumanPresence(inVideoAtPath: tempSegmentPath)
-            if personDetected {
+            if personDetected == true {
                 clearNoPersonIndicatorStateAfterWaitingRecovery()
             }
 
@@ -3368,7 +3359,6 @@ actor Channel {
                 lastAnalysisAt = Date()
                 saveSinglePassThumbnail(frame)
                 _ = await analyzeBreakFrameAndEvaluate(frame)
-                scheduleBreakScreenOCR(frame)
             }
 
             try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -4762,71 +4752,6 @@ actor Channel {
             && staticFrameSeconds == 0
     }
 
-    nonisolated static func containsBreakScreenMessage(
-        _ text: String,
-        additionalKeywords: [String] = []
-    ) -> Bool {
-        let normalized = text
-            .lowercased()
-            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-
-        let phrases = [
-            "brb",
-            "be right back",
-            "back soon",
-            "back later",
-            "back in",
-            "on break",
-            "taking a break",
-            "taking break",
-            "break time",
-            "show over",
-            "show is over",
-            "stream is over",
-            "eam is over",
-            "livestream ending",
-            "live stream ending",
-            "stream ending",
-            "broadcast is over",
-            "end of show",
-            "end of stream",
-            "livestream ended",
-            "live stream ended",
-            "stream ended",
-            "thanks for watching",
-            "thank you for watching",
-            "see you next time",
-            "see you tomorrow",
-            "see you soon",
-            "see you later",
-            "goodnight",
-            "good night",
-            "signing off",
-            "gone for the night",
-            "going offline",
-            "im offline",
-            "i am offline",
-            "offline for the night"
-        ]
-
-        let customPhrases = additionalKeywords.compactMap { keyword -> String? in
-            let normalizedKeyword = keyword
-                .lowercased()
-                .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
-                .components(separatedBy: CharacterSet.alphanumerics.inverted)
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-            return normalizedKeyword.isEmpty ? nil : normalizedKeyword
-        }
-
-        return (phrases + customPhrases).contains { normalized.contains($0) }
-            || normalized.split(separator: " ").contains("break")
-    }
-
-
     nonisolated static func shouldDiscardRecordingFragmentForTermination(durationSeconds: Double, filesizeBytes: Int, terminationReason: String?) -> Bool {
         guard terminationReason == "break_detection" else { return false }
 
@@ -5732,7 +5657,6 @@ actor Channel {
         noPersonEvidenceExpiryAt = nil
         activePersonMotionSeconds = 0
         breakRecoveryPersonSamples = 0
-        breakScreenOCRSamples = 0
         breakEnforced = false
         breakEnforcedAt = nil
         staticFrameStreakSeconds = 0
@@ -5898,7 +5822,9 @@ actor Channel {
         defer { try? FileManager.default.removeItem(at: tempSegmentURL) }
 
         if !analyzeForBreak {
-            let personDetected = await detectHumanPresence(inVideoAtPath: tempSegmentPath)
+            guard let personDetected = await detectHumanPresence(inVideoAtPath: tempSegmentPath) else {
+                throw ChaturbateError.parsingError("Person analysis unavailable for break recheck")
+            }
             lastRawPersonDetection = personDetected
             latestPersonDetected = personDetected
             lastPersonSeenAt = personDetected ? Date() : nil
@@ -5928,94 +5854,51 @@ actor Channel {
         noPersonCarryExpiryAt = nil
         pendingBreakOfflineReason = nil
         breakRecoveryPersonSamples = 0
-        breakScreenOCRSamples = 0
-        breakScreenOCRTask?.cancel()
-        breakScreenOCRTask = nil
-        isBreakScreenOCRRunning = false
     }
 
     private func analyzeBreakFrameAndEvaluate(_ frameImage: CGImage) async -> Bool {
-        do {
-            let result = try await withTimeoutInterval(8.0) {
-                await Task.detached(priority: .utility) {
-                    Self.analyzeBreakFrameVision(frameImage)
-                }.value
-            }
-            return evaluateBreakSignalIfNeeded(frameImage: frameImage, visionResult: result)
-        } catch {
-            addLog("Break frame analysis timed out; skipping this sample")
+        guard let hasPerson = await analyzePersonInFrame(frameImage) else {
+            lastBreakAnalysisAt = nil
+            lastBreakLumaFrame = nil
+            latestPersonDetected = nil
+            lastRawPersonDetection = nil
+            lastPersonSeenAt = nil
+            staticFrameStreakSeconds = 0
+            noPersonNoMotionStreakSeconds = 0
+            noPersonStreakSeconds = 0
+            noPersonSince = nil
+            isNoPersonLikely = false
+            noPersonEvidenceExpiryAt = nil
+            noPersonCarryExpiryAt = nil
+            activePersonMotionSeconds = 0
             return false
         }
+        return evaluateBreakSignalIfNeeded(
+            frameImage: frameImage,
+            visionResult: BreakFrameVisionResult(hasPerson: hasPerson)
+        )
     }
 
-    private func scheduleBreakScreenOCR(_ frameImage: CGImage) {
-        let now = Date()
-        guard appConfig.breakScreenOCREnabled,
-              now >= breakScreenOCRCircuitOpenUntil,
-              !isBreakScreenOCRRunning,
-              now.timeIntervalSince(lastBreakScreenOCRAttemptAt) >= TimeInterval(max(5, appConfig.breakScreenOCRIntervalSeconds)) else {
-            return
+    private func analyzePersonInFrame(_ image: CGImage) async -> Bool? {
+        guard !Task.isCancelled else { return nil }
+        guard let work = VisionWorkLimiter.shared.start(key: visionWorkID, operation: {
+            Self.detectHumanPresenceInImage(image)
+        }) else {
+            logVisionFailure("Person analysis busy; skipping sample")
+            return nil
         }
-
-        lastBreakScreenOCRAttemptAt = now
-        isBreakScreenOCRRunning = true
-        let timeout = TimeInterval(max(1, appConfig.breakScreenOCRTimeoutSeconds))
-        let keywords = appConfig.breakScreenOCRKeywords
-        breakScreenOCRTask?.cancel()
-        breakScreenOCRTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let result = try await self.withTimeoutInterval(timeout) {
-                    await Task.detached(priority: .utility) {
-                        Self.recognizeBreakScreenText(frameImage, keywords: keywords)
-                    }.value
-                }
-                await self.applyBreakScreenOCRResult(result)
-            } catch {
-                await self.recordBreakScreenOCRFailure("timed out")
-            }
+        do {
+            return try await withTimeoutInterval(8.0) { await work.value }
+        } catch {
+            logVisionFailure("Person analysis timed out; skipping sample until work finishes")
+            return nil
         }
     }
 
-    private func applyBreakScreenOCRResult(_ result: BreakScreenOCRResult) {
-        isBreakScreenOCRRunning = false
-
-        guard result.succeeded else {
-            recordBreakScreenOCRFailure("failed")
-            return
-        }
-        breakScreenOCRConsecutiveFailures = 0
-
-        if result.matched {
-            breakScreenOCRSamples += 1
-        } else {
-            breakScreenOCRSamples = 0
-        }
-
-        let requiredMatches = max(1, appConfig.breakScreenOCRRequiredMatches)
-        guard breakScreenOCRSamples >= requiredMatches else { return }
-
-        breakEnforced = true
-        breakEnforcedAt = Date()
-        pendingBreakOfflineReason = "Break detection: break/end message detected on screen"
-        let preview = String(result.text.prefix(120)).trimmingCharacters(in: .whitespacesAndNewlines)
-        addLog(preview.isEmpty
-            ? pendingBreakOfflineReason!
-            : "\(pendingBreakOfflineReason!) (\(preview))")
-    }
-
-    private func recordBreakScreenOCRFailure(_ reason: String) {
-        isBreakScreenOCRRunning = false
-        breakScreenOCRConsecutiveFailures += 1
-
-        let failureLimit = max(1, appConfig.breakScreenOCRCircuitFailures)
-        let cooldownMinutes = max(1, appConfig.breakScreenOCRCircuitCooldownMinutes)
-        if breakScreenOCRConsecutiveFailures >= failureLimit {
-            breakScreenOCRCircuitOpenUntil = Date().addingTimeInterval(TimeInterval(cooldownMinutes * 60))
-            addLog("Break-screen OCR disabled for \(cooldownMinutes)m after \(failureLimit) consecutive \(reason) samples")
-        } else {
-            addLog("Break-screen OCR \(reason); failure \(breakScreenOCRConsecutiveFailures)/\(failureLimit)")
-        }
+    private func logVisionFailure(_ message: String) {
+        guard Date().timeIntervalSince(lastVisionFailureLogAt) >= 60 else { return }
+        lastVisionFailureLogAt = Date()
+        addLog(message)
     }
 
     private func evaluateBreakSignalIfNeeded(
@@ -6211,44 +6094,6 @@ actor Channel {
         return Double(totalDifference) / Double(lhs.count * 255)
     }
 
-    nonisolated private static func analyzeBreakFrameVision(_ image: CGImage) -> BreakFrameVisionResult {
-        let hasPerson = detectHumanPresenceInImage(image)
-        return BreakFrameVisionResult(hasPerson: hasPerson)
-    }
-
-    nonisolated private static func recognizeBreakScreenText(
-        _ image: CGImage,
-        keywords: [String]
-    ) -> BreakScreenOCRResult {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .fast
-        request.revision = VNRecognizeTextRequestRevision3
-
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        do {
-            try handler.perform([request])
-            let recognizedLines = (request.results ?? []).compactMap { observation -> String? in
-                guard let candidate = observation.topCandidates(1).first,
-                      candidate.confidence >= 0.45 else {
-                    return nil
-                }
-                return candidate.string
-            }
-            let text = recognizedLines.joined(separator: "\n")
-            return BreakScreenOCRResult(
-                succeeded: true,
-                matched: containsBreakScreenMessage(text, additionalKeywords: keywords),
-                text: text
-            )
-        } catch {
-            return BreakScreenOCRResult(succeeded: false, matched: false, text: "")
-        }
-    }
-
-    private func detectHumanPresence(in image: CGImage) -> Bool {
-        return Self.detectHumanPresenceInImage(image)
-    }
-
     nonisolated private static func detectHumanPresenceInImage(_ image: CGImage) -> Bool {
         let faceRequest = VNDetectFaceRectanglesRequest()
         let fullBodyRequest = VNDetectHumanRectanglesRequest()
@@ -6269,7 +6114,7 @@ actor Channel {
         }
     }
 
-    private func detectHumanPresence(inVideoAtPath videoPath: String) async -> Bool {
+    private func detectHumanPresence(inVideoAtPath videoPath: String) async -> Bool? {
         guard FileManager.default.fileExists(atPath: videoPath) else {
             return true
         }
@@ -6318,7 +6163,10 @@ actor Channel {
             }
 
             analyzedFrame = true
-            if detectHumanPresence(in: cgImage) {
+            guard let hasPerson = await analyzePersonInFrame(cgImage) else {
+                return nil
+            }
+            if hasPerson {
                 return true
             }
         }

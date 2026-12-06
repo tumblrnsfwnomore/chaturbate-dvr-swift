@@ -315,6 +315,7 @@ struct AppConfig: Codable {
     var breakStaticThresholdMinutes: Int = 10
     var breakNoPersonNoMotionThresholdMinutes: Int = 3
     var breakAnalysisIntervalSeconds: Int = 10
+    // Retained for compatibility with saved configurations; OCR is no longer run.
     var breakScreenOCREnabled: Bool = true
     var breakScreenOCRIntervalSeconds: Int = 30
     var breakScreenOCRTimeoutSeconds: Int = 3
