@@ -4696,6 +4696,11 @@ actor Channel {
                                 : reason
                         )
                     } else if recordingTimingWasSuspect && !recordingTimingIssueSummary.isEmpty {
+                        let canonicalSource = ChannelManager.canonicalRecordingPath(workingPath)
+                        let reason = "Finalized, but timing issues were detected and a retime fallback was applied [timing=\(recordingTimingIssueSummary)]"
+                        await MainActor.run {
+                            MaintenanceTaskCenter.shared.flagWarning(path: canonicalSource, reason: reason)
+                        }
                         await recordingLedger.appendEvent(
                             recordingID: recordingID,
                             level: "WARN",

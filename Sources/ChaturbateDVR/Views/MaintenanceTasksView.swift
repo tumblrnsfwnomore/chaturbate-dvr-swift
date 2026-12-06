@@ -14,6 +14,7 @@ struct MaintenanceTasksView: View {
                 List {
                     section("Active", entries: newestFirst(center.activeEntries))
                     section("Queued", entries: newestFirst(center.queuedEntries))
+                    section("Needs attention", entries: newestFirst(center.warningEntries))
                     section("Failed", entries: newestFirst(center.failedEntries))
                     section("Cancelled", entries: newestFirst(center.cancelledEntries))
                     section("Completed", entries: newestFirst(center.finishedEntries.filter {
@@ -172,7 +173,7 @@ struct MaintenanceTasksView: View {
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12))
         .padding(.vertical, 3)
 
-        if entry.state == .succeeded || entry.state == .skipped,
+        if entry.state == .succeeded || entry.state == .warning || entry.state == .skipped,
            let recordingPath = entry.recordingPath {
             Button {
                 onOpenRecording?(recordingPath, entry.channel)
@@ -239,6 +240,7 @@ struct MaintenanceTasksView: View {
             return "Running"
         case .retrying: return "Retrying"
         case .succeeded: return "Done"
+        case .warning: return "Needs review"
         case .skipped: return "Skipped"
         case .failed: return "Failed"
         case .cancelled: return "Cancelled"
@@ -249,7 +251,7 @@ struct MaintenanceTasksView: View {
         switch state {
         case .queued, .skipped: return .secondary
         case .running: return .blue
-        case .retrying: return .orange
+        case .retrying, .warning: return .orange
         case .succeeded: return .green
         case .failed: return .red
         case .cancelled: return .secondary

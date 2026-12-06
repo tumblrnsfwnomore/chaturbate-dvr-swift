@@ -39,6 +39,7 @@ final class MaintenanceTaskCenter: ObservableObject {
         case running
         case retrying
         case succeeded
+        case warning
         case skipped
         case failed
         case cancelled
@@ -48,7 +49,7 @@ final class MaintenanceTaskCenter: ObservableObject {
         }
 
         var isFinished: Bool {
-            self == .succeeded || self == .skipped || self == .failed || self == .cancelled
+            self == .succeeded || self == .warning || self == .skipped || self == .failed || self == .cancelled
         }
     }
 
@@ -141,6 +142,10 @@ final class MaintenanceTaskCenter: ObservableObject {
 
     var cancelledEntries: [Entry] {
         entries.filter { $0.state == .cancelled }
+    }
+
+    var warningEntries: [Entry] {
+        entries.filter { $0.state == .warning }
     }
 
     var finishedEntries: [Entry] {
@@ -284,6 +289,17 @@ final class MaintenanceTaskCenter: ObservableObject {
             $0.progress = nil
             $0.logLines.append("Error: \(error)")
             $0.logLines.append("Retrying in \(delaySeconds)s")
+        }
+    }
+
+    /// Downgrades a task that finished successfully but produced a recording that needs review.
+    func flagWarning(path: String, reason: String) {
+        mutate(path) {
+            guard $0.state == .succeeded else { return }
+            $0.state = .warning
+            $0.stage = "Completed with warnings"
+            $0.lastError = reason
+            $0.logLines.append("Warning: \(reason)")
         }
     }
 
