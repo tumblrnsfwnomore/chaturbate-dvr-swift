@@ -447,10 +447,10 @@ private actor MP4Finalizer {
     }
 
     private static let maxAutomaticAttempts = MaintenanceTaskCenter.maxAttempts
-    private static let mediaDurationTimeoutSeconds: TimeInterval = 20
+    private static let mediaDurationTimeoutLadderSeconds: [TimeInterval] = [30, 60, 120]
 
     private static func isRetryableFailure(_ reason: String) -> Bool {
-        reason != "source file missing" && !reason.contains("Media duration load timed out")
+        reason != "source file missing"
     }
 
     /// Runs `attempt` with automatic retries for transient failures and reports each step to `MaintenanceTaskCenter`.
@@ -959,35 +959,64 @@ private actor MP4Finalizer {
         let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
         let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
 
-        let asset = AVURLAsset(url: fileURL)
         var lastError: Error?
+        var timedOut = false
 
-        for attempt in 1...3 {
+        // Recovery ladder: AVFoundation with a growing deadline (fresh asset each time),
+        // then an ffprobe read, which does not depend on AVFoundation's loader.
+        for (index, deadline) in Self.mediaDurationTimeoutLadderSeconds.enumerated() {
+            let asset = AVURLAsset(url: fileURL)
             do {
                 let durationTime = try await withAsyncDeadline(
-                    seconds: Self.mediaDurationTimeoutSeconds,
+                    seconds: deadline,
                     cancelOperation: { asset.cancelLoading() }
                 ) {
                     try await asset.load(.duration)
                 }
                 let rawDuration = CMTimeGetSeconds(durationTime)
                 let duration = rawDuration.isFinite && rawDuration > 0 ? rawDuration : nil
-
                 return MediaMetrics(durationSeconds: duration, sizeBytes: size)
+            } catch is AsyncDeadlineExceeded {
+                timedOut = true
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
-                if error is AsyncDeadlineExceeded || error is CancellationError {
-                    throw error
-                }
                 try Task.checkCancellation()
                 lastError = error
-                if attempt < 3 {
-                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
-                }
+                try? await Task.sleep(nanoseconds: UInt64(index + 1) * 500_000_000)
             }
         }
 
+        try Task.checkCancellation()
+        if let probed = await probeDuration(fileURL: fileURL) {
+            return MediaMetrics(durationSeconds: probed, sizeBytes: size)
+        }
+
+        if timedOut {
+            throw AsyncDeadlineExceeded(seconds: Self.mediaDurationTimeoutLadderSeconds.reduce(0, +))
+        }
         let error = lastError ?? ChaturbateError.fileError("Media duration could not be read")
         throw ChaturbateError.fileError(Self.describeAVFoundationError(error))
+    }
+
+    private func probeDuration(fileURL: URL) async -> Double? {
+        guard let ffprobePath = resolveFFProbePath() else { return nil }
+        let result = await runProcess(
+            executablePath: ffprobePath,
+            arguments: [
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=nokey=1:noprint_wrappers=1",
+                fileURL.path,
+            ],
+            sourcePath: fileURL.path
+        )
+        guard result.status == 0,
+              let value = Double(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)),
+              value.isFinite, value > 0 else {
+            return nil
+        }
+        return value
     }
 
     private func validateExport(source: MediaMetrics, exported: MediaMetrics) throws {
