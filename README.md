@@ -114,7 +114,7 @@ The app uses modern Swift concurrency features:
 - Verify the filename pattern is valid
 - Fragmented MP4 streams now record split audio renditions and mux audio+video on finalize when an audio group is advertised in the HLS master playlist
 - Finalize, repair, and audio-sync work can be cancelled from the Tasks screen; failed tasks can be retried there
-- Media-duration reads during finalization recover automatically: AVFoundation is tried with 30s, 60s and 120s deadlines, then `ffprobe` (if installed) is used. Only if every step stalls does the attempt fail (and be retried), always preserving the source recording
+- Media-duration reads during finalization recover automatically: AVFoundation gets a single 5-minute deadline (recordings on slow or network volumes can take minutes to answer), then `ffprobe` (if installed) is used. Results are cached per unchanged file so retries don't re-read the drive. Only if every step stalls does the attempt fail (and be retried), always preserving the source recording
 - Task history persists across app restarts; interrupted work is shown as failed and must be retried explicitly
 - Graceful shutdown waits for active finalization and ledger updates; remaining tasks are cancelled and awaited if shutdown exceeds five minutes
 

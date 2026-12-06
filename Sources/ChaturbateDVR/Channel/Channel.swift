@@ -447,7 +447,7 @@ private actor MP4Finalizer {
     }
 
     private static let maxAutomaticAttempts = MaintenanceTaskCenter.maxAttempts
-    private static let mediaDurationTimeoutLadderSeconds: [TimeInterval] = [30, 60, 120]
+    private static let mediaDurationTimeoutLadderSeconds: [TimeInterval] = [300]
 
     private static func isRetryableFailure(_ reason: String) -> Bool {
         reason != "source file missing"
@@ -959,11 +959,18 @@ private actor MP4Finalizer {
         let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)
         let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
 
+        // Retries re-read the same unchanged source; reuse the result instead of hitting a slow volume again.
+        let modifiedAt = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let cacheKey = "\(fileURL.path)|\(size)|\(modifiedAt)"
+        if let cached = metricsCache[cacheKey] {
+            return MediaMetrics(durationSeconds: cached, sizeBytes: size)
+        }
+
         var lastError: Error?
         var timedOut = false
 
-        // Recovery ladder: AVFoundation with a growing deadline (fresh asset each time),
-        // then an ffprobe read, which does not depend on AVFoundation's loader.
+        // Slow or network volumes can take minutes to answer, so use one long deadline,
+        // then fall back to ffprobe, which does not depend on AVFoundation's loader.
         for (index, deadline) in Self.mediaDurationTimeoutLadderSeconds.enumerated() {
             let asset = AVURLAsset(url: fileURL)
             do {
@@ -975,6 +982,7 @@ private actor MP4Finalizer {
                 }
                 let rawDuration = CMTimeGetSeconds(durationTime)
                 let duration = rawDuration.isFinite && rawDuration > 0 ? rawDuration : nil
+                cacheMetrics(key: cacheKey, duration: duration)
                 return MediaMetrics(durationSeconds: duration, sizeBytes: size)
             } catch is AsyncDeadlineExceeded {
                 timedOut = true
@@ -989,6 +997,7 @@ private actor MP4Finalizer {
 
         try Task.checkCancellation()
         if let probed = await probeDuration(fileURL: fileURL) {
+            cacheMetrics(key: cacheKey, duration: probed)
             return MediaMetrics(durationSeconds: probed, sizeBytes: size)
         }
 
@@ -997,6 +1006,14 @@ private actor MP4Finalizer {
         }
         let error = lastError ?? ChaturbateError.fileError("Media duration could not be read")
         throw ChaturbateError.fileError(Self.describeAVFoundationError(error))
+    }
+
+    private var metricsCache: [String: Double] = [:]
+
+    private func cacheMetrics(key: String, duration: Double?) {
+        guard let duration else { return }
+        if metricsCache.count >= 64 { metricsCache.removeAll() }
+        metricsCache[key] = duration
     }
 
     private func probeDuration(fileURL: URL) async -> Double? {
