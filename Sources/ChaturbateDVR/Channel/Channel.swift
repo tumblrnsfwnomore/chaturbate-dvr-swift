@@ -1581,6 +1581,7 @@ actor Channel {
     private var breakRecoveryPersonSamples: Int = 0
     private let visionWorkID = UUID()
     private var lastVisionFailureLogAt: Date = .distantPast
+    private var visionBackoffUntil: Date = .distantPast
     private var breakEnforced: Bool = false
     private var breakEnforcedAt: Date?
     private var manualBreakOverrideActive: Bool = false
@@ -5885,19 +5886,7 @@ actor Channel {
 
     private func analyzeBreakFrameAndEvaluate(_ frameImage: CGImage) async -> Bool {
         guard let hasPerson = await analyzePersonInFrame(frameImage) else {
-            lastBreakAnalysisAt = nil
-            lastBreakLumaFrame = nil
-            latestPersonDetected = nil
-            lastRawPersonDetection = nil
-            lastPersonSeenAt = nil
-            staticFrameStreakSeconds = 0
-            noPersonNoMotionStreakSeconds = 0
-            noPersonStreakSeconds = 0
-            noPersonSince = nil
-            isNoPersonLikely = false
-            noPersonEvidenceExpiryAt = nil
-            noPersonCarryExpiryAt = nil
-            activePersonMotionSeconds = 0
+            // Skipped sample: keep accumulated state; don't treat it as evidence either way.
             return false
         }
         return evaluateBreakSignalIfNeeded(
@@ -5907,10 +5896,11 @@ actor Channel {
     }
 
     private func analyzePersonInFrame(_ image: CGImage) async -> Bool? {
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled, Date() >= visionBackoffUntil else { return nil }
         guard let work = VisionWorkLimiter.shared.start(key: visionWorkID, operation: {
             Self.detectHumanPresenceInImage(image)
         }) else {
+            visionBackoffUntil = Date().addingTimeInterval(15)
             let state = VisionWorkLimiter.shared.snapshot(key: visionWorkID)
             if state.keyIsActive {
                 logVisionFailure("Break person analysis skipped: this channel's previous Vision analysis is still running (\(state.active)/\(state.limit) Vision slots in use app-wide)")
@@ -5923,6 +5913,7 @@ actor Channel {
         do {
             return try await withTimeoutInterval(8.0) { await work.value }
         } catch {
+            visionBackoffUntil = Date().addingTimeInterval(30)
             let elapsed = Int(Date().timeIntervalSince(startedAt))
             logVisionFailure("Break person analysis (Vision, not OCR) did not finish within \(elapsed)s; skipping sample and holding this channel's slot until it completes")
             return nil
