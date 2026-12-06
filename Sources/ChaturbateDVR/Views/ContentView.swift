@@ -1594,6 +1594,11 @@ private struct RecordingLibraryItem: Identifiable {
 
     var id: String { path }
 
+    /// Damaged recordings reuse the in-progress thumbnail/probe handling but are not being recorded.
+    var needsRepair: Bool {
+        recordingStatus == "completed_invalid" || recordingStatus == "completed_with_remux_warning"
+    }
+
     var thumbnailCacheKey: String {
         let modifiedStamp = Int64(modifiedAt.timeIntervalSince1970)
         let source = thumbnailSourcePath ?? "none"
@@ -1890,10 +1895,10 @@ private struct RecordingThumbnailView: View {
                 }
             } else if item.isInProgress {
                 VStack(spacing: 7) {
-                    Image(systemName: "record.circle")
+                    Image(systemName: item.needsRepair ? "wrench.and.screwdriver" : "record.circle")
                         .font(.system(size: 28, weight: .medium))
                         .foregroundColor(.orange)
-                    Text("Recording in progress")
+                    Text(item.needsRepair ? "Needs repair" : "Recording in progress")
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
@@ -3687,7 +3692,7 @@ private struct RecordingLibraryCardView: View {
                 badge(label: "Finalizing", tint: .blue)
             }
         } else if item.isInProgress {
-            badge(label: "Recording", tint: .orange)
+            badge(label: item.needsRepair ? "Needs Repair" : "Recording", tint: .orange)
         } else {
             switch repairState {
             case .pendingScan:
@@ -3763,7 +3768,11 @@ private struct RecordingChannelGroupCard: View {
     }
 
     private var hasInProgressRecording: Bool {
-        group.items.contains { $0.isInProgress }
+        group.items.contains { $0.isInProgress && !$0.needsRepair }
+    }
+
+    private var hasNeedsRepairRecording: Bool {
+        group.items.contains { $0.needsRepair }
     }
 
     private var hasFinalizingRecording: Bool {
@@ -3797,6 +3806,9 @@ private struct RecordingChannelGroupCard: View {
                             .padding(10)
                     } else if hasFinalizingRecording {
                         RecordingGroupStatusDot(color: .blue, label: "Finalizing recording", pulse: false)
+                            .padding(10)
+                    } else if hasNeedsRepairRecording {
+                        RecordingGroupStatusDot(color: .orange, label: "Needs repair", pulse: false)
                             .padding(10)
                     }
                 }
