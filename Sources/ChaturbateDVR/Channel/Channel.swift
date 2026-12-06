@@ -85,6 +85,31 @@ private struct ProcessResult {
     let stderr: String
 }
 
+/// Lets repairs started from the Maintenance panel (Retry) report back so the ledger and repair index
+/// don't keep showing a recording as invalid after the retry succeeds.
+final class RepairOutcomeObserver: @unchecked Sendable {
+    static let shared = RepairOutcomeObserver()
+
+    private let lock = NSLock()
+    private var handler: (@Sendable (String, String?) async -> Void)?
+
+    func setHandler(_ handler: @escaping @Sendable (String, String?) async -> Void) {
+        lock.lock()
+        self.handler = handler
+        lock.unlock()
+    }
+
+    private func currentHandler() -> (@Sendable (String, String?) async -> Void)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return handler
+    }
+
+    func report(path: String, failureReason: String?) async {
+        await currentHandler()?(path, failureReason)
+    }
+}
+
 private final class FinalizerProcessRegistry {
     static let shared = FinalizerProcessRegistry()
 
@@ -385,13 +410,22 @@ private actor MP4Finalizer {
         }
 
         let retry: @Sendable () -> Void = {
-            Task { _ = await Channel.repairExistingMP4(path: canonicalPath, channel: channel) }
+            Task {
+                let failure = await Channel.repairExistingMP4(path: canonicalPath, channel: channel)
+                await RepairOutcomeObserver.shared.report(path: canonicalPath, failureReason: failure)
+            }
         }
         let cancel: @Sendable () -> Void = {
             Task { await MP4Finalizer.shared.cancel(path: canonicalPath) }
         }
-        MaintenanceTaskCenter.post {
-            $0.track(path: canonicalPath, channel: channel, kind: .repair, cancel: cancel, retry: retry)
+        await MainActor.run {
+            MaintenanceTaskCenter.shared.track(
+                path: canonicalPath,
+                channel: channel,
+                kind: .repair,
+                cancel: cancel,
+                retry: retry
+            )
         }
 
         return await runTrackedAttempts(sourcePath: canonicalPath, channel: channel) {

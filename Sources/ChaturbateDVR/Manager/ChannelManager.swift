@@ -702,6 +702,12 @@ class ChannelManager: ObservableObject {
             return
         }
 
+        let ledgerForRepairs = recordingLedger
+        RepairOutcomeObserver.shared.setHandler { [weak self] path, failureReason in
+            await ledgerForRepairs.markAutoRepairOutcome(filePath: path, failureReason: failureReason)
+            await self?.applyRepairOutcome(path: path, failureReason: failureReason)
+        }
+
         Task { await FileLogger.shared.log("[app] launched \(AppBuildInfo.label)") }
         let launchUnix = Self.processLaunchUnix
         let shouldRunStartupRecovery = Self.claimStartupRecovery()
@@ -1177,6 +1183,15 @@ class ChannelManager: ObservableObject {
         await recordingLedger.markAutoRepairOutcome(filePath: path, failureReason: nil)
         setRecordingRepairState(.repaired, for: path)
         return nil
+    }
+
+    private func applyRepairOutcome(path: String, failureReason: String?) {
+        if let failureReason {
+            setRecordingRepairState(.failed(failureReason), for: path)
+        } else {
+            markRecordingAsRepaired(path: path)
+            setRecordingRepairState(.repaired, for: path)
+        }
     }
 
     /// Allows manual retry of a failed repair by resetting its state back to .needsRemux.
