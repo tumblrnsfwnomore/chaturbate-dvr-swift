@@ -10,6 +10,7 @@ private enum DetailTab: String, CaseIterable {
     case recordings
     case recording
     case tasks
+    case tools
 
     var title: String {
         switch self {
@@ -18,6 +19,7 @@ private enum DetailTab: String, CaseIterable {
         case .recordings: "Recordings"
         case .recording: "Recording"
         case .tasks: "Tasks"
+        case .tools: "Tools"
         }
     }
 
@@ -291,6 +293,8 @@ private struct TrimPlayerHeightLimit: ViewModifier {
 struct ContentView: View {
     @ObservedObject var manager: ChannelManager
     @ObservedObject private var maintenanceTaskCenter = MaintenanceTaskCenter.shared
+    @StateObject private var breakScreenScanner = BreakScreenScanModel()
+    @StateObject private var ocrAudit = OCRAuditModel()
     @State private var showingAddChannel = false
     @State private var showingImportChannels = false
     @State private var showingSettings = false
@@ -533,6 +537,8 @@ struct ContentView: View {
             return count > 0 ? ("\(count)", "\(count) pending") : nil
         }
     }
+        case .tools:
+            return nil
 
     private func detailTabAccessibilityLabel(for tab: DetailTab) -> String {
         guard let badge = detailTabBadge(for: tab) else {
@@ -549,6 +555,8 @@ struct ContentView: View {
             return "Back to Tasks"
         default:
             return "Back to Channel"
+        case .tools:
+            return "Back to Tools"
         }
     }
 
@@ -573,6 +581,14 @@ struct ContentView: View {
             )
         } else if selectedDetailTab == .tasks {
             MaintenanceTasksView { path, channel in
+        } else if selectedDetailTab == .tools {
+            ToolsView(manager: manager, scanner: breakScreenScanner, audit: ocrAudit, channelNames: channelInfos.map(\.username)) { path, channel in
+                selectedChannel = channel
+                selectedRecordingPath = path
+                recordingNavigationPaths = [path]
+                lastNonRecordingDetailTab = .tools
+                selectedDetailTab = .recording
+            }
                 selectedChannel = channel
                 selectedRecordingPath = path
                 recordingNavigationPaths = [path]

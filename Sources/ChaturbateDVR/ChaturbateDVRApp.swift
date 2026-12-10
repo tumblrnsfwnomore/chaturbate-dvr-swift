@@ -302,6 +302,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
+struct ChaturbateDVREntryPoint {
+    @MainActor
+    static func main() async {
+        if CommandLine.arguments.dropFirst() == ["--tools-worker"] {
+            await ToolsWorker.run()
+        } else {
+            ChaturbateDVRApp.main()
+        }
+    }
+}
+
 struct ChaturbateDVRApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var manager = ChannelManager.makeApplicationManager()

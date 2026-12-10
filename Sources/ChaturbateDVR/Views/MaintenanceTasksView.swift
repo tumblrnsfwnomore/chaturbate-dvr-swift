@@ -200,6 +200,7 @@ struct MaintenanceTasksView: View {
         case .split: return "rectangle.split.2x1"
         case .combine: return "square.stack.3d.up"
         case .optimize: return "leaf.arrow.triangle.circlepath"
+        case .breakScreenScan: return "magnifyingglass"
         }
     }
 

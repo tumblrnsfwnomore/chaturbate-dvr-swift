@@ -16,6 +16,7 @@ final class MaintenanceTaskCenter: ObservableObject {
         case split
         case combine
         case optimize
+        case breakScreenScan
 
         var isRemuxMaintenance: Bool {
             self == .finalize || self == .repair || self == .audioSync
@@ -30,6 +31,7 @@ final class MaintenanceTaskCenter: ObservableObject {
             case .split: return "Split"
             case .combine: return "Combine"
             case .optimize: return "Optimize"
+            case .breakScreenScan: return "Break screen scan"
             }
         }
     }
@@ -479,7 +481,7 @@ final class MaintenanceTaskCenter: ObservableObject {
                     _ = await Channel.repairExistingAudioSync(path: path, channel: channel)
                 }
             }
-        case .trim, .split, .combine, .optimize:
+        case .trim, .split, .combine, .optimize, .breakScreenScan:
             return nil
         }
     }

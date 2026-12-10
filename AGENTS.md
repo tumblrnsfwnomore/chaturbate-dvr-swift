@@ -64,6 +64,10 @@ state should use actors or an existing synchronization mechanism, and detached
 background work must support cancellation. Check existing task registration and
 shutdown behavior before adding long-lived tasks, child processes, or polling.
 
+Tools view processing must run in a separate, bounded Tools worker process,
+not in the app's normal recording or Vision workers. Cancel and await the
+worker on shutdown, and remember that processes still share system resources.
+
 ## Persistence and compatibility rules
 
 The running app stores user data outside the repository:
