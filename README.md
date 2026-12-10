@@ -72,7 +72,46 @@ Paused channels are checked in paced sweeps, including when recording is globall
 
 Single-pass recording is enabled by default and requires ffmpeg. Turn it off in Settings to use segment-based recording. Existing saved preferences are preserved; changes apply to new recordings.
 
-Break detection uses person and motion analysis; it no longer reads text from stream frames. Person analysis is limited across channels, so samples may be skipped when Vision is busy or unresponsive.
+Break detection uses person and motion analysis plus optional OCR for break/end messages shown in the stream. OCR is limited to one app-wide request, has a short timeout and circuit breaker, and cannot crowd out person-detection work. Configure OCR in Settings.
+
+On any channel's detail view, **Break** saves the displayed live-video frame or, when
+no video player is shown, the displayed thumbnail as that channel's break-screen
+template. This works even when the channel is not recording or is offline. If the
+displayed image is unavailable, the app reports an error instead of saving another
+frame. Saving replaces any previous template for that channel.
+
+Detailed OCR diagnostics are written separately to `~/Library/Application Support/ChaturbateDVR/logs/chaturbate-dvr-ocr-YYYY-MM-DD.log`. Request IDs link starts, timeout context, and actual Vision completion, including completion after a timeout. Diagnostics include execution and dispatch time, observed contention, timeout-handler delay, configured settings, build, and at timeout the process CPU utilization, resident memory, and automatic/manual recording slot counts. CPU is averaged over the request and 100% represents one core; slot counts can include recordings still starting. They do not log arbitrary recognized text or images.
+
+Use **Tools → OCR audit** to review the newest OCR session or all sessions over a selected number of days. The read-only audit runs in the separate Tools worker, summarizes live requests and preflight activity, and correlates newly logged timeouts with Vision completion; older logs lack these details. Audit input is limited to 32 MB; choose fewer days if the limit is exceeded.
+
+The **Tools** view scans a bounded selection of recent recordings for possible break screens.
+Choose a channel, recording limit, tail length, and sampling interval, then review the
+thumbnails and select **Save as Break** for a confirmed screen. Scanning is read-only,
+can be cancelled, and its progress appears in Tasks. Results are cached for reuse until
+the app exits; select **Rescan** to ignore the cache. Saving replaces the channel's
+existing template. Vision can miss people or text, so candidates require human review.
+Tools scans run in a separate worker process with one Vision slot, separate from live
+recording checks. The worker still shares CPU, memory, disk, and macOS services with the app.
+A single saved image may not identify a moving break video at other points in the clip.
+Automatic recording preflight fails open if analysis is unavailable; manual recordings
+can bypass an existing automatic break hold.
+
+To review possible break screens in existing recordings, first estimate a bounded scan:
+
+```bash
+swift scripts/audit-break-screens.swift --dry-run
+```
+
+Then build the offline review report:
+
+```bash
+swift scripts/audit-break-screens.swift --limit 25 --channel louiseelizabeth --open
+```
+
+The scanner samples only the tail of each selected recording by default and caches results.
+It never modifies recordings. The packaged app registers `chaturbate-dvr://`, so clicking
+**Save as Break** in the report imports the selected signature directly after macOS opens
+ChaturbateDVR.
 
 Channel configurations are automatically saved to:
 
@@ -106,6 +145,9 @@ The app uses modern Swift concurrency features:
 - Verify the channel username is correct
 - Check your internet connection
 - The channel may actually be offline
+- A channel broadcasting in a private show is shown as `Private (Online)` and is not recordable until a public stream becomes available
+- A channel whose performer is temporarily away is shown as `Away (Online)` and continues to be checked for a public stream
+- A channel using hidden-camera mode is shown as `Hidden (Online)` and continues to be checked for a public stream
 
 ### Recording Issues
 
@@ -145,9 +187,6 @@ The script writes a TSV report plus list files for:
 - `no_audio`
 
 ### Batch Repair Timeline-Corrupted Files
-- A channel broadcasting in a private show is shown as `Private (Online)` and is not recordable until a public stream becomes available
-- A channel whose performer is temporarily away is shown as `Away (Online)` and continues to be checked for a public stream
-- A channel using hidden-camera mode is shown as `Hidden (Online)` and continues to be checked for a public stream
 
 After running the retime audit, batch-repair all required candidates:
 

@@ -28,11 +28,11 @@ private enum DetailTab: String, CaseIterable {
 enum ChannelStatusFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case online = "Online"
-    case recording = "Recording"
-    case paused = "Paused"
     case privateRoom = "Private"
     case away = "Away"
     case hidden = "Hidden"
+    case recording = "Recording"
+    case paused = "Paused"
     case autoRecordEnabled = "Auto Record"
     case limitReached = "Limit Reached"
     case offline = "Offline"
@@ -149,14 +149,14 @@ enum ChannelListOrdering {
             return true
         case .online:
             return info.isOnline && !info.isInvalid
-        case .recording:
-            return info.isActivelyRecording && !info.isInvalid
         case .privateRoom:
             return info.isPrivate && !info.isInvalid
         case .away:
             return info.isAway && !info.isInvalid
         case .hidden:
             return info.isHidden && !info.isInvalid
+        case .recording:
+            return info.isActivelyRecording && !info.isInvalid
         case .paused:
             return info.isOnline && !info.isAutoRecordEnabled && !info.isPausedBySessionLimit && !info.isInvalid
         case .autoRecordEnabled:
@@ -453,6 +453,8 @@ struct ContentView: View {
         }
         .onDisappear {
             channelInfoTimer?.invalidate()
+            breakScreenScanner.cancel()
+            ocrAudit.cancel()
             persistRecordingGroupingPreference()
         }
     }
@@ -535,10 +537,10 @@ struct ContentView: View {
         case .tasks:
             let count = maintenanceTaskCenter.pendingCount
             return count > 0 ? ("\(count)", "\(count) pending") : nil
-        }
-    }
         case .tools:
             return nil
+        }
+    }
 
     private func detailTabAccessibilityLabel(for tab: DetailTab) -> String {
         guard let badge = detailTabBadge(for: tab) else {
@@ -553,10 +555,10 @@ struct ContentView: View {
             return "Back to Recordings"
         case .tasks:
             return "Back to Tasks"
-        default:
-            return "Back to Channel"
         case .tools:
             return "Back to Tools"
+        default:
+            return "Back to Channel"
         }
     }
 
@@ -579,8 +581,6 @@ struct ContentView: View {
                     selectedDetailTab = .channel
                 }
             )
-        } else if selectedDetailTab == .tasks {
-            MaintenanceTasksView { path, channel in
         } else if selectedDetailTab == .tools {
             ToolsView(manager: manager, scanner: breakScreenScanner, audit: ocrAudit, channelNames: channelInfos.map(\.username)) { path, channel in
                 selectedChannel = channel
@@ -589,6 +589,8 @@ struct ContentView: View {
                 lastNonRecordingDetailTab = .tools
                 selectedDetailTab = .recording
             }
+        } else if selectedDetailTab == .tasks {
+            MaintenanceTasksView { path, channel in
                 selectedChannel = channel
                 selectedRecordingPath = path
                 recordingNavigationPaths = [path]
@@ -787,6 +789,9 @@ struct AllChannelsGridView: View {
     private struct StatusCounts {
         let total: Int
         let online: Int
+        let privateRoom: Int
+        let away: Int
+        let hidden: Int
         let recording: Int
         let paused: Int
         let autoRecordEnabled: Int
@@ -805,9 +810,6 @@ struct AllChannelsGridView: View {
     @Binding var sortOption: ChannelSortOption
     let lastRecordedAtByUsername: [String: Int64]
     var onOpenChannel: (() -> Void)? = nil
-        let privateRoom: Int
-        let away: Int
-        let hidden: Int
 
     private let gridColumns = [GridItem(.adaptive(minimum: 260), spacing: 14)]
 
@@ -890,6 +892,15 @@ struct AllChannelsGridView: View {
                             countChip("Online", count: statusCounts.online, tint: .mint) {
                                 statusFilter = .online
                             }
+                            countChip("Private", count: statusCounts.privateRoom, tint: .purple) {
+                                statusFilter = .privateRoom
+                            }
+                            countChip("Away", count: statusCounts.away, tint: .orange) {
+                                statusFilter = .away
+                            }
+                            countChip("Hidden", count: statusCounts.hidden, tint: .indigo) {
+                                statusFilter = .hidden
+                            }
                             countChip("Recording", count: statusCounts.recording, tint: .green) {
                                 statusFilter = .recording
                             }
@@ -907,15 +918,6 @@ struct AllChannelsGridView: View {
                             }
                             countChip("Invalid", count: statusCounts.invalid, tint: .red) {
                                 statusFilter = .invalid
-                            }
-                            countChip("Private", count: statusCounts.privateRoom, tint: .purple) {
-                                statusFilter = .privateRoom
-                            }
-                            countChip("Away", count: statusCounts.away, tint: .orange) {
-                                statusFilter = .away
-                            }
-                            countChip("Hidden", count: statusCounts.hidden, tint: .indigo) {
-                                statusFilter = .hidden
                             }
                             countChip("Showing", count: filteredChannelInfos.count, tint: .blue) {
                                 statusFilter = .all
@@ -1031,6 +1033,9 @@ struct AllChannelsGridView: View {
         StatusCounts(
             total: channelInfos.count,
             online: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .online) }.count,
+            privateRoom: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .privateRoom) }.count,
+            away: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .away) }.count,
+            hidden: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .hidden) }.count,
             recording: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .recording) }.count,
             paused: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .paused) }.count,
             autoRecordEnabled: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .autoRecordEnabled) }.count,
@@ -1049,9 +1054,6 @@ struct AllChannelsGridView: View {
         Set(channelInfos.flatMap { $0.bioMetadata?.tags ?? [] }).sorted()
     }
 
-            privateRoom: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .privateRoom) }.count,
-            away: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .away) }.count,
-            hidden: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .hidden) }.count,
     private func countChip(_ title: String, count: Int, tint: Color, action: (() -> Void)? = nil) -> some View {
         HStack(spacing: 6) {
             Text(title)
@@ -3893,6 +3895,9 @@ struct WrappingStatusBadgesView: View {
     @Binding var statusFilter: ChannelStatusFilter
     let totalCount: Int
     let onlineCount: Int
+    let privateCount: Int
+    let awayCount: Int
+    let hiddenCount: Int
     let recordingCount: Int
     let pausedCount: Int
     let offlineCount: Int
@@ -3908,12 +3913,18 @@ struct WrappingStatusBadgesView: View {
                 statusBadge("Online", count: onlineCount, tint: .mint) {
                     statusFilter = .online
                 }
+                statusBadge("Private", count: privateCount, tint: .purple) {
+                    statusFilter = .privateRoom
+                }
+                statusBadge("Away", count: awayCount, tint: .orange) {
+                    statusFilter = .away
+                }
+                statusBadge("Hidden", count: hiddenCount, tint: .indigo) {
+                    statusFilter = .hidden
+                }
                 statusBadge("Recording", count: recordingCount, tint: .green) {
                     statusFilter = .recording
                 }
-    let privateCount: Int
-    let awayCount: Int
-    let hiddenCount: Int
                 statusBadge("Paused", count: pausedCount, tint: .orange) {
                     statusFilter = .paused
                 }
@@ -3928,15 +3939,6 @@ struct WrappingStatusBadgesView: View {
                 }
                 statusBadge("Showing", count: filteredCount, tint: .blue) {
                     statusFilter = .all
-                }
-                statusBadge("Private", count: privateCount, tint: .purple) {
-                    statusFilter = .privateRoom
-                }
-                statusBadge("Away", count: awayCount, tint: .orange) {
-                    statusFilter = .away
-                }
-                statusBadge("Hidden", count: hiddenCount, tint: .indigo) {
-                    statusFilter = .hidden
                 }
                 Spacer(minLength: 0)
             }
@@ -4055,6 +4057,12 @@ struct ChannelPreviewCard: View {
                             Group {
                                 if isOffline {
                                     Color.black.opacity(0.2)
+                                } else if isPrivate {
+                                    Color.purple.opacity(0.12)
+                                } else if isAway {
+                                    Color.orange.opacity(0.12)
+                                } else if isHidden {
+                                    Color.indigo.opacity(0.12)
                                 } else if isPausedOnline {
                                     Color.orange.opacity(0.12)
                                 } else if isWaitingOnline {
@@ -4073,12 +4081,6 @@ struct ChannelPreviewCard: View {
                                 .foregroundColor(.secondary)
                             Text("Generating preview...")
                                 .font(.caption)
-                                } else if isPrivate {
-                                    Color.purple.opacity(0.12)
-                                } else if isAway {
-                                    Color.orange.opacity(0.12)
-                                } else if isHidden {
-                                    Color.indigo.opacity(0.12)
                                 .foregroundColor(.secondary)
                         }
                     }
@@ -4146,24 +4148,6 @@ struct ChannelPreviewCard: View {
                             .foregroundColor(.white)
                             .clipShape(Capsule())
                             .padding(8)
-                    }
-                },
-                alignment: .topLeading
-            )
-
-            HStack(spacing: 8) {
-                ZStack {
-                    Circle()
-                        .fill(info.isInvalid ? Color.red : (isPrivate ? Color.purple : (isAway ? Color.orange : (isHidden ? Color.indigo : (isManualRecording ? Color.green : (info.isOnline ? (info.isAutoRecordEnabled ? Color.green : Color.orange) : Color.gray))))))
-                        .frame(width: 10, height: 10)
-                    
-                    if info.isChecking {
-                        ProgressView()
-                            .scaleEffect(0.5)
-                            .frame(width: 10, height: 10)
-                    }
-                }
-                .frame(width: 10, height: 10)
                     } else if isPrivate {
                         Text("Private")
                             .font(.caption2)
@@ -4194,6 +4178,24 @@ struct ChannelPreviewCard: View {
                             .foregroundColor(.white)
                             .clipShape(Capsule())
                             .padding(8)
+                    }
+                },
+                alignment: .topLeading
+            )
+
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(info.isInvalid ? Color.red : (isPrivate ? Color.purple : (isAway ? Color.orange : (isHidden ? Color.indigo : (isManualRecording ? Color.green : (info.isOnline ? (info.isAutoRecordEnabled ? Color.green : Color.orange) : Color.gray))))))
+                        .frame(width: 10, height: 10)
+
+                    if info.isChecking {
+                        ProgressView()
+                            .scaleEffect(0.5)
+                            .frame(width: 10, height: 10)
+                    }
+                }
+                .frame(width: 10, height: 10)
                 
                 Text(info.username)
                     .font(.headline)
@@ -4232,7 +4234,7 @@ struct ChannelPreviewCard: View {
                                             ? (info.isOnline ? "Paused (Online)" : "Paused")
                                             : (isWaitingForRecordingSlot
                                                 ? (info.isOnline ? "Waiting (Online)" : "Waiting (Rechecking)")
-                                                : (isRecording ? "Recording" : (info.isOnline ? "Online" : "Offline")))))
+                                                : (isRecording ? "Recording" : (info.isOnline ? "Online" : "Offline"))))))))
                             )
                                 .font(.caption)
                                 .foregroundColor(info.isInvalid ? .red : .secondary)
@@ -5198,6 +5200,9 @@ struct ChannelDetailView: View {
     @State private var lastRecordingsScanKey: String = ""
     @State private var lastRecordingsScanAt: Date = .distantPast
     @State private var showingChannelPage = false
+    @State private var breakScreenMessage: String?
+    @State private var isSavingBreakScreen = false
+    @StateObject private var previewCapture = ChannelPreviewCapture()
     @State private var isDetailProbeInFlight = false
     @State private var lastDetailProbeAt = Date.distantPast
 
@@ -5437,28 +5442,43 @@ struct ChannelDetailView: View {
                 HStack(spacing: 8) {
                     Button(action: {
                         Task {
-                            await manager.requestManualRecording(username: username)
+                            if info.isActivelyRecording {
+                                await manager.stopRecordingThisSession(username: username)
+                            } else {
+                                await manager.requestManualRecording(username: username)
+                            }
                         }
                     }) {
-                        Label("Record", systemImage: "record.circle.fill")
+                        Label(
+                            info.isActivelyRecording ? "Stop" : "Record",
+                            systemImage: info.isActivelyRecording ? "stop.fill" : "record.circle.fill"
+                        )
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(info.isActivelyRecording)
 
-                    if info.isActivelyRecording {
-                        Button(action: {
-                            Task {
-                                await manager.stopRecordingThisSession(username: username)
-                            }
-                        }) {
-                            Label("Stop", systemImage: "stop.fill")
-                                .frame(maxWidth: .infinity)
+                    Button(action: {
+                        guard let frame = previewCapture.image(thumbnailPath: info.thumbnailPath) else {
+                            breakScreenMessage = "The displayed preview frame is unavailable. Try again when a video frame or thumbnail is visible."
+                            return
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        isSavingBreakScreen = true
+                        Task {
+                            let captured = await manager.captureBreakScreenFromImage(username: username, frame: frame)
+                            breakScreenMessage = captured
+                                ? "Break screen saved for \(username)."
+                                : "Could not save the break screen. It may remain active until restart; check the channel and configuration storage."
+                            isSavingBreakScreen = false
+                        }
+                    }) {
+                        Label("Break", systemImage: "photo.badge.plus")
+                            .frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isSavingBreakScreen)
+                    .help("Save the displayed video frame or thumbnail as this channel's break-screen template")
 
                     Button(action: { onEdit?() }) {
                         Label("Edit", systemImage: "pencil")
@@ -5475,6 +5495,18 @@ struct ChannelDetailView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                }
+
+                if let breakScreenMessage {
+                    Text(breakScreenMessage)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .onAppear {
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                                self.breakScreenMessage = nil
+                            }
+                        }
                 }
 
                 Toggle(isOn: Binding(
@@ -5777,7 +5809,8 @@ struct ChannelDetailView: View {
             username: username,
             streamURL: info.liveStreamURL,
             thumbnailPath: info.thumbnailPath,
-            isOnline: info.isOnline
+            isOnline: info.isOnline,
+            capture: previewCapture
         )
     }
 }
@@ -5788,6 +5821,7 @@ private struct ChannelLivePreviewView: View {
     let streamURL: String?
     let thumbnailPath: String?
     let isOnline: Bool
+    @ObservedObject var capture: ChannelPreviewCapture
 
     @State private var player: AVPlayer?
     @State private var currentStreamURL: String?
@@ -5997,6 +6031,8 @@ private struct ChannelLivePreviewView: View {
         }
 
         let newPlayer = AVPlayer(playerItem: item)
+        capture.reset()
+        capture.attach(to: item, player: newPlayer)
         newPlayer.isMuted = true
         newPlayer.automaticallyWaitsToMinimizeStalling = true
         newPlayer.play()
@@ -6065,6 +6101,7 @@ private struct ChannelLivePreviewView: View {
 
         player?.pause()
         player = nil
+        capture.reset()
         currentStreamURL = nil
         isRecovering = false
         videoAspectRatio = 16 / 9  // Reset to default
@@ -6111,6 +6148,7 @@ struct RecordingDetailView: View {
     @State private var remuxErrorMessage: String?
     @State private var showingRemuxError = false
     @State private var isOptimizeSheetPresented = false
+    @State private var breakScreenMessage: String?
 
     private enum PlayerPreparationError: LocalizedError {
         case timedOut
@@ -6342,6 +6380,27 @@ struct RecordingDetailView: View {
                     .disabled(player == nil)
 
                     Button {
+                        guard let player else { return }
+                        player.pause()
+                        let captureTime = player.currentTime()
+                        Task {
+                            let captured = await manager.captureBreakScreenFromRecording(
+                                username: detail.channelUsername,
+                                path: detail.path,
+                                at: captureTime
+                            )
+                            breakScreenMessage = captured
+                                ? "Break screen saved for \(detail.channelUsername)."
+                                : "Could not capture this recording frame."
+                        }
+                    } label: {
+                        Label("Break", systemImage: "photo.badge.plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(player == nil)
+                    .help("Use the current video frame as this channel's break-screen template")
+
+                    Button {
                         reloadPlayer()
                     } label: {
                         Label("Reload Video", systemImage: "arrow.clockwise")
@@ -6403,6 +6462,12 @@ struct RecordingDetailView: View {
                     Label("Move To Trash", systemImage: "trash")
                 }
                 .buttonStyle(.bordered)
+
+                if let breakScreenMessage {
+                    Text(breakScreenMessage)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
 
                 Spacer(minLength: 0)
             }
@@ -6700,6 +6765,7 @@ struct RecordingDetailView: View {
     private func loadRecordingDetail() async {
         isLoading = true
         loadError = nil
+        breakScreenMessage = nil
         observedMediaDurationSeconds = nil
 
         playerLoadTask?.cancel()
@@ -8422,11 +8488,17 @@ struct ChannelInfoView: View {
 
     private var channelStatusLabel: String {
         if info.isInvalid { return "Invalid" }
+        if info.isPrivate { return "Private (Online)" }
+        if info.isAway { return "Away (Online)" }
+        if info.isHidden { return "Hidden (Online)" }
         return info.isOnline ? "Online" : "Offline"
     }
 
     private var channelStatusColor: Color {
         if info.isInvalid { return .red }
+        if info.isPrivate { return .purple }
+        if info.isAway { return .orange }
+        if info.isHidden { return .indigo }
         return info.isOnline ? .mint : .secondary
     }
 
@@ -8504,17 +8576,11 @@ struct BioMetadataView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Bio Metadata")
-        if info.isPrivate { return "Private (Online)" }
-        if info.isAway { return "Away (Online)" }
-        if info.isHidden { return "Hidden (Online)" }
                 .font(.headline)
                 .fontWeight(.semibold)
             
             if let bioMetadata = localBioMetadata ?? info.bioMetadata {
                 LazyVGrid(columns: [
-        if info.isPrivate { return .purple }
-        if info.isAway { return .orange }
-        if info.isHidden { return .indigo }
                     GridItem(.flexible()),
                     GridItem(.flexible())
                 ], spacing: 4) {

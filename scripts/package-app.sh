@@ -166,6 +166,17 @@ cat > "$PLIST_PATH" <<'EOF'
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>ChaturbateDVR Break Screen Approval</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>chaturbate-dvr</string>
+            </array>
+        </dict>
+    </array>
     <key>LSMinimumSystemVersion</key>
     <string>26.0</string>
     <key>NSHighResolutionCapable</key>

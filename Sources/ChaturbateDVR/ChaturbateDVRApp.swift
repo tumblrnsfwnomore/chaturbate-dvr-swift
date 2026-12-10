@@ -320,10 +320,33 @@ struct ChaturbateDVRApp: App {
     var body: some Scene {
         WindowGroup {
             RootView(manager: manager, appDelegate: appDelegate)
+                .onOpenURL { url in
+                    Task { @MainActor in
+                        await handleBreakScreenApproval(url)
+                    }
+                }
         }
         .commands {
             CommandGroup(replacing: .newItem) {}
         }
+    }
+
+    @MainActor
+    private func handleBreakScreenApproval(_ url: URL) async {
+        guard url.scheme == "chaturbate-dvr",
+              url.host == "break-template",
+              url.path == "/approve",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let username = components.queryItems?.first(where: { $0.name == "channel" })?.value,
+              let encodedSignature = components.queryItems?.first(where: { $0.name == "signature" })?.value,
+              let data = Data(base64Encoded: encodedSignature),
+              data.count == 48 * 27 else {
+            return
+        }
+        _ = await manager.approveBreakScreenTemplate(
+            username: username,
+            signature: Array(data)
+        )
     }
 }
 
