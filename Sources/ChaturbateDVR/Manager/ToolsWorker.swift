@@ -27,6 +27,7 @@ struct ToolsScanEvent: Codable {
     var message: String?
     var processID: Int32?
     var report: String?
+    var auditResult: OCRAuditResult?
 }
 
 enum ToolsWorker {
@@ -48,8 +49,8 @@ enum ToolsWorker {
             }
             try emit(ToolsScanEvent(kind: .started, processID: getpid()))
             if let audit = request.audit {
-                let report = try OCRLogAudit.generate(options: audit)
-                try emit(ToolsScanEvent(kind: .audit, report: report))
+                let result = try OCRLogAudit.analyze(options: audit)
+                try emit(ToolsScanEvent(kind: .audit, report: result.text, auditResult: result))
                 return
             }
             for job in request.jobs {
@@ -63,7 +64,7 @@ enum ToolsWorker {
                     try emit(ToolsScanEvent(kind: .fatal, index: job.index, message: error.localizedDescription))
                     return
                 } catch {
-                    try emit(ToolsScanEvent(kind: .failure, index: job.index, message: error.localizedDescription))
+                    try emit(ToolsScanEvent(kind: .failure, index: job.index, message: BreakScanError.describe(error)))
                 }
             }
         } catch {

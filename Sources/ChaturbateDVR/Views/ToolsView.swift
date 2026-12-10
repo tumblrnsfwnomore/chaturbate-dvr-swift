@@ -2,6 +2,12 @@ import SwiftUI
 import AppKit
 
 struct ToolsView: View {
+    enum Tool: String, CaseIterable, Identifiable {
+        case breakScreens = "Break screens"
+        case ocrAudit = "OCR audit"
+        var id: String { rawValue }
+    }
+
     @ObservedObject var manager: ChannelManager
     @ObservedObject var scanner: BreakScreenScanModel
     @ObservedObject var audit: OCRAuditModel
@@ -16,59 +22,186 @@ struct ToolsView: View {
     @State private var savingID: UUID?
     @State private var savedIDs: Set<UUID> = []
     @State private var saveError: String?
-    @State private var selectedTool = "Break screens"
+    @State private var selectedTool = Tool.breakScreens
     @State private var auditDays = 1
     @State private var auditAllSessions = false
+    @State private var showOutcomes = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Tools").font(.title2.weight(.semibold))
-            Picker("Tool", selection: $selectedTool) {
-                Text("Break screens").tag("Break screens")
-                Text("OCR audit").tag("OCR audit")
+            HStack {
+                Text("Tools").font(.title2.weight(.semibold))
+                Spacer()
+                Picker("Tool", selection: $selectedTool) {
+                    ForEach(Tool.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 260)
             }
-            .pickerStyle(.segmented)
-            .frame(width: 300)
-            if selectedTool == "OCR audit" {
-                auditView
-            } else {
-                breakScreenView
+            switch selectedTool {
+            case .breakScreens: breakScreenView
+            case .ocrAudit: auditView
             }
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .alert("Template not saved", isPresented: Binding(
+            get: { saveError != nil },
+            set: { if !$0 { saveError = nil } }
+        )) {
+            Button("OK") { saveError = nil }
+        } message: {
+            Text(saveError ?? "")
+        }
     }
+
+    // MARK: Shared pieces
+
+    private func banner(icon: String, tint: Color, title: String, detail: String? = nil,
+                        progress: Double? = nil, copyText: String? = nil) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon).foregroundStyle(tint).font(.title3)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.headline)
+                if let detail {
+                    Text(detail).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+                if let progress {
+                    ProgressView(value: progress)
+                }
+            }
+            Spacer()
+            if let copyText {
+                Button("Copy") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(copyText, forType: .string)
+                }
+            }
+        }
+        .padding(12)
+        .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func statCard(_ title: String, _ value: String, tint: Color = .primary) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value).font(.title2.weight(.semibold)).foregroundStyle(tint)
+            Text(title).font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(minWidth: 110, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: OCR audit
 
     private var auditView: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Review OCR timing, contention and failures without modifying logs.")
+            Text("Review OCR timing, contention and failures. Logs are never modified.")
                 .foregroundStyle(.secondary)
             HStack {
-                Stepper("Days: \(auditDays)", value: $auditDays, in: 1...31)
-                    .frame(width: 135)
+                Stepper("Last \(auditDays) day\(auditDays == 1 ? "" : "s")", value: $auditDays, in: 1...31)
+                    .frame(width: 150)
                     .disabled(audit.isRunning)
                 Toggle("All sessions", isOn: $auditAllSessions)
+                    .help("Include every session in the period instead of only the newest one.")
                     .disabled(audit.isRunning)
-                if audit.isRunning {
-                    Button("Cancel") { audit.cancel() }
-                    ProgressView().controlSize(.small)
-                } else {
-                    Button("Run OCR Audit") { audit.start(days: auditDays, allSessions: auditAllSessions) }
-                }
                 Spacer()
+                if audit.isRunning {
+                    ProgressView().controlSize(.small)
+                    Button("Cancel") { audit.cancel() }
+                } else {
+                    Button("Run Audit") { audit.start(days: auditDays, allSessions: auditAllSessions) }
+                        .buttonStyle(.borderedProminent)
+                }
             }
-            Text("Runs in the separate Tools worker. The default is the newest session in the selected period.")
-                .font(.caption).foregroundStyle(.secondary)
-            ScrollView([.horizontal, .vertical]) {
-                Text(audit.report).font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            switch audit.phase {
+            case .idle:
+                ContentUnavailableView("No audit yet", systemImage: "waveform.path.ecg",
+                                       description: Text("Choose a period and run the audit."))
+            case .running:
+                banner(icon: "hourglass", tint: .blue, title: "Reading OCR logs…")
+                Spacer()
+            case .cancelled:
+                banner(icon: "xmark.circle", tint: .orange, title: "Audit cancelled")
+                Spacer()
+            case .failed(let message):
+                banner(icon: "exclamationmark.triangle.fill", tint: .red, title: "Audit failed",
+                       detail: message, copyText: message)
+                Spacer()
+            case .finished:
+                if let result = audit.result { auditResultView(result) }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    @ViewBuilder
+    private func auditResultView(_ result: OCRAuditResult) -> some View {
+        if let notice = result.notice {
+            ContentUnavailableView("Nothing to report", systemImage: "doc.text.magnifyingglass",
+                                   description: Text(notice))
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Text(result.scope).font(.callout).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Copy Report") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(result.text, forType: .string)
+                        }
+                    }
+                    HStack(spacing: 10) {
+                        statCard("OCR attempts", "\(result.attempts)")
+                        statCard("Skipped", String(format: "%.1f%%", result.skipPercent))
+                        statCard("Timeouts", "\(result.timeouts)", tint: result.timeouts > 0 ? .orange : .primary)
+                        statCard("Failures", "\(result.failures)", tint: result.failures > 0 ? .red : .primary)
+                    }
+                    GroupBox("Channels") {
+                        Table(result.channels) {
+                            TableColumn("Channel", value: \.name)
+                            TableColumn("Started") { Text("\($0.started)") }
+                            TableColumn("Avg ms") { Text("\($0.averageMs)") }
+                            TableColumn("p95 ms") { Text("\($0.p95Ms)") }
+                            TableColumn("Max ms") { Text("\($0.maxMs)") }
+                            TableColumn("Skips") { Text("\($0.skips)") }
+                            TableColumn("Timeouts") { Text("\($0.timeouts)") }
+                            TableColumn("Failures") { Text("\($0.failures)") }
+                        }
+                        .frame(height: min(320, CGFloat(result.channels.count) * 28 + 40))
+                    }
+                    if !result.timeoutDetails.isEmpty {
+                        GroupBox("Timeouts (\(result.timeoutDetails.count) of \(result.timeoutDetailsTotal))") {
+                            Table(result.timeoutDetails) {
+                                TableColumn("Time", value: \.timestamp)
+                                TableColumn("Channel", value: \.channel)
+                                TableColumn("Source", value: \.source)
+                                TableColumn("Run ms") { Text($0.executionMs.map(String.init) ?? "–") }
+                                TableColumn("Delay ms") { Text($0.handlerDelayMs.map(String.init) ?? "–") }
+                            }
+                            .frame(height: min(320, CGFloat(result.timeoutDetails.count) * 28 + 40))
+                        }
+                    }
+                    if !result.configurations.isEmpty {
+                        GroupBox("Configurations (\(result.configurationsTotal))") {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(result.configurations, id: \.self) {
+                                    Text($0).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Break screens
+
     private var breakScreenView: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("Find possible break screens in recent recordings. Review each result before saving it.")
                 .foregroundStyle(.secondary)
             HStack {
@@ -84,76 +217,162 @@ struct ToolsView: View {
                 Stepper("Interval: \(interval)s", value: $interval, in: 5...60, step: 5)
                     .frame(width: 170)
                 Toggle("Rescan", isOn: $force)
-            }
-            .disabled(scanner.isRunning)
-            HStack {
+                Spacer()
                 if scanner.isRunning {
-                    Button("Cancel Scan") { scanner.cancel() }
-                    ProgressView(value: scanner.progress).frame(width: 160)
+                    Button("Cancel") { scanner.cancel() }
                 } else {
                     Button("Scan Recordings") {
                         savedIDs.removeAll()
                         scanner.start(manager: manager, channel: channel.isEmpty ? nil : channel,
                                       limit: limit, tail: tail, interval: interval, force: force)
                     }
+                    .buttonStyle(.borderedProminent)
                 }
-                Text(scanner.status).font(.caption).foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-                Spacer()
             }
-            Text("Scans run read-only in a separate Tools process. Results are cached until the app exits. Saving replaces the channel's existing template; a moving break video may not match a single saved frame.")
-                .font(.caption).foregroundStyle(.secondary)
+            .disabled(false)
+            .controlSize(.regular)
+
+            scanBanner
+
+            if scanner.phase == .idle {
+                ContentUnavailableView("No scan yet", systemImage: "magnifyingglass",
+                                       description: Text("Scans are read-only and run in a separate Tools process. Saving replaces the channel's existing template."))
+            } else {
+                HSplitView {
+                    candidateList.frame(minWidth: 420)
+                    outcomeList.frame(minWidth: 260, idealWidth: 320)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private var scanBanner: some View {
+        switch scanner.phase {
+        case .idle:
+            EmptyView()
+        case .running:
+            banner(icon: "magnifyingglass", tint: .blue,
+                   title: "Scanning… \(Int(scanner.progress * 100))%",
+                   detail: scanner.activity.isEmpty ? nil : scanner.activity,
+                   progress: scanner.progress)
+        case .finished:
+            let failed = scanner.failedOutcomes.count
+            banner(icon: failed > 0 && scanner.reviewedCount == 0 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                   tint: failed > 0 ? .orange : .green,
+                   title: scanner.summary,
+                   detail: scanner.candidates.isEmpty && failed == 0
+                       ? "Nothing matched a break keyword or a long static ending. This is a valid result." : nil)
+        case .cancelled:
+            banner(icon: "xmark.circle", tint: .orange, title: "Scan cancelled", detail: scanner.summary)
+        case .failed(let message):
+            banner(icon: "exclamationmark.triangle.fill", tint: .red, title: "Scan failed",
+                   detail: message, copyText: message)
+        }
+    }
+
+    private var candidateList: some View {
+        Group {
             if scanner.candidates.isEmpty {
-                ContentUnavailableView("No candidates to review", systemImage: "magnifyingglass")
+                ContentUnavailableView(scanner.isRunning ? "Looking for candidates…" : "No candidates",
+                                       systemImage: "photo.on.rectangle")
             } else {
                 List(scanner.candidates) { candidate in
-                    HStack(alignment: .top, spacing: 12) {
-                        if let image = NSImage(data: candidate.imageData) {
-                            Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
-                                .frame(width: 240, height: 135)
-                        }
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(candidate.channel).font(.headline)
-                            Text(candidate.reason).font(.subheadline)
-                            Text("\(URL(fileURLWithPath: candidate.path).lastPathComponent) · \(Int(candidate.seconds / 60)):\(String(format: "%02d", Int(candidate.seconds) % 60))")
-                                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                            if !candidate.text.isEmpty {
-                                Text(candidate.text).font(.caption).lineLimit(4).textSelection(.enabled)
-                            }
-                            HStack {
-                                Button(savedIDs.contains(candidate.id) ? "Saved" : "Save as Break") {
-                                    savingID = candidate.id
-                                    Task {
-                                        let saved = await manager.approveBreakScreenTemplate(username: candidate.channel, signature: candidate.signature)
-                                        if saved {
-                                            for result in scanner.candidates where result.channel == candidate.channel {
-                                                savedIDs.remove(result.id)
-                                            }
-                                            savedIDs.insert(candidate.id)
-                                        } else {
-                                            saveError = "Could not save the template for \(candidate.channel). The channel may be missing or the configuration could not be written. A failed write may leave the template active until the app restarts."
-                                        }
-                                        savingID = nil
-                                    }
-                                }
-                                .disabled(savingID != nil || savedIDs.contains(candidate.id))
-                                Button("Open Recording") { onOpenRecording(candidate.path, candidate.channel) }
-                            }
-                        }
-                        Spacer()
-                    }.padding(.vertical, 4)
+                    candidateRow(candidate)
                 }
                 .listStyle(.inset)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .alert("Template not saved", isPresented: Binding(
-            get: { saveError != nil },
-            set: { if !$0 { saveError = nil } }
-        )) {
-            Button("OK") { saveError = nil }
-        } message: {
-            Text(saveError ?? "")
+    }
+
+    private func candidateRow(_ candidate: BreakScreenCandidate) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            if let image = NSImage(data: candidate.imageData) {
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+                    .frame(width: 240, height: 135)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(candidate.channel).font(.headline)
+                Text(candidate.reason).font(.subheadline)
+                Text("\(URL(fileURLWithPath: candidate.path).lastPathComponent) · \(Int(candidate.seconds / 60)):\(String(format: "%02d", Int(candidate.seconds) % 60))")
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                if !candidate.text.isEmpty {
+                    Text(candidate.text).font(.caption).lineLimit(4).textSelection(.enabled)
+                }
+                HStack {
+                    Button(savedIDs.contains(candidate.id) ? "Saved" : "Save as Break") {
+                        savingID = candidate.id
+                        Task {
+                            let saved = await manager.approveBreakScreenTemplate(username: candidate.channel, signature: candidate.signature)
+                            if saved {
+                                for result in scanner.candidates where result.channel == candidate.channel {
+                                    savedIDs.remove(result.id)
+                                }
+                                savedIDs.insert(candidate.id)
+                            } else {
+                                saveError = "Could not save the template for \(candidate.channel). The channel may be missing or the configuration could not be written. A failed write may leave the template active until the app restarts."
+                            }
+                            savingID = nil
+                        }
+                    }
+                    .disabled(savingID != nil || savedIDs.contains(candidate.id))
+                    Button("Open Recording") { onOpenRecording(candidate.path, candidate.channel) }
+                }
+            }
+            Spacer()
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var outcomeList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Recordings").font(.headline)
+                Spacer()
+                let failures = scanner.failedOutcomes
+                if !failures.isEmpty {
+                    Button("Copy Failures") {
+                        let text = failures.map { outcome -> String in
+                            if case .failed(let reason) = outcome.result { return "\(outcome.channel)/\(outcome.fileName): \(reason)" }
+                            return outcome.fileName
+                        }.joined(separator: "\n")
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                    }
+                }
+            }
+            List(scanner.outcomes) { outcome in
+                HStack(alignment: .top, spacing: 8) {
+                    outcomeIcon(outcome.result)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(outcome.fileName).font(.callout).lineLimit(1).truncationMode(.middle)
+                        Text(outcomeText(outcome)).font(.caption).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .listStyle(.inset)
+        }
+    }
+
+    @ViewBuilder
+    private func outcomeIcon(_ result: BreakScreenScanModel.Outcome.Result) -> some View {
+        switch result {
+        case .pending: Image(systemName: "circle.dotted").foregroundStyle(.secondary)
+        case .clean: Image(systemName: "checkmark.circle").foregroundStyle(.green)
+        case .candidates: Image(systemName: "photo.badge.checkmark").foregroundStyle(.blue)
+        case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        }
+    }
+
+    private func outcomeText(_ outcome: BreakScreenScanModel.Outcome) -> String {
+        let suffix = outcome.cached ? " (cached)" : ""
+        switch outcome.result {
+        case .pending: return "\(outcome.channel) · waiting"
+        case .clean: return "\(outcome.channel) · no break screen found\(suffix)"
+        case .candidates(let count): return "\(outcome.channel) · \(count) candidate\(count == 1 ? "" : "s")\(suffix)"
+        case .failed(let reason): return "\(outcome.channel) · \(reason)"
         }
     }
 }

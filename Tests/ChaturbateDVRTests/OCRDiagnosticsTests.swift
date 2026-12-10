@@ -75,4 +75,28 @@ final class OCRDiagnosticsTests: XCTestCase {
         }
         XCTAssertTrue(try XCTUnwrap(allReport).contains("old |"))
     }
+
+    func testAuditUsesRollingDayAcrossDateBoundary() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("chaturbate-dvr-ocr-2026-12-09.log")
+        let log = """
+        01:00:00.000 [OCR] [old] version=1 session=OLD started request=old source=live contention_ms=0 timeout_ms=3000
+        03:00:00.000 [OCR] [recent] version=1 session=RECENT started request=recent source=live contention_ms=0 timeout_ms=3000
+
+        """
+        try log.write(to: file, atomically: true, encoding: .utf8)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        let now = try XCTUnwrap(formatter.date(from: "2026-12-10 02:00:00.000"))
+        let report = try OCRLogAudit.generate(
+            options: ToolsAuditOptions(logDirectory: directory.path, days: 1, allSessions: true),
+            now: now
+        )
+
+        XCTAssertTrue(report.contains("recent |"))
+        XCTAssertFalse(report.contains("old |"))
+    }
 }

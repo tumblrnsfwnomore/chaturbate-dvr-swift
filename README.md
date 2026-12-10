@@ -82,9 +82,9 @@ frame. Saving replaces any previous template for that channel.
 
 Detailed OCR diagnostics are written separately to `~/Library/Application Support/ChaturbateDVR/logs/chaturbate-dvr-ocr-YYYY-MM-DD.log`. Request IDs link starts, timeout context, and actual Vision completion, including completion after a timeout. Diagnostics include execution and dispatch time, observed contention, timeout-handler delay, configured settings, build, and at timeout the process CPU utilization, resident memory, and automatic/manual recording slot counts. CPU is averaged over the request and 100% represents one core; slot counts can include recordings still starting. They do not log arbitrary recognized text or images.
 
-Use **Tools → OCR audit** to review the newest OCR session or all sessions over a selected number of days. The read-only audit runs in the separate Tools worker, summarizes live requests and preflight activity, and correlates newly logged timeouts with Vision completion; older logs lack these details. Audit input is limited to 32 MB; choose fewer days if the limit is exceeded.
+Use **Tools → OCR audit** to review the newest OCR session or all sessions over a selected number of days. The read-only audit runs in the separate Tools worker, summarizes live requests and preflight activity, and correlates newly logged timeouts with Vision completion; older logs lack these details. Audit input is limited to 32 MB; choose fewer days if the limit is exceeded. The period is a rolling window (last N × 24 hours, spanning midnight). Results appear as summary cards and per-channel and timeout tables, with a Copy Report button.
 
-The **Tools** view scans a bounded selection of recent recordings for possible break screens.
+The **Tools** view scans a bounded selection of recent recordings for possible break screens. It shows a progress/summary banner, the candidates, and a per-recording list (clean, candidates, or the readable reason a file could not be scanned, with Copy Failures). Unreadable trailing frames are skipped rather than failing the recording.
 Choose a channel, recording limit, tail length, and sampling interval, then review the
 thumbnails and select **Save as Break** for a confirmed screen. Scanning is read-only,
 can be cancelled, and its progress appears in Tasks. Results are cached for reuse until

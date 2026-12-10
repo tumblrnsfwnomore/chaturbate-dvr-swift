@@ -42,12 +42,15 @@ private final class VisionResultBox<T>: @unchecked Sendable {
     }
 }
 
-enum BreakScanError: LocalizedError {
+enum BreakScanError: LocalizedError, Equatable {
     case visionBusy
     case visionTimeout
     case invalidDuration
     case frameUnavailable
     case recordingChanged
+    case fileMissing
+    case noVideoTrack
+    case noReadableFrames(String)
 
     var errorDescription: String? {
         switch self {
@@ -56,7 +59,30 @@ enum BreakScanError: LocalizedError {
         case .invalidDuration: return "The recording has no usable duration."
         case .frameUnavailable: return "A frame could not be decoded."
         case .recordingChanged: return "The recording changed or became active during the scan."
+        case .fileMissing: return "The recording file was not found. Its drive may be disconnected."
+        case .noVideoTrack: return "The recording has no video track."
+        case .noReadableFrames(let detail): return "No frames could be read from the end of this recording (\(detail))."
         }
+    }
+}
+
+extension BreakScanError {
+    /// Turns low-level AVFoundation/POSIX errors into text a person can act on.
+    static func describe(_ error: Error) -> String {
+        if let known = error as? BreakScanError { return known.localizedDescription }
+        let nsError = error as NSError
+        if nsError.domain == AVFoundationErrorDomain {
+            switch nsError.code {
+            case -11832, -11829, -11828, -11800:
+                return "The recording could not be opened. It may be damaged, still being written, or on a disconnected drive."
+            case -11819: return "The scan was interrupted."
+            default: break
+            }
+        }
+        if nsError.domain == NSCocoaErrorDomain, nsError.code == NSFileReadNoSuchFileError || nsError.code == NSFileNoSuchFileError {
+            return BreakScanError.fileMissing.localizedDescription
+        }
+        return nsError.localizedFailureReason ?? error.localizedDescription
     }
 }
 
@@ -151,37 +177,60 @@ enum BreakScreenScanner {
     }
 
     static func scan(path: String, channel: String, tail: Int, interval: Int, keywords: [String]) async throws -> [BreakScreenCandidate] {
+        guard FileManager.default.fileExists(atPath: path) else { throw BreakScanError.fileMissing }
         let asset = AVURLAsset(url: URL(fileURLWithPath: path))
-        let duration = try await asset.load(.duration).seconds
-        guard duration.isFinite, duration > 0 else { throw BreakScanError.invalidDuration }
+        let containerDuration = try await asset.load(.duration).seconds
+        guard containerDuration.isFinite, containerDuration > 0 else { throw BreakScanError.invalidDuration }
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw BreakScanError.noVideoTrack }
+        // The video track can end before the container (audio may run longer), so never seek past it.
+        let videoRange = try await track.load(.timeRange)
+        let videoEnd = videoRange.end.seconds
+        let duration = videoEnd.isFinite && videoEnd > 0 ? min(containerDuration, videoEnd) : containerDuration
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 480, height: 270)
         generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
         generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
         let start = max(0, duration - Double(tail))
-        let end = max(start, duration - 0.1)
+        let end = max(start, duration - 1.0)
         var seconds = start
         var staticRun = BreakScreenStaticRun()
         var last: (Double, ScanFrame)?
         var candidates: [BreakScreenCandidate] = []
         var hasOCRCandidate = false
+        var frameFailures = 0
+        var firstFrameError: Error?
         while true {
             try Task.checkCancellation()
-            let image = try await withTaskCancellationHandler {
-                try await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)).image
-            } onCancel: {
-                generator.cancelAllCGImageGeneration()
+            let image: CGImage?
+            do {
+                image = try await withTaskCancellationHandler {
+                    try await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 600)).image
+                } onCancel: {
+                    generator.cancelAllCGImageGeneration()
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                frameFailures += 1
+                firstFrameError = firstFrameError ?? error
+                image = nil
             }
-            let frame = try await inspect(image, keywords: keywords)
-            if frame.matched && !hasOCRCandidate {
-                candidates.append(candidate(path, channel, seconds, frame, "OCR break phrase"))
-                hasOCRCandidate = true
+            if let image {
+                let frame = try await inspect(image, keywords: keywords)
+                if frame.matched && !hasOCRCandidate {
+                    candidates.append(candidate(path, channel, seconds, frame, "OCR break phrase"))
+                    hasOCRCandidate = true
+                }
+                staticRun.add(seconds: seconds, signature: frame.signature, hasPerson: frame.hasPerson)
+                last = (seconds, frame)
             }
-            staticRun.add(seconds: seconds, signature: frame.signature, hasPerson: frame.hasPerson)
-            last = (seconds, frame)
             if seconds >= end { break }
             seconds = min(end, seconds + Double(interval))
+        }
+        guard last != nil else {
+            throw BreakScanError.noReadableFrames(firstFrameError?.localizedDescription ?? "unknown error")
         }
         if let last, staticRun.duration >= 120 {
             candidates.append(candidate(path, channel, last.0, last.1, "Still without visible person for \(Int(staticRun.duration))s at end"))
@@ -208,12 +257,49 @@ final class BreakScreenScanModel: ObservableObject {
         let keywords: [String]
     }
 
+    enum Phase: Equatable {
+        case idle, running, finished, cancelled
+        case failed(String)
+    }
+
+    struct Outcome: Identifiable {
+        enum Result: Equatable {
+            case pending
+            case clean
+            case candidates(Int)
+            case failed(String)
+        }
+        let id: String
+        let fileName: String
+        let channel: String
+        var result: Result
+        var cached = false
+    }
+
     @Published private(set) var candidates: [BreakScreenCandidate] = []
+    @Published private(set) var outcomes: [Outcome] = []
+    @Published private(set) var phase: Phase = .idle
     @Published private(set) var isRunning = false
     @Published private(set) var progress = 0.0
-    @Published private(set) var status = "Choose a scan limit and channel, then start a scan."
+    @Published private(set) var activity = ""
     private var task: Task<Void, Never>?
     private var cache: [CacheKey: [BreakScreenCandidate]] = [:]
+
+    var failedOutcomes: [Outcome] {
+        outcomes.filter { if case .failed = $0.result { return true } else { return false } }
+    }
+
+    var reviewedCount: Int {
+        outcomes.filter { if case .clean = $0.result { return true } else if case .candidates = $0.result { return true } else { return false } }.count
+    }
+
+    var summary: String {
+        let failed = failedOutcomes.count
+        var text = "Reviewed \(reviewedCount) of \(outcomes.count) recordings"
+        text += candidates.isEmpty ? "; no candidates found" : "; \(candidates.count) candidate\(candidates.count == 1 ? "" : "s") to review"
+        if failed > 0 { text += "; \(failed) could not be read" }
+        return text + "."
+    }
 
     private func cacheKey(for entry: RecordingLedgerEntry, tail: Int, interval: Int, keywords: [String]) throws -> CacheKey {
         let attributes = try FileManager.default.attributesOfItem(atPath: entry.path)
@@ -233,23 +319,31 @@ final class BreakScreenScanModel: ObservableObject {
         await task?.value
     }
 
+    private func setOutcome(_ index: Int, _ result: Outcome.Result, cached: Bool = false) {
+        guard outcomes.indices.contains(index) else { return }
+        outcomes[index].result = result
+        outcomes[index].cached = cached
+    }
+
     func start(manager: ChannelManager, channel: String?, limit: Int, tail: Int, interval: Int, force: Bool) {
         guard !isRunning else { return }
         guard ToolsWorkerGate.acquire() else {
-            status = "Another Tools operation is already running."
+            phase = .failed("Another Tools operation is already running. Wait for it to finish or cancel it.")
             return
         }
         Self.activeModel = self
         candidates = []
+        outcomes = []
         progress = 0
-        status = "Loading recording library..."
+        activity = "Loading recording library..."
+        phase = .running
         isRunning = true
         let id = "break-scan-\(UUID().uuidString)"
         let center = MaintenanceTaskCenter.shared
         center.track(id: id, fileName: "Break screen scan", channel: channel ?? "All channels", kind: .breakScreenScan,
                      cancel: { [weak self] in Task { @MainActor in self?.cancel() } })
         center.markStarted(path: id, attempt: 1)
-        task = Task {
+        task = Task { @MainActor in
             defer {
                 isRunning = false
                 task = nil
@@ -263,12 +357,26 @@ final class BreakScreenScanModel: ObservableObject {
                 .sorted { $0.modifiedAt > $1.modifiedAt }
             let selected = Array(entries.prefix(limit))
             let keywords = manager.appConfig.breakScreenOCRKeywords
-            var failures: [String] = []
-            var reused = 0
+            outcomes = selected.map {
+                Outcome(id: $0.path, fileName: URL(fileURLWithPath: $0.path).lastPathComponent,
+                        channel: $0.channelUsername, result: .pending)
+            }
             var completed = 0
             var jobs: [ToolsScanJob] = []
             var keys: [Int: CacheKey] = [:]
+            @MainActor func advance(_ name: String) {
+                completed += 1
+                progress = selected.isEmpty ? 1 : Double(completed) / Double(selected.count)
+                activity = "Reviewed \(completed) of \(selected.count): \(name)"
+                center.setProgress(path: id, fraction: progress)
+            }
             do {
+                if selected.isEmpty {
+                    phase = .finished
+                    activity = ""
+                    center.finish(path: id, outcome: .succeeded)
+                    return
+                }
                 for (index, entry) in selected.enumerated() {
                     try Task.checkCancellation()
                     do {
@@ -276,28 +384,26 @@ final class BreakScreenScanModel: ObservableObject {
                         let key = try cacheKey(for: entry, tail: tail, interval: interval, keywords: keywords)
                         if !force, let cached = cache[key] {
                             candidates.append(contentsOf: cached)
-                            reused += 1
-                            completed += 1
+                            setOutcome(index, cached.isEmpty ? .clean : .candidates(cached.count), cached: true)
+                            advance(entry.channelUsername)
                         } else {
                             jobs.append(ToolsScanJob(index: index, path: entry.path, channel: entry.channelUsername))
                             keys[index] = key
                         }
                     } catch {
-                        failures.append("\(URL(fileURLWithPath: entry.path).lastPathComponent): \(error.localizedDescription)")
-                        completed += 1
+                        setOutcome(index, .failed(BreakScanError.describe(error)))
+                        advance(entry.channelUsername)
                     }
                 }
-                if !selected.isEmpty { progress = Double(completed) / Double(selected.count) }
-                center.setProgress(path: id, fraction: progress)
                 if !jobs.isEmpty {
-                    status = "Starting isolated Tools worker..."
-                    center.setStage(path: id, status)
+                    activity = "Starting isolated Tools worker..."
+                    center.setStage(path: id, activity)
                     var pending = Set(jobs.map(\.index))
                     let request = ToolsScanRequest(version: 1, jobs: jobs, tail: tail, interval: interval, keywords: keywords)
                     try await ToolProcessRunner.run(request: request) { [self] event in
                         switch event.kind {
                         case .started:
-                            status = "Scanning \(jobs.count) recordings in the Tools worker."
+                            activity = "Scanning \(jobs.count) recordings in the Tools worker."
                         case .fatal:
                             throw ToolProcessError.failed(event.message ?? "unknown error")
                         case .audit:
@@ -321,28 +427,39 @@ final class BreakScreenScanModel: ObservableObject {
                                 if cache.count >= 500 { cache.removeAll() }
                                 cache[key] = found
                                 candidates.append(contentsOf: found)
+                                setOutcome(index, found.isEmpty ? .clean : .candidates(found.count))
+                            } catch let error as ToolProcessError {
+                                // Per-recording failures carry the worker's own message.
+                                if case .failed(let message) = error {
+                                    setOutcome(index, .failed(message))
+                                } else {
+                                    setOutcome(index, .failed(error.localizedDescription))
+                                }
                             } catch {
-                                failures.append("\(URL(fileURLWithPath: entry.path).lastPathComponent): \(error.localizedDescription)")
+                                setOutcome(index, .failed(BreakScanError.describe(error)))
                             }
-                            completed += 1
-                            progress = Double(completed) / Double(selected.count)
-                            status = "Reviewed \(completed) of \(selected.count): \(entry.channelUsername)"
-                            center.setProgress(path: id, fraction: progress)
+                            advance(entry.channelUsername)
                         }
                     }
                     guard pending.isEmpty else { throw ToolProcessError.failed("worker exited before all recordings were reviewed") }
                 }
                 try Task.checkCancellation()
-                status = "Reviewed \(selected.count) recordings (\(reused) cached); found \(candidates.count) candidates."
-                if !failures.isEmpty { status += " \(failures.count) failed: \(failures.prefix(3).joined(separator: "; "))" }
+                activity = ""
+                phase = .finished
                 center.finish(path: id, outcome: .succeeded)
-                if !failures.isEmpty { center.flagWarning(path: id, reason: status) }
+                if !failedOutcomes.isEmpty { center.flagWarning(path: id, reason: summary) }
             } catch is CancellationError {
-                status = "Scan cancelled. Completed results remain available."
+                activity = ""
+                phase = .cancelled
                 center.finish(path: id, outcome: .cancelled("Cancelled by user"))
             } catch {
-                status = "Scan stopped: \(error.localizedDescription) Completed results remain available."
-                center.finish(path: id, outcome: .failed(error.localizedDescription))
+                let message = (error as? ToolProcessError).map { error -> String in
+                    if case .failed(let reason) = error { return reason }
+                    return error.localizedDescription
+                } ?? error.localizedDescription
+                activity = ""
+                phase = .failed(message)
+                center.finish(path: id, outcome: .failed(message))
             }
         }
     }

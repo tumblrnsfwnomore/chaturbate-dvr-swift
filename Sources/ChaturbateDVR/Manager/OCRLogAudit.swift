@@ -6,9 +6,63 @@ struct ToolsAuditOptions: Codable {
     let allSessions: Bool
 }
 
+struct OCRAuditResult: Codable {
+    struct ChannelRow: Codable, Identifiable {
+        var id: String { name }
+        var name: String
+        var started = 0
+        var completed = 0
+        var averageMs = 0
+        var p95Ms = 0
+        var maxMs = 0
+        var matches = 0
+        var skips = 0
+        var timeouts = 0
+        var failures = 0
+        var circuit = 0
+        var templatesSaved = 0
+        var templatesMatched = 0
+    }
+
+    struct TimeoutRow: Codable, Identifiable {
+        var id: String { request }
+        var timestamp: String
+        var channel: String
+        var source: String
+        var executionMs: Int?
+        var handlerDelayMs: Int?
+        var cpuPercent: String?
+        var residentBytes: String?
+        var automaticSlots: String?
+        var manualSlots: String?
+        var request: String
+    }
+
+    var days = 1
+    var scope = ""
+    var notice: String?
+    var channels: [ChannelRow] = []
+    var attempts = 0
+    var skips = 0
+    var skipPercent = 0.0
+    var timeouts = 0
+    var failures = 0
+    var preflightEvents = 0
+    var configurations: [String] = []
+    var configurationsTotal = 0
+    var timeoutsWithCompletion = 0
+    var longestExecutionMs: Int?
+    var longestHandlerDelayMs: Int?
+    var longestContentionMs: Int?
+    var timeoutDetails: [TimeoutRow] = []
+    var timeoutDetailsTotal = 0
+    var text = ""
+}
+
 enum OCRLogAudit {
     private struct Event {
         let timestamp: String
+        let occurredAt: Date
         let channel: String
         let session: String?
         let message: String
@@ -28,19 +82,44 @@ enum OCRLogAudit {
     }
 
     static func generate(options: ToolsAuditOptions, now: Date = Date()) throws -> String {
+        try analyze(options: options, now: now).text
+    }
+
+    private static func notice(_ message: String, options: ToolsAuditOptions) -> OCRAuditResult {
+        OCRAuditResult(days: options.days, scope: options.allSessions ? "all sessions" : "newest session",
+                       notice: message, text: message)
+    }
+
+    static func analyze(options: ToolsAuditOptions, now: Date = Date()) throws -> OCRAuditResult {
         guard (1...31).contains(options.days) else { throw ToolProcessError.invalidRequest }
         let directory = URL(fileURLWithPath: options.logDirectory, isDirectory: true)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd"
+        guard let cutoff = Calendar.current.date(byAdding: .day, value: -options.days, to: now) else {
+            throw ToolProcessError.failed("Cannot determine the OCR audit period")
+        }
+        let cutoffDate = Calendar.current.startOfDay(for: cutoff)
+        let logPrefix = "chaturbate-dvr-ocr-"
+        guard FileManager.default.fileExists(atPath: directory.path) else {
+            return notice("No OCR logs found for the selected period.", options: options)
+        }
+        let logFiles = (try FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ))
+        .filter { file in
+            guard file.pathExtension == "log", file.lastPathComponent.hasPrefix(logPrefix) else { return false }
+            let date = String(file.deletingPathExtension().lastPathComponent.dropFirst(logPrefix.count))
+            return formatter.date(from: date).map { Calendar.current.startOfDay(for: $0) >= cutoffDate } ?? false
+        }
+        .sorted { $0.lastPathComponent < $1.lastPathComponent }
         var events: [Event] = []
         var files = 0
         var totalBytes: Int64 = 0
-        for day in 0..<options.days {
-            guard let date = Calendar.current.date(byAdding: .day, value: -day, to: now) else { continue }
-            let dateString = formatter.string(from: date)
-            let file = directory.appendingPathComponent("chaturbate-dvr-ocr-\(dateString).log")
-            guard FileManager.default.fileExists(atPath: file.path) else { continue }
+        for file in logFiles {
+            let dateString = String(file.deletingPathExtension().lastPathComponent.dropFirst(logPrefix.count))
             let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
             guard let size = attributes[.size] as? NSNumber else {
                 throw ToolProcessError.failed("Cannot determine OCR log size")
@@ -52,11 +131,14 @@ enum OCRLogAudit {
             files += 1
             let contents = try String(contentsOf: file, encoding: .utf8)
             for line in contents.split(separator: "\n") {
-                if let event = parse(String(line), date: dateString) { events.append(event) }
+                if let event = parse(String(line), date: dateString), event.occurredAt >= cutoff {
+                    events.append(event)
+                }
             }
         }
-        guard files > 0 else { return "No OCR logs found for the selected period." }
-        let newestSession = events.filter { $0.session != nil }.max { $0.timestamp < $1.timestamp }?.session
+        guard files > 0 else { return notice("No OCR logs found for the selected period.", options: options) }
+        guard !events.isEmpty else { return notice("No OCR diagnostic events found for the selected period.", options: options) }
+        let newestSession = events.filter { $0.session != nil }.max { $0.occurredAt < $1.occurredAt }?.session
         let selected = options.allSessions || newestSession == nil ? events : events.filter { $0.session == newestSession }
         var rows: [String: Row] = [:]
         var finished: [String: Int] = [:]
@@ -105,41 +187,76 @@ enum OCRLogAudit {
             rows[event.channel] = row
         }
         let scope = options.allSessions || newestSession == nil ? "all sessions" : "session \(newestSession!)"
-        var lines = ["OCR audit: last \(options.days) day(s), \(scope)", "",
-                     "Channel | Started | Completed | Avg / p95 / max | Matches | Skips | Timeouts | Failures | Circuit | Templates saved/matched"]
+        var result = OCRAuditResult(days: options.days, scope: scope)
         for name in rows.keys.sorted() {
             guard let row = rows[name] else { continue }
             let elapsed = row.elapsed.sorted()
-            let average = elapsed.isEmpty ? 0 : elapsed.reduce(0, +) / elapsed.count
-            let p95 = elapsed.isEmpty ? 0 : elapsed[max(0, Int(Double(elapsed.count) * 0.95) - 1)]
-            lines.append("\(name) | \(row.started) | \(row.completed) | \(average)/\(p95)/\(elapsed.last ?? 0) ms | \(row.matched) | \(row.skipped) | \(row.timeouts) | \(row.failures) | \(row.circuit) | \(row.saved)/\(row.templateMatches)")
+            result.channels.append(OCRAuditResult.ChannelRow(
+                name: name, started: row.started, completed: row.completed,
+                averageMs: elapsed.isEmpty ? 0 : elapsed.reduce(0, +) / elapsed.count,
+                p95Ms: elapsed.isEmpty ? 0 : elapsed[max(0, Int(Double(elapsed.count) * 0.95) - 1)],
+                maxMs: elapsed.last ?? 0, matches: row.matched, skips: row.skipped,
+                timeouts: row.timeouts, failures: row.failures, circuit: row.circuit,
+                templatesSaved: row.saved, templatesMatched: row.templateMatches))
         }
         let starts = rows.values.reduce(0) { $0 + $1.started }
-        let skips = rows.values.reduce(0) { $0 + $1.skipped }
-        let attempts = starts + skips
-        let percent = attempts == 0 ? 0 : 100 * Double(skips) / Double(attempts)
-        lines += ["", "Live attempts: \(attempts); skips: \(skips) (\(String(format: "%.1f", percent))%); timeouts: \(rows.values.reduce(0) { $0 + $1.timeouts }); failures: \(rows.values.reduce(0) { $0 + $1.failures }).",
-                  "Timing averages and maxima include completed live requests only. Preflight diagnostic events: \(preflight)."]
-        if !configurations.isEmpty {
-            lines.append("Observed build and settings:")
-            lines.append(contentsOf: configurations.sorted().prefix(20))
-            if configurations.count > 20 { lines.append("Showing 20 of \(configurations.count) configurations.") }
-        }
+        result.skips = rows.values.reduce(0) { $0 + $1.skipped }
+        result.attempts = starts + result.skips
+        result.skipPercent = result.attempts == 0 ? 0 : 100 * Double(result.skips) / Double(result.attempts)
+        result.timeouts = rows.values.reduce(0) { $0 + $1.timeouts }
+        result.failures = rows.values.reduce(0) { $0 + $1.failures }
+        result.preflightEvents = preflight
+        result.configurationsTotal = configurations.count
+        result.configurations = Array(configurations.sorted().prefix(20))
         let late = timeouts.compactMap { id, _ in finished[id] }
-        if !timeouts.isEmpty {
-            lines.append("Timed-out requests with observed Vision completion: \(late.count)/\(timeouts.count); longest execution: \(late.max() ?? 0) ms. Missing completions may still be running or outside the selected period.")
+        result.timeoutsWithCompletion = late.count
+        result.longestExecutionMs = late.max()
+        result.longestHandlerDelayMs = handlerDelays.max()
+        result.longestContentionMs = contention.max()
+        result.timeoutDetailsTotal = timeouts.count
+        for (id, event) in timeouts.sorted(by: { $0.value.timestamp > $1.value.timestamp }).prefix(30) {
+            let message = event.message
+            result.timeoutDetails.append(OCRAuditResult.TimeoutRow(
+                timestamp: event.timestamp, channel: event.channel, source: field("source", in: message) ?? "?",
+                executionMs: finished[id], handlerDelayMs: field("handler_delay_ms", in: message).flatMap(Int.init),
+                cpuPercent: field("process_cpu_pct", in: message), residentBytes: field("resident_bytes", in: message),
+                automaticSlots: field("automatic_slots", in: message), manualSlots: field("manual_slots", in: message),
+                request: id))
         }
-        if let max = handlerDelays.max() { lines.append("Longest timeout handler delay: \(max) ms.") }
-        if let max = contention.max() { lines.append("Longest observed contention before a successful start: \(max) ms.") }
-        if !timeouts.isEmpty {
+        result.text = render(result)
+        return result
+    }
+
+    private static func render(_ result: OCRAuditResult) -> String {
+        var lines = ["OCR audit: last \(result.days) day(s), \(result.scope)", "",
+                     "Channel | Started | Completed | Avg / p95 / max | Matches | Skips | Timeouts | Failures | Circuit | Templates saved/matched"]
+        for row in result.channels {
+            lines.append("\(row.name) | \(row.started) | \(row.completed) | \(row.averageMs)/\(row.p95Ms)/\(row.maxMs) ms | \(row.matches) | \(row.skips) | \(row.timeouts) | \(row.failures) | \(row.circuit) | \(row.templatesSaved)/\(row.templatesMatched)")
+        }
+        lines += ["", "Live attempts: \(result.attempts); skips: \(result.skips) (\(String(format: "%.1f", result.skipPercent))%); timeouts: \(result.timeouts); failures: \(result.failures).",
+                  "Timing averages and maxima include completed live requests only. Preflight diagnostic events: \(result.preflightEvents)."]
+        if !result.configurations.isEmpty {
+            lines.append("Observed build and settings:")
+            lines.append(contentsOf: result.configurations)
+            if result.configurationsTotal > result.configurations.count {
+                lines.append("Showing \(result.configurations.count) of \(result.configurationsTotal) configurations.")
+            }
+        }
+        if result.timeoutDetailsTotal > 0 {
+            lines.append("Timed-out requests with observed Vision completion: \(result.timeoutsWithCompletion)/\(result.timeoutDetailsTotal); longest execution: \(result.longestExecutionMs ?? 0) ms. Missing completions may still be running or outside the selected period.")
+        }
+        if let max = result.longestHandlerDelayMs { lines.append("Longest timeout handler delay: \(max) ms.") }
+        if let max = result.longestContentionMs { lines.append("Longest observed contention before a successful start: \(max) ms.") }
+        if result.timeoutDetailsTotal > 0 {
             lines.append("")
             lines.append("Recent timeout details (CPU is average app-process utilization; 100% is one core):")
-            for (id, event) in timeouts.sorted(by: { $0.value.timestamp > $1.value.timestamp }).prefix(30) {
-                let message = event.message
-                let execution = finished[id].map { "\($0)ms" } ?? "not observed"
-                lines.append("\(event.timestamp) \(event.channel) source=\(field("source", in: message) ?? "?") execution=\(execution) handler_delay=\(field("handler_delay_ms", in: message) ?? "?")ms cpu=\(field("process_cpu_pct", in: message) ?? "?")% resident_bytes=\(field("resident_bytes", in: message) ?? "?") automatic_slots=\(field("automatic_slots", in: message) ?? "?") manual_slots=\(field("manual_slots", in: message) ?? "?") request=\(id)")
+            for row in result.timeoutDetails {
+                let execution = row.executionMs.map { "\($0)ms" } ?? "not observed"
+                lines.append("\(row.timestamp) \(row.channel) source=\(row.source) execution=\(execution) handler_delay=\(row.handlerDelayMs.map(String.init) ?? "?")ms cpu=\(row.cpuPercent ?? "?")% resident_bytes=\(row.residentBytes ?? "?") automatic_slots=\(row.automaticSlots ?? "?") manual_slots=\(row.manualSlots ?? "?") request=\(row.request)")
             }
-            if timeouts.count > 30 { lines.append("Showing 30 of \(timeouts.count) timeouts.") }
+            if result.timeoutDetailsTotal > result.timeoutDetails.count {
+                lines.append("Showing \(result.timeoutDetails.count) of \(result.timeoutDetailsTotal) timeouts.")
+            }
         } else {
             lines.append("Detailed request timing and load are available for newly logged timeouts.")
         }
@@ -154,7 +271,12 @@ enum OCRLogAudit {
         guard line.count >= 12, let marker = line.range(of: " [OCR] ["),
               let end = line[marker.upperBound...].firstIndex(of: "]") else { return nil }
         let channel = String(line[marker.upperBound..<end])
-        let timestamp = "\(date) \(line.prefix(12))"
+        let time = String(line.prefix(12))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        guard let occurredAt = formatter.date(from: "\(date) \(time)") else { return nil }
+        let timestamp = "\(date) \(time)"
         var message = String(line[line.index(after: end)...]).trimmingCharacters(in: .whitespaces)
         var session: String?
         if message.hasPrefix("version=") {
@@ -163,6 +285,6 @@ enum OCRLogAudit {
             session = String(fields[1].dropFirst("session=".count))
             message = String(fields[2])
         }
-        return Event(timestamp: timestamp, channel: channel, session: session, message: message)
+        return Event(timestamp: timestamp, occurredAt: occurredAt, channel: channel, session: session, message: message)
     }
 }

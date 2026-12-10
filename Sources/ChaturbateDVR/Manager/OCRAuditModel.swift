@@ -4,8 +4,15 @@ import Combine
 @MainActor
 final class OCRAuditModel: ObservableObject {
     private static weak var activeModel: OCRAuditModel?
+    enum Phase: Equatable {
+        case idle, running, finished, cancelled
+        case failed(String)
+    }
+
     @Published private(set) var isRunning = false
-    @Published private(set) var report = "Choose a period and run the OCR audit."
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var result: OCRAuditResult?
+    @Published private(set) var lastRunAt: Date?
     private var task: Task<Void, Never>?
 
     func cancel() { task?.cancel() }
@@ -19,12 +26,12 @@ final class OCRAuditModel: ObservableObject {
     func start(days: Int, allSessions: Bool) {
         guard !isRunning else { return }
         guard ToolsWorkerGate.acquire() else {
-            report = "Another Tools operation is already running."
+            phase = .failed("Another Tools operation is already running. Wait for it to finish or cancel it.")
             return
         }
         Self.activeModel = self
         isRunning = true
-        report = "Running OCR audit..."
+        phase = .running
         task = Task {
             defer {
                 isRunning = false
@@ -42,11 +49,12 @@ final class OCRAuditModel: ObservableObject {
                     switch event.kind {
                     case .started: break
                     case .audit:
-                        guard !received, let text = event.report else {
+                        guard !received, let audit = event.auditResult else {
                             throw ToolProcessError.failed("invalid audit response")
                         }
                         received = true
-                        report = text
+                        result = audit
+                        lastRunAt = Date()
                     case .fatal:
                         throw ToolProcessError.failed(event.message ?? "unknown audit error")
                     case .result, .failure:
@@ -54,10 +62,15 @@ final class OCRAuditModel: ObservableObject {
                     }
                 }
                 guard received else { throw ToolProcessError.failed("worker exited without an audit report") }
+                phase = .finished
             } catch is CancellationError {
-                report = "OCR audit cancelled."
+                phase = .cancelled
             } catch {
-                report = "OCR audit failed: \(error.localizedDescription)"
+                if case ToolProcessError.failed(let reason) = error {
+                    phase = .failed(reason)
+                } else {
+                    phase = .failed(error.localizedDescription)
+                }
             }
         }
     }
