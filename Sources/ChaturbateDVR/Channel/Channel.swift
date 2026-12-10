@@ -1585,6 +1585,9 @@ actor Channel {
     private(set) var thumbnailPath: String?
     private(set) var liveStreamURL: String?
     private(set) var isChecking: Bool = false
+    private(set) var isPrivate: Bool = false
+    private(set) var isAway: Bool = false
+    private(set) var isHidden: Bool = false
     private(set) var isWaitingForRecordingSlot: Bool = false
     private(set) var isInvalid: Bool
     
@@ -1909,6 +1912,14 @@ actor Channel {
                 Task {
                     await self.manualRecordingSlotManager.releaseSlot(slotID: slotID)
                 }
+                case .channelAway:
+                    markChannelValid()
+                    markChannelAway()
+                    addLog("Manual status check: performer is away")
+                case .channelHidden:
+                    markChannelValid()
+                    markChannelHidden()
+                    addLog("Manual status check: channel is hidden")
                 manualRecordingSlotID = nil
             }
             isUsingTemporarySlot = false
@@ -2141,6 +2152,9 @@ actor Channel {
             isWaitingForRecordingSlot: effectiveWaitingForSlot,
             isInvalid: isInvalid,
             cloudflareBlockCount: cloudflareBlockCount,
+            isPrivate: isPrivate,
+            isAway: isAway,
+            isHidden: isHidden,
             isPersonDetected: latestPersonDetected,
             isNoPersonDetected: isNoPersonLikely,
             noPersonDurationSeconds: max(0, Int(noPersonStreakSeconds.rounded())),
@@ -2252,6 +2266,21 @@ actor Channel {
             liveStreamURL = nil
             return nil
         }
+                case .privateStream:
+                    markChannelValid()
+                    markPrivateAndClearDegradedState()
+                    detectedNonPublicState = true
+                    addLog("Background check: channel is private")
+                case .channelAway:
+                    markChannelValid()
+                    markAwayAndClearDegradedState()
+                    detectedNonPublicState = true
+                    addLog("Background check: performer is away")
+                case .channelHidden:
+                    markChannelValid()
+                    markHiddenAndClearDegradedState()
+                    detectedNonPublicState = true
+                    addLog("Background check: channel is hidden")
 
         do {
             let stream = try await withRequestSlot(priority: .normal) {
@@ -2264,7 +2293,7 @@ actor Channel {
         } catch {
             if let cbError = error as? ChaturbateError {
                 switch cbError {
-                case .channelOffline, .privateStream, .authenticationRequired:
+                case .channelOffline, .authenticationRequired:
                     playbackOfflineProbeFailures += 1
                     // Two consecutive offline/private probes are treated as a real
                     // offline transition. Keep the last known URL for a single
@@ -2306,6 +2335,33 @@ actor Channel {
 
             playbackOfflineProbeFailures = 0
             liveStreamURL = stream.hlsSource
+                case .privateStream:
+                    markChannelValid()
+                    playbackOfflineProbeFailures += 1
+                    if playbackOfflineProbeFailures >= 2 {
+                        liveStreamURL = nil
+                        markPrivateAndClearDegradedState()
+                        return nil
+                    }
+                    return liveStreamURL
+                case .channelAway:
+                    markChannelValid()
+                    playbackOfflineProbeFailures += 1
+                    if playbackOfflineProbeFailures >= 2 {
+                        liveStreamURL = nil
+                        markAwayAndClearDegradedState()
+                        return nil
+                    }
+                    return liveStreamURL
+                case .channelHidden:
+                    markChannelValid()
+                    playbackOfflineProbeFailures += 1
+                    if playbackOfflineProbeFailures >= 2 {
+                        liveStreamURL = nil
+                        markHiddenAndClearDegradedState()
+                        return nil
+                    }
+                    return liveStreamURL
             markChannelValid()
             markChannelOnlineNow()
 
@@ -2315,7 +2371,7 @@ actor Channel {
         } catch {
             if let cbError = error as? ChaturbateError {
                 switch cbError {
-                case .channelOffline, .privateStream, .authenticationRequired:
+                case .channelOffline, .authenticationRequired:
                     playbackOfflineProbeFailures += 1
 
                     // Confirm with two probes before forcing offline if we were
@@ -2356,6 +2412,24 @@ actor Channel {
         // Throttle on attempts (not only successes) to avoid retry storms.
         lastPausedPreviewTime = now
         defer { isRefreshingPausedPreview = false }
+                case .privateStream:
+                    markChannelValid()
+                    playbackOfflineProbeFailures += 1
+                    if playbackOfflineProbeFailures >= 2 || !isOnline {
+                        markPrivateAndClearDegradedState()
+                    }
+                case .channelAway:
+                    markChannelValid()
+                    playbackOfflineProbeFailures += 1
+                    if playbackOfflineProbeFailures >= 2 || !isOnline {
+                        markAwayAndClearDegradedState()
+                    }
+                case .channelHidden:
+                    markChannelValid()
+                    playbackOfflineProbeFailures += 1
+                    if playbackOfflineProbeFailures >= 2 || !isOnline {
+                        markHiddenAndClearDegradedState()
+                    }
 
         do {
             let playlist = try await client.getPlaylist(
@@ -2592,7 +2666,7 @@ actor Channel {
                 if error is ChaturbateError {
                     let cbError = error as! ChaturbateError
                     switch cbError {
-                    case .channelOffline, .privateStream:
+                    case .channelOffline, .privateStream, .channelAway, .channelHidden:
                         break
                     default:
                         recordingOfflineConfirmation.reset()
@@ -2686,6 +2760,40 @@ actor Channel {
                     addLog("Error: \(error.localizedDescription). Retrying in \(formatWaitTime(waitTime))")
                     cloudflareBlockCount = 0
                 }
+                    case .channelAway:
+                        let isActivelyRecording = currentFile != nil || activeRecordingID != nil
+                        if isActivelyRecording && !shouldForceOfflineForActiveRecordingTransientFailure() {
+                            waitTime = max(15, min(waitTime, 60))
+                            addLog("Active recording hit an away signal; backing off for \(formatWaitTime(waitTime)) before forcing a full offline transition")
+                            cloudflareBlockCount = 0
+                            break
+                        }
+                        if isManualRecordingRequest && !recordingOfflineConfirmation.shouldMarkOffline(wasOnline: isOnline) {
+                            waitTime = 5
+                            addLog("Away signal while online; confirming before ending the session")
+                            break
+                        }
+                        markChannelValid()
+                        markAwayAndClearDegradedState()
+                        addLog("Performer is away, trying again in \(formatWaitTime(waitTime))")
+                        cloudflareBlockCount = 0
+                    case .channelHidden:
+                        let isActivelyRecording = currentFile != nil || activeRecordingID != nil
+                        if isActivelyRecording && !shouldForceOfflineForActiveRecordingTransientFailure() {
+                            waitTime = max(15, min(waitTime, 60))
+                            addLog("Active recording hit a hidden-stream signal; backing off for \(formatWaitTime(waitTime)) before forcing a full offline transition")
+                            cloudflareBlockCount = 0
+                            break
+                        }
+                        if isManualRecordingRequest && !recordingOfflineConfirmation.shouldMarkOffline(wasOnline: isOnline) {
+                            waitTime = 5
+                            addLog("Hidden-stream signal while online; confirming before ending the session")
+                            break
+                        }
+                        markChannelValid()
+                        markHiddenAndClearDegradedState()
+                        addLog("Channel is hidden, trying again in \(formatWaitTime(waitTime))")
+                        cloudflareBlockCount = 0
 
                 if !config.isAutoRecordEnabled && !isManualRecordingRequest {
                     break
@@ -2766,7 +2874,7 @@ actor Channel {
                 switch cbError {
                 case .invalidChannel, .channelBanned:
                     markChannelInvalid()
-                case .channelOffline, .privateStream, .authenticationRequired:
+                case .channelOffline, .authenticationRequired:
                     markOfflineAndClearDegradedState()
                 case .cloudflareBlocked:
                     cloudflareBlockCount += 1
@@ -2778,7 +2886,8 @@ actor Channel {
             }
 
             if wasOnline && !isOnline {
-                addLog("Channel went offline during global recording pause")
+                let state = isPrivate ? "private" : (isAway ? "away" : (isHidden ? "hidden" : "offline"))
+                addLog("Channel became \(state) during global recording pause")
             }
         }
 
@@ -2800,6 +2909,15 @@ actor Channel {
             let duration = min(sleepChunk, adjustedWait - elapsed)
             try? await Task.sleep(nanoseconds: duration)
             elapsed += duration
+                case .privateStream:
+                    markChannelValid()
+                    markPrivateAndClearDegradedState()
+                case .channelAway:
+                    markChannelValid()
+                    markAwayAndClearDegradedState()
+                case .channelHidden:
+                    markChannelValid()
+                    markHiddenAndClearDegradedState()
         }
     }
     
@@ -2905,7 +3023,7 @@ actor Channel {
             } catch let cbError as ChaturbateError {
                 let isRetryableSetupError: Bool
                 switch cbError {
-                case .privateStream, .channelOffline:
+                case .privateStream, .channelAway, .channelHidden, .channelOffline:
                     isRetryableSetupError = true
                 default:
                     isRetryableSetupError = false
@@ -3003,7 +3121,7 @@ actor Channel {
                     markChannelInvalid()
                     endWaitingForSlotMonitoring()
                     addLog("Waiting for slot: \(cbError.localizedDescription) (marked invalid)")
-                case .channelOffline, .privateStream, .authenticationRequired:
+                case .channelOffline, .authenticationRequired:
                     waitingOfflineProbeFailures += 1
                     waitingTransientErrorCount = 0  // Reset transient counter on offline signals
                     if Self.shouldTreatWaitingProbeFailureAsOffline(
@@ -3055,6 +3173,39 @@ actor Channel {
                     endWaitingForSlotMonitoring()
                     markOfflineAndClearDegradedState()
                 } else {
+                case .privateStream:
+                    markChannelValid()
+                    waitingOfflineProbeFailures += 1
+                    waitingTransientErrorCount = 0
+                    if Self.shouldTreatWaitingProbeFailureAsOffline(
+                        failureCount: waitingOfflineProbeFailures,
+                        wasOnlineBeforeFailure: wasOnlineBeforeFailure
+                    ) {
+                        endWaitingForSlotMonitoring()
+                        markPrivateAndClearDegradedState()
+                    }
+                case .channelAway:
+                    markChannelValid()
+                    waitingOfflineProbeFailures += 1
+                    waitingTransientErrorCount = 0
+                    if Self.shouldTreatWaitingProbeFailureAsOffline(
+                        failureCount: waitingOfflineProbeFailures,
+                        wasOnlineBeforeFailure: wasOnlineBeforeFailure
+                    ) {
+                        endWaitingForSlotMonitoring()
+                        markAwayAndClearDegradedState()
+                    }
+                case .channelHidden:
+                    markChannelValid()
+                    waitingOfflineProbeFailures += 1
+                    waitingTransientErrorCount = 0
+                    if Self.shouldTreatWaitingProbeFailureAsOffline(
+                        failureCount: waitingOfflineProbeFailures,
+                        wasOnlineBeforeFailure: wasOnlineBeforeFailure
+                    ) {
+                        endWaitingForSlotMonitoring()
+                        markHiddenAndClearDegradedState()
+                    }
                     addLog("Waiting for slot: Unknown error (attempt #\(waitingTransientErrorCount)): \(error.localizedDescription)")
                 }
             }
@@ -3600,7 +3751,7 @@ actor Channel {
                 }
             } catch let error as ChaturbateError {
                 switch error {
-                case .privateStream, .channelOffline:
+                case .privateStream, .channelAway, .channelHidden, .channelOffline:
                     // Short private/offline reports are often failed requests; keep the file open unless it persists.
                     playlist = try await awaitReturnFromPrivateOrOffline(after: error)
                     continue
@@ -3880,6 +4031,12 @@ actor Channel {
                 liveStreamURL = stream.hlsSource
                 markChannelValid()
                 markChannelOnlineNow()
+            case .channelAway:
+                addLog("Performer went away during stall; ending session")
+                throw error
+            case .channelHidden:
+                addLog("Channel became hidden during stall; ending session")
+                throw error
                 let refreshed = try await withRequestSlot(priority: .high) {
                     try await client.getPlaylist(
                         hlsSource: stream.hlsSource,
@@ -4181,6 +4338,21 @@ actor Channel {
     private func noteFailedSegmentDownload() {
         consecutiveSegmentFailures += 1
         lastSegmentFailureAt = Date()
+    private func markPrivateAndClearDegradedState() {
+        markOfflineAndClearDegradedState()
+        isPrivate = true
+    }
+
+    private func markAwayAndClearDegradedState() {
+        markOfflineAndClearDegradedState()
+        isAway = true
+    }
+
+    private func markHiddenAndClearDegradedState() {
+        markOfflineAndClearDegradedState()
+        isHidden = true
+    }
+
         degradedRecoveryStartedAt = nil
     }
 
@@ -4964,7 +5136,7 @@ actor Channel {
     private static func isSegmentUnavailableError(_ error: Error) -> Bool {
         guard let cbError = error as? ChaturbateError else { return false }
         switch cbError {
-        case .privateStream, .channelOffline, .authenticationRequired:
+        case .privateStream, .channelAway, .channelHidden, .channelOffline, .authenticationRequired:
             return true
         default:
             return false
@@ -5722,6 +5894,9 @@ actor Channel {
                     }
                     let lower = fileName.lowercased()
                     guard lower.hasSuffix(".ts")
+        isPrivate = false
+        isAway = false
+        isHidden = false
                         || lower.hasSuffix(".mp4")
                         || lower.hasSuffix(".mkv")
                         || lower.hasSuffix(".mov")
@@ -5734,10 +5909,34 @@ actor Channel {
                     }
                 }
             }
+        isPrivate = false
+        isAway = false
+        isHidden = false
         }
 
         let sorted = candidates.sorted { lhs, rhs in
+    private func markChannelPrivate() {
+        markChannelOffline()
+        isPrivate = true
+        liveStreamURL = nil
+    }
+
+    private func markChannelAway() {
+        markChannelOffline()
+        isAway = true
+        liveStreamURL = nil
+    }
+
+    private func markChannelHidden() {
+        markChannelOffline()
+        isHidden = true
+        liveStreamURL = nil
+    }
+
             let lhsDate = (try? FileManager.default.attributesOfItem(atPath: lhs)[.modificationDate] as? Date) ?? Date.distantPast
+        isPrivate = false
+        isAway = false
+        isHidden = false
             let rhsDate = (try? FileManager.default.attributesOfItem(atPath: rhs)[.modificationDate] as? Date) ?? Date.distantPast
             return lhsDate > rhsDate
         }

@@ -56,6 +56,10 @@ actor ChaturbateClient {
         } catch ChaturbateError.privateStream {
             // Private channels can still exist and may become accessible later.
             return
+        } catch ChaturbateError.channelAway {
+            return
+        } catch ChaturbateError.channelHidden {
+            return
         }
     }
     
@@ -262,16 +266,30 @@ actor ChaturbateClient {
             return Stream(hlsSource: hlsSource)
         }
 
-        if status == "private" {
+        if ["private", "private_watching", "private_spying", "private_requesting"].contains(status) {
             throw ChaturbateError.privateStream
         }
 
-        throw ChaturbateError.channelOffline
+        if status == "away" {
+            throw ChaturbateError.channelAway
+        }
+
+        if status == "hidden" || status == "hidden_watching" {
+            throw ChaturbateError.channelHidden
+        }
+
+        if status == nil || status == "offline" || status == "public" || status == "password protected" {
+            throw ChaturbateError.channelOffline
+        }
+
+        throw ChaturbateError.parsingError("Unknown room status: \(status ?? "missing")")
     }
 
     private func shouldTryHTMLFallback(for error: ChaturbateError) -> Bool {
         switch error {
         case .privateStream,
+             .channelAway,
+             .channelHidden,
              .channelOffline,
              .parsingError:
             return true

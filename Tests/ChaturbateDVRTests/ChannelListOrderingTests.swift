@@ -92,15 +92,45 @@ final class ChannelListOrderingTests: XCTestCase {
         XCTAssertEqual(searched.map(\.username), ["alpha"])
     }
 
+    func testPrivateFilterIsDistinctFromOnlineAndOffline() {
+        let privateInfo = makeInfo(username: "private", isPrivate: true)
+
+        XCTAssertTrue(ChannelListOrdering.matchesStatusFilter(privateInfo, filter: .privateRoom))
+        XCTAssertFalse(ChannelListOrdering.matchesStatusFilter(privateInfo, filter: .online))
+        XCTAssertFalse(ChannelListOrdering.matchesStatusFilter(privateInfo, filter: .offline))
+    }
+
+    func testAwayFilterIsDistinctFromOnlineAndOffline() {
+        let awayInfo = makeInfo(username: "away", isAway: true)
+
+        XCTAssertTrue(ChannelListOrdering.matchesStatusFilter(awayInfo, filter: .away))
+        XCTAssertFalse(ChannelListOrdering.matchesStatusFilter(awayInfo, filter: .online))
+        XCTAssertFalse(ChannelListOrdering.matchesStatusFilter(awayInfo, filter: .offline))
+    }
+
+    func testHiddenFilterIsDistinctFromOnlineAndOffline() {
+        let hiddenInfo = makeInfo(username: "hidden", isHidden: true)
+
+        XCTAssertTrue(ChannelListOrdering.matchesStatusFilter(hiddenInfo, filter: .hidden))
+        XCTAssertFalse(ChannelListOrdering.matchesStatusFilter(hiddenInfo, filter: .online))
+        XCTAssertFalse(ChannelListOrdering.matchesStatusFilter(hiddenInfo, filter: .offline))
+    }
+
     private func makeInfo(
         username: String,
         isOnline: Bool = false,
+        isPrivate: Bool = false,
+        isAway: Bool = false,
+        isHidden: Bool = false,
         isActivelyRecording: Bool = false,
         onlineSinceAtUnix: Int64? = nil,
         tags: [String] = []
     ) -> ChannelInfo {
         ChannelInfo(
             isOnline: isOnline,
+            isPrivate: isPrivate,
+            isAway: isAway,
+            isHidden: isHidden,
             isAutoRecordEnabled: true,
             isRecordingSessionBlocked: false,
             isPausedBySessionLimit: false,

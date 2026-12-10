@@ -7,6 +7,8 @@ private final class RoomStatusServer: @unchecked Sendable {
     private let listener: NWListener
     private let lock = NSLock()
     private var online = false
+    private var roomStatus = "offline"
+    private var httpStatus = 200
     private var banned = false
 
     init() throws {
@@ -38,15 +40,21 @@ private final class RoomStatusServer: @unchecked Sendable {
                     }
                     self.lock.lock()
                     let online = self.online
+                    let roomStatus = self.roomStatus
+                    let httpStatus = self.httpStatus
                     let banned = self.banned
                     self.lock.unlock()
-                    let dossier = online
-                        ? #"\u007b\u0022hls_source\u0022:\u0022http://127.0.0.1/live.m3u8\u0022\u007d"#
-                        : #"\u007b\u0022room_status\u0022:\u0022offline\u0022\u007d"#
+                    let dossier: String
+                    if online {
+                        dossier = #"\u007b\u0022hls_source\u0022:\u0022http://127.0.0.1/live.m3u8\u0022\u007d"#
+                    } else {
+                        dossier = #"\u007b\u0022room_status\u0022:\u0022"# + roomStatus + #"\u0022,\u0022hls_source\u0022:\u0022\u0022\u007d"#
+                    }
                     let body = banned
                         ? #"{"denied_message":"Access denied. This room has been banned."}"#
                         : #"window.initialRoomDossier = ""# + dossier + #"";"#
-                    let response = "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                    let statusText = httpStatus == 403 ? "Forbidden" : "OK"
+                    let response = "HTTP/1.1 \(httpStatus) \(statusText)\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
                     connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
                         connection.cancel()
                     })
@@ -59,6 +67,34 @@ private final class RoomStatusServer: @unchecked Sendable {
     func setOnline(_ value: Bool = true) {
         lock.lock()
         online = value
+        roomStatus = value ? "public" : "offline"
+        lock.unlock()
+    }
+
+    func setPrivate(_ value: Bool = true) {
+        lock.lock()
+        online = false
+        roomStatus = value ? "private" : "offline"
+        lock.unlock()
+    }
+
+    func setAway(_ value: Bool = true) {
+        lock.lock()
+        online = false
+        roomStatus = value ? "away" : "offline"
+        lock.unlock()
+    }
+
+    func setRoomStatus(_ value: String) {
+        lock.lock()
+        online = false
+        roomStatus = value
+        lock.unlock()
+    }
+
+    func setHTTPStatus(_ value: Int) {
+        lock.lock()
+        httpStatus = value
         lock.unlock()
     }
 
@@ -74,6 +110,153 @@ private final class RoomStatusServer: @unchecked Sendable {
 }
 
 final class RecordingOfflineTests: XCTestCase {
+    func testAllNonPublicRoomStatusesAreClassified() async throws {
+        let privateStatuses = ["private", "private_watching", "private_spying", "private_requesting"]
+        for status in privateStatuses {
+            try await assertRoomStatus(status, classifiedAs: ChaturbateError.privateStream)
+        }
+
+        try await assertRoomStatus("away", classifiedAs: ChaturbateError.channelAway)
+        try await assertRoomStatus("hidden", classifiedAs: ChaturbateError.channelHidden)
+        try await assertRoomStatus("hidden_watching", classifiedAs: ChaturbateError.channelHidden)
+        try await assertRoomStatus("offline", classifiedAs: ChaturbateError.channelOffline)
+        try await assertRoomStatus("password protected", classifiedAs: ChaturbateError.channelOffline)
+    }
+
+    func testRoomPage403IsClassifiedAsOffline() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setRoomStatus("private")
+        server.setHTTPStatus(403)
+
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:\(port)/"
+        let client = ChaturbateClient(config: config)
+
+        do {
+            _ = try await client.getStream(username: "password-room")
+            XCTFail("Expected a forbidden room page to be unavailable")
+        } catch ChaturbateError.channelOffline {
+            // Expected.
+        } catch {
+            XCTFail("Expected channelOffline, got \(error)")
+        }
+    }
+
+    func testPrivateRoomIsKeptDistinctFromOffline() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setPrivate()
+
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:\(port)/"
+        let client = ChaturbateClient(config: config)
+
+        do {
+            _ = try await client.getStream(username: "wasianbby")
+            XCTFail("Expected a private stream error")
+        } catch ChaturbateError.privateStream {
+            // Expected.
+        } catch {
+            XCTFail("Expected privateStream, got \(error)")
+        }
+
+        let channel = Channel(
+            config: ChannelConfig(isAutoRecordEnabled: false, username: "wasianbby"),
+            appConfig: config,
+            requestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingRequestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingCoordinator: RecordingCoordinator(maxConcurrent: 1),
+            manualRecordingSlotManager: ManualRecordingSlotManager(),
+            recordingLedger: RecordingLedger(
+                appFolder: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+        )
+
+        await channel.refreshChannelStatus()
+        let becamePrivate = await waitForChannel(channel) { $0.isPrivate }
+        let info = await channel.getInfo()
+        XCTAssertTrue(becamePrivate)
+        XCTAssertFalse(info.isOnline)
+        XCTAssertFalse(info.isInvalid)
+        XCTAssertNil(info.liveStreamURL)
+        await channel.shutdownForTermination()
+    }
+
+    func testAwayRoomIsKeptDistinctFromOffline() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setAway()
+
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:\(port)/"
+        let client = ChaturbateClient(config: config)
+
+        do {
+            _ = try await client.getStream(username: "wasianbby")
+            XCTFail("Expected an away error")
+        } catch ChaturbateError.channelAway {
+            // Expected.
+        } catch {
+            XCTFail("Expected channelAway, got \(error)")
+        }
+
+        let channel = Channel(
+            config: ChannelConfig(isAutoRecordEnabled: false, username: "wasianbby"),
+            appConfig: config,
+            requestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingRequestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingCoordinator: RecordingCoordinator(maxConcurrent: 1),
+            manualRecordingSlotManager: ManualRecordingSlotManager(),
+            recordingLedger: RecordingLedger(
+                appFolder: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+        )
+
+        await channel.refreshChannelStatus()
+        let becameAway = await waitForChannel(channel) { $0.isAway }
+        let info = await channel.getInfo()
+        XCTAssertTrue(becameAway)
+        XCTAssertFalse(info.isOnline)
+        XCTAssertFalse(info.isPrivate)
+        XCTAssertFalse(info.isInvalid)
+        await channel.shutdownForTermination()
+    }
+
+    func testHiddenRoomIsKeptDistinctFromOffline() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setRoomStatus("hidden")
+
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:\(port)/"
+        let channel = Channel(
+            config: ChannelConfig(isAutoRecordEnabled: false, username: "hidden"),
+            appConfig: config,
+            requestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingRequestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingCoordinator: RecordingCoordinator(maxConcurrent: 1),
+            manualRecordingSlotManager: ManualRecordingSlotManager(),
+            recordingLedger: RecordingLedger(
+                appFolder: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+        )
+
+        await channel.refreshChannelStatus()
+        let becameHidden = await waitForChannel(channel) { $0.isHidden }
+        let info = await channel.getInfo()
+        XCTAssertTrue(becameHidden)
+        XCTAssertFalse(info.isOnline)
+        XCTAssertFalse(info.isPrivate)
+        XCTAssertFalse(info.isAway)
+        XCTAssertFalse(info.isInvalid)
+        await channel.shutdownForTermination()
+    }
+
     func testBannedRoomIsClassifiedAsChannelBanned() async throws {
         let server = try RoomStatusServer()
         let port = try await server.start()
@@ -216,6 +399,24 @@ final class RecordingOfflineTests: XCTestCase {
         let recovered = await channel.getInfo()
         XCTAssertTrue(recovered.isOnline)
         await channel.shutdownForTermination()
+    }
+
+    private func assertRoomStatus(_ status: String, classifiedAs expected: ChaturbateError) async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setRoomStatus(status)
+
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:\(port)/"
+        let client = ChaturbateClient(config: config)
+
+        do {
+            _ = try await client.getStream(username: "status-test")
+            XCTFail("Expected room status \(status) to fail stream resolution")
+        } catch let error as ChaturbateError {
+            XCTAssertEqual(error.localizedDescription, expected.localizedDescription, "Status: \(status)")
+        }
     }
 
     private func waitForChannel(_ channel: Channel, attempts: Int = 100, predicate: (ChannelInfo) -> Bool) async -> Bool {

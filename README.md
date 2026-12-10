@@ -145,6 +145,9 @@ The script writes a TSV report plus list files for:
 - `no_audio`
 
 ### Batch Repair Timeline-Corrupted Files
+- A channel broadcasting in a private show is shown as `Private (Online)` and is not recordable until a public stream becomes available
+- A channel whose performer is temporarily away is shown as `Away (Online)` and continues to be checked for a public stream
+- A channel using hidden-camera mode is shown as `Hidden (Online)` and continues to be checked for a public stream
 
 After running the retime audit, batch-repair all required candidates:
 

@@ -128,6 +128,9 @@ body{scroll-padding-top:160px}
       <button class="filter-btn active" data-filter="status" data-value="">All</button>
       <button class="filter-btn" data-filter="status" data-value="recording">Recording</button>
       <button class="filter-btn" data-filter="status" data-value="online">Online</button>
+      <button class="filter-btn" data-filter="status" data-value="private">Private</button>
+      <button class="filter-btn" data-filter="status" data-value="away">Away</button>
+      <button class="filter-btn" data-filter="status" data-value="hidden">Hidden</button>
       <button class="filter-btn" data-filter="status" data-value="offline">Offline</button>
     </div>
   </div>
@@ -194,6 +197,9 @@ function badge(ch) {
     return {cls:'b-rec',label:'Recording'};
   }
   if (ch.isWaiting)                return {cls:'b-wait',label:'Waiting'};
+  if (ch.isPrivate)                return {cls:'b-manu',label:'Private (Online)'};
+  if (ch.isAway)                   return {cls:'b-wait',label:'Away (Online)'};
+  if (ch.isHidden)                 return {cls:'b-manu',label:'Hidden (Online)'};
   if (ch.isOnline && !ch.isAutoRecordEnabled)  return {cls:'b-on',  label:'Online (Auto Off)'};
   if (ch.isOnline && ch.isAutoRecordEnabled)  return {cls:'b-on',  label:'Online'};
   if (!ch.isOnline && !ch.isAutoRecordEnabled)return {cls:'b-off', label:'Offline (Auto Off)'};
@@ -204,7 +210,10 @@ function matchesFilter(ch) {
   if (statusFilter) {
     if (statusFilter === 'recording' && !ch.isRecording) return false;
     if (statusFilter === 'online' && !ch.isOnline) return false;
-    if (statusFilter === 'offline' && ch.isOnline) return false;
+    if (statusFilter === 'private' && !ch.isPrivate) return false;
+    if (statusFilter === 'away' && !ch.isAway) return false;
+    if (statusFilter === 'hidden' && !ch.isHidden) return false;
+    if (statusFilter === 'offline' && (ch.isOnline || ch.isPrivate || ch.isAway || ch.isHidden)) return false;
   }
   const search = searchBox.value.toLowerCase();
   if (search && !ch.username.toLowerCase().includes(search)) return false;
@@ -218,7 +227,7 @@ function cardDynHTML(ch) {
   const meta = [];
   if ((ch.isRecording || ch.isWaiting || ch.isManualRecording) && ch.duration && ch.duration !== '0:00')
     meta.push('🕐 ' + esc(ch.duration) + (ch.filesize ? ' · ' + esc(ch.filesize) : ''));
-  if (ch.lastOnlineAt && !ch.isOnline)
+  if (ch.lastOnlineAt && !ch.isOnline && !ch.isPrivate)
     meta.push('Last: ' + esc(ch.lastOnlineAt));
   const metaHTML = meta.length ? '<div class="meta">' + meta.join('<br>') + '</div>' : '';
   

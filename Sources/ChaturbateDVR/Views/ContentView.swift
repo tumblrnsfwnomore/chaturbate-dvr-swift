@@ -28,6 +28,9 @@ enum ChannelStatusFilter: String, CaseIterable, Identifiable {
     case online = "Online"
     case recording = "Recording"
     case paused = "Paused"
+    case privateRoom = "Private"
+    case away = "Away"
+    case hidden = "Hidden"
     case autoRecordEnabled = "Auto Record"
     case limitReached = "Limit Reached"
     case offline = "Offline"
@@ -146,6 +149,12 @@ enum ChannelListOrdering {
             return info.isOnline && !info.isInvalid
         case .recording:
             return info.isActivelyRecording && !info.isInvalid
+        case .privateRoom:
+            return info.isPrivate && !info.isInvalid
+        case .away:
+            return info.isAway && !info.isInvalid
+        case .hidden:
+            return info.isHidden && !info.isInvalid
         case .paused:
             return info.isOnline && !info.isAutoRecordEnabled && !info.isPausedBySessionLimit && !info.isInvalid
         case .autoRecordEnabled:
@@ -153,7 +162,7 @@ enum ChannelListOrdering {
         case .limitReached:
             return info.isPausedBySessionLimit && !info.isInvalid
         case .offline:
-            return !info.isOnline && !info.isPausedBySessionLimit && !info.isInvalid
+            return !info.isOnline && !info.isPrivate && !info.isAway && !info.isHidden && !info.isPausedBySessionLimit && !info.isInvalid
         case .invalid:
             return info.isInvalid
         }
@@ -780,6 +789,9 @@ struct AllChannelsGridView: View {
     @Binding var sortOption: ChannelSortOption
     let lastRecordedAtByUsername: [String: Int64]
     var onOpenChannel: (() -> Void)? = nil
+        let privateRoom: Int
+        let away: Int
+        let hidden: Int
 
     private let gridColumns = [GridItem(.adaptive(minimum: 260), spacing: 14)]
 
@@ -879,6 +891,15 @@ struct AllChannelsGridView: View {
                             }
                             countChip("Invalid", count: statusCounts.invalid, tint: .red) {
                                 statusFilter = .invalid
+                            }
+                            countChip("Private", count: statusCounts.privateRoom, tint: .purple) {
+                                statusFilter = .privateRoom
+                            }
+                            countChip("Away", count: statusCounts.away, tint: .orange) {
+                                statusFilter = .away
+                            }
+                            countChip("Hidden", count: statusCounts.hidden, tint: .indigo) {
+                                statusFilter = .hidden
                             }
                             countChip("Showing", count: filteredChannelInfos.count, tint: .blue) {
                                 statusFilter = .all
@@ -1012,6 +1033,9 @@ struct AllChannelsGridView: View {
         Set(channelInfos.flatMap { $0.bioMetadata?.tags ?? [] }).sorted()
     }
 
+            privateRoom: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .privateRoom) }.count,
+            away: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .away) }.count,
+            hidden: channelInfos.filter { ChannelListOrdering.matchesStatusFilter($0, filter: .hidden) }.count,
     private func countChip(_ title: String, count: Int, tint: Color, action: (() -> Void)? = nil) -> some View {
         HStack(spacing: 6) {
             Text(title)
@@ -3871,6 +3895,9 @@ struct WrappingStatusBadgesView: View {
                 statusBadge("Recording", count: recordingCount, tint: .green) {
                     statusFilter = .recording
                 }
+    let privateCount: Int
+    let awayCount: Int
+    let hiddenCount: Int
                 statusBadge("Paused", count: pausedCount, tint: .orange) {
                     statusFilter = .paused
                 }
@@ -3885,6 +3912,15 @@ struct WrappingStatusBadgesView: View {
                 }
                 statusBadge("Showing", count: filteredCount, tint: .blue) {
                     statusFilter = .all
+                }
+                statusBadge("Private", count: privateCount, tint: .purple) {
+                    statusFilter = .privateRoom
+                }
+                statusBadge("Away", count: awayCount, tint: .orange) {
+                    statusFilter = .away
+                }
+                statusBadge("Hidden", count: hiddenCount, tint: .indigo) {
+                    statusFilter = .hidden
                 }
                 Spacer(minLength: 0)
             }
@@ -3976,7 +4012,10 @@ struct ChannelPreviewCard: View {
     private var isRecording: Bool { info.isActivelyRecording }
     private var isManualRecording: Bool { info.isManualRecording }
     private var isPausedOnline: Bool { info.isOnline && !info.isAutoRecordEnabled && !info.isActivelyRecording }
-    private var isOffline: Bool { !info.isOnline }
+    private var isPrivate: Bool { info.isPrivate }
+    private var isAway: Bool { info.isAway }
+    private var isHidden: Bool { info.isHidden }
+    private var isOffline: Bool { !info.isOnline && !info.isPrivate && !info.isAway && !info.isHidden }
     private var isInvalid: Bool { info.isInvalid }
     private var isDegraded: Bool { info.consecutiveSegmentFailures > 0 }
     private var hasTimelineMismatchAlert: Bool { info.timelineMismatchCount > 0 }
@@ -4018,13 +4057,19 @@ struct ChannelPreviewCard: View {
                                 .foregroundColor(.secondary)
                             Text("Generating preview...")
                                 .font(.caption)
+                                } else if isPrivate {
+                                    Color.purple.opacity(0.12)
+                                } else if isAway {
+                                    Color.orange.opacity(0.12)
+                                } else if isHidden {
+                                    Color.indigo.opacity(0.12)
                                 .foregroundColor(.secondary)
                         }
                     }
                 } else {
                     ZStack {
                         Rectangle().fill(Color(NSColor.controlBackgroundColor).opacity(0.3))
-                        Image(systemName: isInvalid ? "exclamationmark.triangle" : "video.slash")
+                        Image(systemName: isInvalid ? "exclamationmark.triangle" : (isPrivate ? "lock.fill" : (isAway ? "moon.zzz.fill" : (isHidden ? "eye.slash.fill" : "video.slash"))))
                             .font(.title2)
                             .foregroundColor(isInvalid ? .red : .secondary)
                     }
@@ -4093,7 +4138,7 @@ struct ChannelPreviewCard: View {
             HStack(spacing: 8) {
                 ZStack {
                     Circle()
-                        .fill(info.isInvalid ? Color.red : (isManualRecording ? Color.green : (info.isOnline ? (info.isAutoRecordEnabled ? Color.green : Color.orange) : Color.gray)))
+                        .fill(info.isInvalid ? Color.red : (isPrivate ? Color.purple : (isAway ? Color.orange : (isHidden ? Color.indigo : (isManualRecording ? Color.green : (info.isOnline ? (info.isAutoRecordEnabled ? Color.green : Color.orange) : Color.gray))))))
                         .frame(width: 10, height: 10)
                     
                     if info.isChecking {
@@ -4103,6 +4148,36 @@ struct ChannelPreviewCard: View {
                     }
                 }
                 .frame(width: 10, height: 10)
+                    } else if isPrivate {
+                        Text("Private")
+                            .font(.caption2)
+                            .fontWeight(.semibold)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.purple.opacity(0.9))
+                            .foregroundColor(.white)
+                            .clipShape(Capsule())
+                            .padding(8)
+                    } else if isAway {
+                        Text("Away")
+                            .font(.caption2)
+                            .fontWeight(.semibold)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.9))
+                            .foregroundColor(.white)
+                            .clipShape(Capsule())
+                            .padding(8)
+                    } else if isHidden {
+                        Text("Hidden")
+                            .font(.caption2)
+                            .fontWeight(.semibold)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.indigo.opacity(0.9))
+                            .foregroundColor(.white)
+                            .clipShape(Capsule())
+                            .padding(8)
                 
                 Text(info.username)
                     .font(.headline)
@@ -4129,7 +4204,13 @@ struct ChannelPreviewCard: View {
                             Text(
                                 info.isInvalid
                                     ? "Invalid (404)"
-                                    : (isManualRecording
+                                    : (isPrivate
+                                        ? "Private (Online)"
+                                        : (isAway
+                                            ? "Away (Online)"
+                                            : (isHidden
+                                                ? "Hidden (Online)"
+                                        : (isManualRecording
                                         ? "Manual Recording"
                                         : (!info.isAutoRecordEnabled
                                             ? (info.isOnline ? "Paused (Online)" : "Paused")
@@ -8407,11 +8488,17 @@ struct BioMetadataView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Bio Metadata")
+        if info.isPrivate { return "Private (Online)" }
+        if info.isAway { return "Away (Online)" }
+        if info.isHidden { return "Hidden (Online)" }
                 .font(.headline)
                 .fontWeight(.semibold)
             
             if let bioMetadata = localBioMetadata ?? info.bioMetadata {
                 LazyVGrid(columns: [
+        if info.isPrivate { return .purple }
+        if info.isAway { return .orange }
+        if info.isHidden { return .indigo }
                     GridItem(.flexible()),
                     GridItem(.flexible())
                 ], spacing: 4) {

@@ -97,7 +97,10 @@ actor HTTPClient {
             if Self.isMediaURL(httpResponse.url) {
                 throw ChaturbateError.channelOffline
             }
-            throw ChaturbateError.privateStream
+            // Active private and hidden rooms return a room dossier with their
+            // explicit room_status. A bare room-page 403 is not evidence of an
+            // active private show.
+            throw ChaturbateError.channelOffline
         }
         
         if bodyString.contains("<title>Just a moment...</title>") {
@@ -114,10 +117,11 @@ actor HTTPClient {
     private func classifyRoomLogin(body: String) -> ChaturbateError {
         let lowerBody = body.lowercased()
 
-        // Password-gated rooms should stay in private/offline classification.
+        // Password-gated rooms are offline for recording purposes, not active
+        // private shows with a currently broadcasting performer.
         if lowerBody.contains("this room requires a password")
             || (lowerBody.contains("password:") && lowerBody.contains("login to room")) {
-            return .privateStream
+            return .channelOffline
         }
 
         // Generic login prompts indicate missing/expired session auth.
@@ -125,8 +129,9 @@ actor HTTPClient {
             return .authenticationRequired
         }
 
-        // Fail closed to privateStream to avoid false auth-expired spam.
-        return .privateStream
+        // A /roomlogin/ destination without a recognized account sign-in form
+        // is room access gated and not a public stream.
+        return .channelOffline
     }
 
     private func buildRequest(url: URL) async -> URLRequest {

@@ -185,6 +185,9 @@ final class WebServer {
         struct Row: Encodable {
             let username: String
             let isOnline: Bool
+            let isPrivate: Bool
+            let isAway: Bool
+            let isHidden: Bool
             let isAutoRecordEnabled: Bool
             let isRecording: Bool
             let isActivelyRecording: Bool
@@ -206,6 +209,9 @@ final class WebServer {
             Row(
                 username: i.username,
                 isOnline: i.isOnline,
+                isPrivate: i.isPrivate,
+                isAway: i.isAway,
+                isHidden: i.isHidden,
                 isAutoRecordEnabled: i.isAutoRecordEnabled,
                 isRecording: (i.isOnline && i.isAutoRecordEnabled && !i.isWaitingForRecordingSlot) && recordingEnabled,
                 isActivelyRecording: i.isActivelyRecording && recordingEnabled,

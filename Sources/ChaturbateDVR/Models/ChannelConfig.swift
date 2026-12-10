@@ -191,6 +191,9 @@ struct ChannelInfo: Identifiable {
     var recordings: [String]
     var recordingsDirectory: String
     var maxDuration: String
+    var isPrivate: Bool
+    var isAway: Bool
+    var isHidden: Bool
     var maxFilesize: String
     var createdAt: Int64
     var logs: [String]

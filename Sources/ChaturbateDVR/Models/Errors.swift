@@ -8,6 +8,8 @@ enum ChaturbateError: LocalizedError {
     case cloudflareBlocked
     case ageVerification
     case privateStream
+    case channelAway
+    case channelHidden
     case paused
     case networkError(String)
     case parsingError(String)
@@ -28,7 +30,11 @@ enum ChaturbateError: LocalizedError {
         case .ageVerification:
             return "Age verification required"
         case .privateStream:
-            return "Private stream - authentication required"
+            return "Channel is private"
+        case .channelAway:
+            return "Performer is away"
+        case .channelHidden:
+            return "Channel is hidden"
         case .paused:
             return "Channel is paused"
         case .networkError(let message):
