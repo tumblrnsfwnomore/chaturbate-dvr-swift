@@ -15,6 +15,7 @@ struct SettingsView: View {
     @State private var webServerPortString: String = ""
     @State private var sleepTimerLabel: String = ""
     @State private var showingLoginSheet = false
+    @State private var breakOCRKeywordsText: String = ""
     
     var body: some View {
         VStack(spacing: 0) {
@@ -288,6 +289,123 @@ struct SettingsView: View {
 
                             Divider()
 
+                            VStack(alignment: .leading, spacing: 8) {
+                                Toggle(isOn: Binding(
+                                    get: { manager.appConfig.breakScreenOCREnabled },
+                                    set: { enabled in
+                                        manager.appConfig.breakScreenOCREnabled = enabled
+                                        manager.saveAppConfig()
+                                    }
+                                )) {
+                                    Text("Detect break/end text in stream")
+                                        .font(.subheadline)
+                                        .fontWeight(.medium)
+                                }
+                                .toggleStyle(.switch)
+
+                                Text("Uses a single app-wide OCR slot so it cannot add competing Vision work or crowd out person detection.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+
+                                HStack {
+                                    Text("OCR frame interval")
+                                    Spacer()
+                                    Stepper(value: Binding(
+                                        get: { manager.appConfig.breakScreenOCRIntervalSeconds },
+                                        set: {
+                                            manager.appConfig.breakScreenOCRIntervalSeconds = max(5, min(300, $0))
+                                            manager.saveAppConfig()
+                                        }
+                                    ), in: 5...300) {
+                                        Text("\(manager.appConfig.breakScreenOCRIntervalSeconds) sec")
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .disabled(!manager.appConfig.breakScreenOCREnabled)
+
+                                HStack {
+                                    Text("OCR timeout")
+                                    Spacer()
+                                    Stepper(value: Binding(
+                                        get: { manager.appConfig.breakScreenOCRTimeoutSeconds },
+                                        set: {
+                                            manager.appConfig.breakScreenOCRTimeoutSeconds = max(1, min(15, $0))
+                                            manager.saveAppConfig()
+                                        }
+                                    ), in: 1...15) {
+                                        Text("\(manager.appConfig.breakScreenOCRTimeoutSeconds) sec")
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .disabled(!manager.appConfig.breakScreenOCREnabled)
+
+                                HStack {
+                                    Text("Matching samples required")
+                                    Spacer()
+                                    Stepper(value: Binding(
+                                        get: { manager.appConfig.breakScreenOCRRequiredMatches },
+                                        set: {
+                                            manager.appConfig.breakScreenOCRRequiredMatches = max(1, min(10, $0))
+                                            manager.saveAppConfig()
+                                        }
+                                    ), in: 1...10) {
+                                        Text("\(manager.appConfig.breakScreenOCRRequiredMatches)")
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .disabled(!manager.appConfig.breakScreenOCREnabled)
+
+                                HStack {
+                                    Text("Pause after failures")
+                                    Spacer()
+                                    Stepper(value: Binding(
+                                        get: { manager.appConfig.breakScreenOCRCircuitFailures },
+                                        set: {
+                                            manager.appConfig.breakScreenOCRCircuitFailures = max(1, min(20, $0))
+                                            manager.saveAppConfig()
+                                        }
+                                    ), in: 1...20) {
+                                        Text("\(manager.appConfig.breakScreenOCRCircuitFailures)")
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .disabled(!manager.appConfig.breakScreenOCREnabled)
+
+                                HStack {
+                                    Text("Failure cooldown")
+                                    Spacer()
+                                    Stepper(value: Binding(
+                                        get: { manager.appConfig.breakScreenOCRCircuitCooldownMinutes },
+                                        set: {
+                                            manager.appConfig.breakScreenOCRCircuitCooldownMinutes = max(1, min(180, $0))
+                                            manager.saveAppConfig()
+                                        }
+                                    ), in: 1...180) {
+                                        Text("\(manager.appConfig.breakScreenOCRCircuitCooldownMinutes) min")
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .disabled(!manager.appConfig.breakScreenOCREnabled)
+
+                                Text("Custom OCR Keywords")
+                                    .font(.subheadline)
+                                    .fontWeight(.medium)
+                                TextEditor(text: $breakOCRKeywordsText)
+                                    .font(.caption)
+                                    .frame(minHeight: 58, maxHeight: 58)
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
+                                    .disabled(!manager.appConfig.breakScreenOCREnabled)
+                                    .onChange(of: breakOCRKeywordsText) { _, text in
+                                        manager.appConfig.breakScreenOCRKeywords = parseBreakOCRKeywords(text)
+                                        manager.saveAppConfig()
+                                    }
+                                Text("One phrase per line. Matching is case-insensitive.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            Divider()
+
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("Authentication")
                                     .font(.subheadline)
@@ -546,6 +664,7 @@ struct SettingsView: View {
         .onAppear {
             outputDirectory = manager.appConfig.outputDirectory
             webServerPortString = String(manager.appConfig.webServerPort)
+            breakOCRKeywordsText = manager.appConfig.breakScreenOCRKeywords.joined(separator: "\n")
             updateSleepTimerLabel()
             startDiagnosticsRefresh()
         }
@@ -630,6 +749,18 @@ struct SettingsView: View {
         Task { @MainActor in
             _ = await manager.getAllChannelInfo()
         }
+    }
+
+    private func parseBreakOCRKeywords(_ text: String) -> [String] {
+        text
+            .split(whereSeparator: { $0.isNewline || $0 == "," })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .reduce(into: [String]()) { result, keyword in
+                if !result.contains(where: { $0.caseInsensitiveCompare(keyword) == .orderedSame }) {
+                    result.append(keyword)
+                }
+            }
     }
 
     private func refreshAllBioMetadataFromSettings() {

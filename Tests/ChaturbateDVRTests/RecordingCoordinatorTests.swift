@@ -181,6 +181,54 @@ final class RecordingCoordinatorTests: XCTestCase {
         XCTAssertFalse(migrated.breakScreenOCRKeywords.isEmpty)
     }
 
+    func testBreakScreenMessageDetection() {
+        XCTAssertTrue(Channel.containsBreakScreenMessage("SHOW IS OVER - SEE YOU TOMORROW"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("Taking a break"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("BRB"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("We are back soon"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("Livestream Ending"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("THANKS FOR WATCHING"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("I WILL BE RIGHT BACK"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("tokens | stream is over"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("AFK for a bit", additionalKeywords: ["AFK for a bit"]))
+        XCTAssertFalse(Channel.containsBreakScreenMessage("Interactive live show"))
+    }
+
+    func testBreakScreenTemplateRoundTripsAndLegacyConfigHasNone() throws {
+        let legacy = try JSONDecoder().decode(
+            ChannelConfig.self,
+            from: Data(#"{"username":"hanna_vic","framerate":30,"resolution":1080,"pattern":"x","maxDuration":0,"maxFilesize":0,"createdAt":1}"#.utf8)
+        )
+        XCTAssertNil(legacy.breakScreenTemplate)
+
+        var config = ChannelConfig(username: "hanna_vic")
+        config.breakScreenTemplate = BreakScreenTemplate(
+            signature: [0, 64, 128, 255],
+            source: .manual,
+            capturedAt: 123
+        )
+        let decoded = try JSONDecoder().decode(
+            ChannelConfig.self,
+            from: JSONEncoder().encode(config)
+        )
+        XCTAssertEqual(decoded.breakScreenTemplate, config.breakScreenTemplate)
+    }
+
+    func testBreakScreenDifferenceToleratesSmallChangesButRejectsDifferentFrames() {
+        let reference = [UInt8](repeating: 128, count: 1_296)
+        let shifted = reference.enumerated().map { UInt8(128 + ($0.offset % 2) * 4) }
+        let different = [UInt8](repeating: 10, count: reference.count)
+
+        XCTAssertLessThan(Channel.breakScreenDifference(reference, shifted), 0.065)
+        XCTAssertGreaterThan(Channel.breakScreenDifference(reference, different), 0.065)
+        XCTAssertEqual(Channel.breakScreenDifference(reference, Array(reference.dropLast())), 1)
+    }
+
+    func testKnownBreakScreenPreflightOnlyGatesAutomaticRecordings() {
+        XCTAssertTrue(Channel.shouldCheckKnownBreakScreenBeforeRecording(isManual: false))
+        XCTAssertFalse(Channel.shouldCheckKnownBreakScreenBeforeRecording(isManual: true))
+    }
+
     func testPausedStatusWaitOnlyWakesWhenRecordingIsReenabled() {
         XCTAssertTrue(
             Channel.shouldWakePausedStatusCheck(

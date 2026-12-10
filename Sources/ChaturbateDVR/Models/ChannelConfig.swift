@@ -28,6 +28,17 @@ struct BioMetadata: Codable, Equatable {
     }
 }
 
+enum BreakScreenTemplateSource: String, Codable {
+    case manual
+    case ocr
+}
+
+struct BreakScreenTemplate: Codable, Equatable {
+    let signature: [UInt8]
+    let source: BreakScreenTemplateSource
+    let capturedAt: Int64
+}
+
 struct ChannelConfig: Codable, Identifiable {
     var id: String { username }
     var isAutoRecordEnabled: Bool
@@ -46,6 +57,7 @@ struct ChannelConfig: Codable, Identifiable {
     var isInvalid: Bool
     var bioMetadata: BioMetadata?
     var aliases: [String] // former or alternate usernames that redirect to this channel
+    var breakScreenTemplate: BreakScreenTemplate?
     
     init(
         isAutoRecordEnabled: Bool = true,
@@ -63,7 +75,8 @@ struct ChannelConfig: Codable, Identifiable {
         recordingHistory: [String] = [],
         isInvalid: Bool = false,
         bioMetadata: BioMetadata? = nil,
-        aliases: [String] = []
+        aliases: [String] = [],
+        breakScreenTemplate: BreakScreenTemplate? = nil
     ) {
         self.isAutoRecordEnabled = isAutoRecordEnabled
         self.username = Self.sanitizeUsername(username)
@@ -81,6 +94,7 @@ struct ChannelConfig: Codable, Identifiable {
         self.isInvalid = isInvalid
         self.bioMetadata = bioMetadata
         self.aliases = Self.normalizeAliases(aliases, excluding: self.username)
+        self.breakScreenTemplate = breakScreenTemplate
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -101,6 +115,7 @@ struct ChannelConfig: Codable, Identifiable {
         case isInvalid
         case bioMetadata
         case aliases
+        case breakScreenTemplate
     }
 
     init(from decoder: Decoder) throws {
@@ -130,6 +145,7 @@ struct ChannelConfig: Codable, Identifiable {
         isInvalid = try container.decodeIfPresent(Bool.self, forKey: .isInvalid) ?? false
         bioMetadata = try container.decodeIfPresent(BioMetadata.self, forKey: .bioMetadata)
         aliases = Self.normalizeAliases(try container.decodeIfPresent([String].self, forKey: .aliases) ?? [], excluding: username)
+        breakScreenTemplate = try container.decodeIfPresent(BreakScreenTemplate.self, forKey: .breakScreenTemplate)
     }
     
     func encode(to encoder: Encoder) throws {
@@ -150,6 +166,7 @@ struct ChannelConfig: Codable, Identifiable {
         try container.encode(isInvalid, forKey: .isInvalid)
         try container.encodeIfPresent(bioMetadata, forKey: .bioMetadata)
         try container.encode(aliases, forKey: .aliases)
+        try container.encodeIfPresent(breakScreenTemplate, forKey: .breakScreenTemplate)
     }
     
     private static func sanitizeUsername(_ username: String) -> String {
@@ -174,6 +191,9 @@ struct ChannelConfig: Codable, Identifiable {
 struct ChannelInfo: Identifiable {
     var id: String { username }
     var isOnline: Bool
+    var isPrivate: Bool
+    var isAway: Bool
+    var isHidden: Bool
     var isAutoRecordEnabled: Bool
     var isRecordingSessionBlocked: Bool
     var isPausedBySessionLimit: Bool
@@ -191,9 +211,6 @@ struct ChannelInfo: Identifiable {
     var recordings: [String]
     var recordingsDirectory: String
     var maxDuration: String
-    var isPrivate: Bool
-    var isAway: Bool
-    var isHidden: Bool
     var maxFilesize: String
     var createdAt: Int64
     var logs: [String]
@@ -318,7 +335,7 @@ struct AppConfig: Codable {
     var breakStaticThresholdMinutes: Int = 10
     var breakNoPersonNoMotionThresholdMinutes: Int = 3
     var breakAnalysisIntervalSeconds: Int = 10
-    // Retained for compatibility with saved configurations; OCR is no longer run.
+    // OCR requests are optional, rate-limited, and isolated from person detection.
     var breakScreenOCREnabled: Bool = true
     var breakScreenOCRIntervalSeconds: Int = 30
     var breakScreenOCRTimeoutSeconds: Int = 3

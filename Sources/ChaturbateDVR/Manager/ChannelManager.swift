@@ -1799,8 +1799,15 @@ class ChannelManager: ObservableObject {
             recordingLedger: recordingLedger,
             onRecordingFinalized: { [weak self] path in
                 Task { await self?.recordingDidFinalize(path: path) }
+            },
+            onBreakScreenTemplateChanged: { [weak self] in
+                Task { await self?.breakScreenTemplateDidChange() }
             }
         )
+    }
+
+    private func breakScreenTemplateDidChange() async {
+        await saveConfig()
     }
 
     private func recordingDidFinalize(path: String) {
@@ -1923,6 +1930,52 @@ class ChannelManager: ObservableObject {
         guard let channel = channels[username] else { return }
         await channel.stopRecordingThisSession()
         await FileLogger.shared.log("[manager] stop recording this session", channel: username)
+    }
+
+    func captureBreakScreenFromImage(username: String, frame: CGImage) async -> Bool {
+        guard let channel = channels[username] else { return false }
+        guard await channel.captureBreakScreenTemplate(from: frame) else { return false }
+        guard await saveConfig() else { return false }
+        await FileLogger.shared.log("[manager] saved break-screen template", channel: username)
+        return true
+    }
+
+    func captureBreakScreenFromRecording(
+        username: String,
+        path: String,
+        at time: CMTime
+    ) async -> Bool {
+        guard let channel = channels[username],
+              FileManager.default.fileExists(atPath: path) else {
+            return false
+        }
+
+        let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 960, height: 540)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.25, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.25, preferredTimescale: 600)
+        guard let frame = try? await generator.image(at: time).image,
+              await channel.captureBreakScreenTemplate(from: frame) else {
+            return false
+        }
+
+        await saveConfig()
+        await FileLogger.shared.log("[manager] saved break-screen template from recording", channel: username)
+        return true
+    }
+
+    func approveBreakScreenTemplate(username: String, signature: [UInt8], capturedAt: Date = Date()) async -> Bool {
+        guard signature.count == 48 * 27, let channel = channels[username] else { return false }
+        await channel.setBreakScreenTemplate(
+            signature: signature,
+            source: .manual,
+            capturedAt: capturedAt
+        )
+        guard await saveConfig() else { return false }
+        await FileLogger.shared.log("[manager] imported approved break-screen template", channel: username)
+        return true
     }
     
     func remuxRecordingWithAudioSyncCorrection(username: String, fileURL: URL) async throws {
@@ -3746,14 +3799,17 @@ class ChannelManager: ObservableObject {
         return active
     }
 
-    private func saveConfig() async {
+    @discardableResult
+    private func saveConfig() async -> Bool {
         let configs = await getAllChannelConfigs()
         do {
             let data = try JSONEncoder().encode(configs)
             try data.write(to: configURL)
             await FileLogger.shared.log("[manager] saved channels config (\(configs.count) channels)")
+            return true
         } catch {
             await FileLogger.shared.log("[manager] failed to save channels config: \(error.localizedDescription)", level: "WARN")
+            return false
         }
     }
     

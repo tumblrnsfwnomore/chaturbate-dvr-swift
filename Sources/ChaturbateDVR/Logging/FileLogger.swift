@@ -2,12 +2,16 @@ import Foundation
 
 actor FileLogger {
     static let shared = FileLogger()
+    private static let ocrDiagnosticVersion = 1
+    private let ocrSessionID = String(UUID().uuidString.prefix(8))
     
     private let logDirectory: URL
     private let dateFormatter: DateFormatter
     private let timeFormatter: DateFormatter
     private var currentLogFile: URL?
     private var fileHandle: FileHandle?
+    private var currentOCRLogFile: URL?
+    private var ocrFileHandle: FileHandle?
     
     private init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -55,6 +59,27 @@ actor FileLogger {
             // Each log entry is immediately written via write(data), so persistent storage is queued even if fsync is deferred.
         }
     }
+
+    func logOCRDiagnostic(_ message: String, channel: String) {
+        let timestamp = timeFormatter.string(from: Date())
+        let dateStr = dateFormatter.string(from: Date())
+        let logFilePath = logDirectory.appendingPathComponent("chaturbate-dvr-ocr-\(dateStr).log")
+
+        if currentOCRLogFile != logFilePath {
+            ocrFileHandle?.closeFile()
+            currentOCRLogFile = logFilePath
+            if !FileManager.default.fileExists(atPath: logFilePath.path) {
+                FileManager.default.createFile(atPath: logFilePath.path, contents: nil)
+            }
+            ocrFileHandle = FileHandle(forWritingAtPath: logFilePath.path)
+            ocrFileHandle?.seekToEndOfFile()
+        }
+
+        let line = "\(timestamp) [OCR] [\(channel)] version=\(Self.ocrDiagnosticVersion) session=\(ocrSessionID) \(message)\n"
+        if let data = line.data(using: .utf8) {
+            ocrFileHandle?.write(data)
+        }
+    }
     
     func logBackfillAttempt(channel: String, videoPath: String, fileSize: String) {
         log("Thumbnail backfill: attempting generation from \(videoPath) (\(fileSize))", channel: channel)
@@ -96,6 +121,7 @@ actor FileLogger {
         // Perform periodic fsync on the current log file to ensure written data is persisted.
         // Called infrequently to avoid blocking the logger actor.
         fileHandle?.synchronizeFile()
+        ocrFileHandle?.synchronizeFile()
     }
 
     func pruneOldLogs(keepingDays days: Int) {

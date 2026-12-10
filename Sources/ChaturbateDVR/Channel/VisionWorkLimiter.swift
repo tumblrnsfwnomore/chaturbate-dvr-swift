@@ -2,6 +2,8 @@ import Foundation
 
 final class VisionWorkLimiter: @unchecked Sendable {
     static let shared = VisionWorkLimiter(limit: max(2, min(4, ProcessInfo.processInfo.activeProcessorCount / 2)))
+    static let ocrShared = VisionWorkLimiter(limit: 1)
+    static let scanShared = VisionWorkLimiter(limit: 1)
 
     private let lock = NSLock()
     private let limit: Int

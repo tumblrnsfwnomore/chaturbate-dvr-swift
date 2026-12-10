@@ -1490,6 +1490,14 @@ actor Channel {
         let hasPerson: Bool
     }
 
+    private struct BreakScreenOCRResult: Sendable {
+        let succeeded: Bool
+        let matched: Bool
+        let text: String
+        let observationCount: Int
+        let maximumConfidence: Float
+        let failureDescription: String?
+    }
 
     private static let workingFilePrefix = "cbdvr_inprogress_"
 
@@ -1536,6 +1544,10 @@ actor Channel {
     private static let breakStaticMotionThreshold: Double = 0.003
     private static let breakLowMotionThreshold: Double = 0.015
     private static let breakAnalysisImageSize: Int = 64
+    private static let breakScreenSignatureWidth: Int = 48
+    private static let breakScreenSignatureHeight: Int = 27
+    private static let breakScreenMatchThreshold: Double = 0.065
+    private static let breakScreenRequiredMatches: Int = 2
     private static let noPersonOfflineCarryWindowSeconds: TimeInterval = 600
     private static let noPersonThenStaticConfirmSeconds: TimeInterval = 45
     private static let mp4Finalizer = MP4Finalizer.shared
@@ -1571,7 +1583,11 @@ actor Channel {
 
     private(set) var config: ChannelConfig
     private let onRecordingFinalized: (@Sendable (String) -> Void)?
+    private let onBreakScreenTemplateChanged: (@Sendable () -> Void)?
     private(set) var isOnline: Bool = false
+    private(set) var isPrivate: Bool = false
+    private(set) var isAway: Bool = false
+    private(set) var isHidden: Bool = false
     private(set) var streamedAt: Date?
     private(set) var duration: Double = 0 // seconds
     private(set) var filesize: Int = 0 // bytes
@@ -1585,9 +1601,6 @@ actor Channel {
     private(set) var thumbnailPath: String?
     private(set) var liveStreamURL: String?
     private(set) var isChecking: Bool = false
-    private(set) var isPrivate: Bool = false
-    private(set) var isAway: Bool = false
-    private(set) var isHidden: Bool = false
     private(set) var isWaitingForRecordingSlot: Bool = false
     private(set) var isInvalid: Bool
     
@@ -1663,8 +1676,19 @@ actor Channel {
     private var activePersonMotionSeconds: TimeInterval = 0
     private var breakRecoveryPersonSamples: Int = 0
     private let visionWorkID = UUID()
+    private let ocrWorkID = UUID()
     private var lastVisionFailureLogAt: Date = .distantPast
     private var visionBackoffUntil: Date = .distantPast
+    private var breakScreenOCRMatches = BreakScreenOCRMatchTracker()
+    private var breakScreenOCRTask: Task<Void, Never>?
+    private var breakScreenOCRGeneration: UInt64 = 0
+    private var isBreakScreenOCRRunning: Bool = false
+    private var lastBreakScreenOCRAttemptAt: Date = .distantPast
+    private var ocrContentionStartedAt: TimeInterval?
+    private var breakScreenOCRConsecutiveFailures: Int = 0
+    private var breakScreenOCRCircuitOpenUntil: Date = .distantPast
+    private var lastOCRFailureLogAt: Date = .distantPast
+    private var breakScreenVisualSamples: Int = 0
     private var breakEnforced: Bool = false
     private var breakEnforcedAt: Date?
     private var manualBreakOverrideActive: Bool = false
@@ -1716,10 +1740,12 @@ actor Channel {
         recordingCoordinator: RecordingCoordinator,
         manualRecordingSlotManager: ManualRecordingSlotManager,
         recordingLedger: RecordingLedger,
-        onRecordingFinalized: (@Sendable (String) -> Void)? = nil
+        onRecordingFinalized: (@Sendable (String) -> Void)? = nil,
+        onBreakScreenTemplateChanged: (@Sendable () -> Void)? = nil
     ) {
         self.config = config
         self.onRecordingFinalized = onRecordingFinalized
+        self.onBreakScreenTemplateChanged = onBreakScreenTemplateChanged
         self.appConfig = appConfig
         self.client = ChaturbateClient(config: appConfig)
         self.mediaHTTPClient = HTTPClient(config: appConfig)
@@ -1883,9 +1909,17 @@ actor Channel {
                     liveStreamURL = nil
                     addLog("Manual status check: channel is offline")
                 case .privateStream:
-                    markChannelOffline()
-                    liveStreamURL = nil
+                    markChannelValid()
+                    markChannelPrivate()
                     addLog("Manual status check: channel is private")
+                case .channelAway:
+                    markChannelValid()
+                    markChannelAway()
+                    addLog("Manual status check: performer is away")
+                case .channelHidden:
+                    markChannelValid()
+                    markChannelHidden()
+                    addLog("Manual status check: channel is hidden")
                 default:
                     addLog("Manual status check: error - \(cbError.localizedDescription)")
                 }
@@ -1912,14 +1946,6 @@ actor Channel {
                 Task {
                     await self.manualRecordingSlotManager.releaseSlot(slotID: slotID)
                 }
-                case .channelAway:
-                    markChannelValid()
-                    markChannelAway()
-                    addLog("Manual status check: performer is away")
-                case .channelHidden:
-                    markChannelValid()
-                    markChannelHidden()
-                    addLog("Manual status check: channel is hidden")
                 manualRecordingSlotID = nil
             }
             isUsingTemporarySlot = false
@@ -2126,6 +2152,9 @@ actor Channel {
         
         return ChannelInfo(
             isOnline: isOnline,
+            isPrivate: isPrivate,
+            isAway: isAway,
+            isHidden: isHidden,
             isAutoRecordEnabled: config.isAutoRecordEnabled,
             isRecordingSessionBlocked: shouldBlockRecordingThisSession,
             isPausedBySessionLimit: isPausedBySessionLimit,
@@ -2152,9 +2181,6 @@ actor Channel {
             isWaitingForRecordingSlot: effectiveWaitingForSlot,
             isInvalid: isInvalid,
             cloudflareBlockCount: cloudflareBlockCount,
-            isPrivate: isPrivate,
-            isAway: isAway,
-            isHidden: isHidden,
             isPersonDetected: latestPersonDetected,
             isNoPersonDetected: isNoPersonLikely,
             noPersonDurationSeconds: max(0, Int(noPersonStreakSeconds.rounded())),
@@ -2232,6 +2258,7 @@ actor Channel {
             }
             guard !Task.isCancelled, !config.isAutoRecordEnabled, !isManualRecordingRequest else { return }
 
+            var detectedNonPublicState = false
             if let cbError = error as? ChaturbateError {
                 switch cbError {
                 case .invalidChannel, .channelBanned:
@@ -2239,9 +2266,28 @@ actor Channel {
                     addLog("Background check: \(cbError.localizedDescription) (marked invalid)")
                 case .authenticationRequired:
                     addLog("Background check: authentication required (session expired)")
+                case .privateStream:
+                    markChannelValid()
+                    markPrivateAndClearDegradedState()
+                    detectedNonPublicState = true
+                    addLog("Background check: channel is private")
+                case .channelAway:
+                    markChannelValid()
+                    markAwayAndClearDegradedState()
+                    detectedNonPublicState = true
+                    addLog("Background check: performer is away")
+                case .channelHidden:
+                    markChannelValid()
+                    markHiddenAndClearDegradedState()
+                    detectedNonPublicState = true
+                    addLog("Background check: channel is hidden")
                 default:
                     break
                 }
+            }
+            if detectedNonPublicState {
+                pausedOnlineStickyUntil = nil
+                return
             }
             let stickyActive = pausedOnlineStickyUntil.map { Date() < $0 } ?? false
             if stickyActive {
@@ -2266,21 +2312,6 @@ actor Channel {
             liveStreamURL = nil
             return nil
         }
-                case .privateStream:
-                    markChannelValid()
-                    markPrivateAndClearDegradedState()
-                    detectedNonPublicState = true
-                    addLog("Background check: channel is private")
-                case .channelAway:
-                    markChannelValid()
-                    markAwayAndClearDegradedState()
-                    detectedNonPublicState = true
-                    addLog("Background check: performer is away")
-                case .channelHidden:
-                    markChannelValid()
-                    markHiddenAndClearDegradedState()
-                    detectedNonPublicState = true
-                    addLog("Background check: channel is hidden")
 
         do {
             let stream = try await withRequestSlot(priority: .normal) {
@@ -2301,6 +2332,33 @@ actor Channel {
                     if playbackOfflineProbeFailures >= 2 {
                         liveStreamURL = nil
                         markOfflineAndClearDegradedState()
+                        return nil
+                    }
+                    return liveStreamURL
+                case .privateStream:
+                    markChannelValid()
+                    playbackOfflineProbeFailures += 1
+                    if playbackOfflineProbeFailures >= 2 {
+                        liveStreamURL = nil
+                        markPrivateAndClearDegradedState()
+                        return nil
+                    }
+                    return liveStreamURL
+                case .channelAway:
+                    markChannelValid()
+                    playbackOfflineProbeFailures += 1
+                    if playbackOfflineProbeFailures >= 2 {
+                        liveStreamURL = nil
+                        markAwayAndClearDegradedState()
+                        return nil
+                    }
+                    return liveStreamURL
+                case .channelHidden:
+                    markChannelValid()
+                    playbackOfflineProbeFailures += 1
+                    if playbackOfflineProbeFailures >= 2 {
+                        liveStreamURL = nil
+                        markHiddenAndClearDegradedState()
                         return nil
                     }
                     return liveStreamURL
@@ -2335,33 +2393,6 @@ actor Channel {
 
             playbackOfflineProbeFailures = 0
             liveStreamURL = stream.hlsSource
-                case .privateStream:
-                    markChannelValid()
-                    playbackOfflineProbeFailures += 1
-                    if playbackOfflineProbeFailures >= 2 {
-                        liveStreamURL = nil
-                        markPrivateAndClearDegradedState()
-                        return nil
-                    }
-                    return liveStreamURL
-                case .channelAway:
-                    markChannelValid()
-                    playbackOfflineProbeFailures += 1
-                    if playbackOfflineProbeFailures >= 2 {
-                        liveStreamURL = nil
-                        markAwayAndClearDegradedState()
-                        return nil
-                    }
-                    return liveStreamURL
-                case .channelHidden:
-                    markChannelValid()
-                    playbackOfflineProbeFailures += 1
-                    if playbackOfflineProbeFailures >= 2 {
-                        liveStreamURL = nil
-                        markHiddenAndClearDegradedState()
-                        return nil
-                    }
-                    return liveStreamURL
             markChannelValid()
             markChannelOnlineNow()
 
@@ -2380,6 +2411,24 @@ actor Channel {
                     if playbackOfflineProbeFailures >= 2 || !isOnline {
                         liveStreamURL = nil
                         markOfflineAndClearDegradedState()
+                    }
+                case .privateStream:
+                    markChannelValid()
+                    playbackOfflineProbeFailures += 1
+                    if playbackOfflineProbeFailures >= 2 || !isOnline {
+                        markPrivateAndClearDegradedState()
+                    }
+                case .channelAway:
+                    markChannelValid()
+                    playbackOfflineProbeFailures += 1
+                    if playbackOfflineProbeFailures >= 2 || !isOnline {
+                        markAwayAndClearDegradedState()
+                    }
+                case .channelHidden:
+                    markChannelValid()
+                    playbackOfflineProbeFailures += 1
+                    if playbackOfflineProbeFailures >= 2 || !isOnline {
+                        markHiddenAndClearDegradedState()
                     }
                 case .invalidChannel, .channelBanned:
                     markChannelInvalid()
@@ -2412,24 +2461,6 @@ actor Channel {
         // Throttle on attempts (not only successes) to avoid retry storms.
         lastPausedPreviewTime = now
         defer { isRefreshingPausedPreview = false }
-                case .privateStream:
-                    markChannelValid()
-                    playbackOfflineProbeFailures += 1
-                    if playbackOfflineProbeFailures >= 2 || !isOnline {
-                        markPrivateAndClearDegradedState()
-                    }
-                case .channelAway:
-                    markChannelValid()
-                    playbackOfflineProbeFailures += 1
-                    if playbackOfflineProbeFailures >= 2 || !isOnline {
-                        markAwayAndClearDegradedState()
-                    }
-                case .channelHidden:
-                    markChannelValid()
-                    playbackOfflineProbeFailures += 1
-                    if playbackOfflineProbeFailures >= 2 || !isOnline {
-                        markHiddenAndClearDegradedState()
-                    }
 
         do {
             let playlist = try await client.getPlaylist(
@@ -2721,45 +2752,14 @@ actor Channel {
                             addLog("Private-stream signal while online; confirming before ending the session")
                             break
                         }
-                        markOfflineAndClearDegradedState()
+                        markChannelValid()
+                        markPrivateAndClearDegradedState()
                         if isFirstCheck {
-                            addLog("Channel is offline or private (initial check)")
+                            addLog("Channel is online but private (initial check)")
                         } else {
                             addLog("Channel is private, trying again in \(formatWaitTime(waitTime))")
                         }
                         cloudflareBlockCount = 0 // Reset on normal offline
-                    case .authenticationRequired:
-                        markOfflineAndClearDegradedState()
-                        waitTime = max(waitTime, 5 * 60)
-                        addLog("Authentication required (session expired). Re-login in Settings. Retrying in \(formatWaitTime(waitTime))")
-                        cloudflareBlockCount = 0
-                    case .cloudflareBlocked:
-                        let isActivelyRecording = currentFile != nil || activeRecordingID != nil
-                        if isActivelyRecording && !shouldForceOfflineForActiveRecordingTransientFailure() {
-                            waitTime = max(15, min(waitTime, 60))
-                            addLog("Active recording hit a temporary Cloudflare block; backing off for \(formatWaitTime(waitTime)) before forcing a full offline transition")
-                            cloudflareBlockCount += 1
-                            break
-                        }
-                        cloudflareBlockCount += 1
-                        waitTime = calculateExponentialBackoff(baseInterval: waitTime, blockCount: cloudflareBlockCount)
-                        addLog("Blocked by Cloudflare (block #\(cloudflareBlockCount)). Using exponential backoff, trying again in \(formatWaitTime(waitTime))")
-                    case .paused:
-                        // .paused can mean: (1) manual pause, (2) slot request timeout, or (3) recording globally paused.
-                        // All should add backoff to avoid rapid retry cycles.
-                        isChecking = false
-                        waitTime = max(waitTime, 30)  // Add minimum backoff on slot failure
-                        addLog("Slot request failed (timeout or unavailable). Retrying in \(formatWaitTime(waitTime))")
-                        cloudflareBlockCount = 0
-                    default:
-                        addLog("Error: \(cbError.localizedDescription). Retrying in \(formatWaitTime(waitTime))")
-                        cloudflareBlockCount = 0
-                    }
-                } else {
-                    recordingOfflineConfirmation.reset()
-                    addLog("Error: \(error.localizedDescription). Retrying in \(formatWaitTime(waitTime))")
-                    cloudflareBlockCount = 0
-                }
                     case .channelAway:
                         let isActivelyRecording = currentFile != nil || activeRecordingID != nil
                         if isActivelyRecording && !shouldForceOfflineForActiveRecordingTransientFailure() {
@@ -2794,6 +2794,38 @@ actor Channel {
                         markHiddenAndClearDegradedState()
                         addLog("Channel is hidden, trying again in \(formatWaitTime(waitTime))")
                         cloudflareBlockCount = 0
+                    case .authenticationRequired:
+                        markOfflineAndClearDegradedState()
+                        waitTime = max(waitTime, 5 * 60)
+                        addLog("Authentication required (session expired). Re-login in Settings. Retrying in \(formatWaitTime(waitTime))")
+                        cloudflareBlockCount = 0
+                    case .cloudflareBlocked:
+                        let isActivelyRecording = currentFile != nil || activeRecordingID != nil
+                        if isActivelyRecording && !shouldForceOfflineForActiveRecordingTransientFailure() {
+                            waitTime = max(15, min(waitTime, 60))
+                            addLog("Active recording hit a temporary Cloudflare block; backing off for \(formatWaitTime(waitTime)) before forcing a full offline transition")
+                            cloudflareBlockCount += 1
+                            break
+                        }
+                        cloudflareBlockCount += 1
+                        waitTime = calculateExponentialBackoff(baseInterval: waitTime, blockCount: cloudflareBlockCount)
+                        addLog("Blocked by Cloudflare (block #\(cloudflareBlockCount)). Using exponential backoff, trying again in \(formatWaitTime(waitTime))")
+                    case .paused:
+                        // .paused can mean: (1) manual pause, (2) slot request timeout, or (3) recording globally paused.
+                        // All should add backoff to avoid rapid retry cycles.
+                        isChecking = false
+                        waitTime = max(waitTime, 30)  // Add minimum backoff on slot failure
+                        addLog("Slot request failed (timeout or unavailable). Retrying in \(formatWaitTime(waitTime))")
+                        cloudflareBlockCount = 0
+                    default:
+                        addLog("Error: \(cbError.localizedDescription). Retrying in \(formatWaitTime(waitTime))")
+                        cloudflareBlockCount = 0
+                    }
+                } else {
+                    recordingOfflineConfirmation.reset()
+                    addLog("Error: \(error.localizedDescription). Retrying in \(formatWaitTime(waitTime))")
+                    cloudflareBlockCount = 0
+                }
 
                 if !config.isAutoRecordEnabled && !isManualRecordingRequest {
                     break
@@ -2876,6 +2908,15 @@ actor Channel {
                     markChannelInvalid()
                 case .channelOffline, .authenticationRequired:
                     markOfflineAndClearDegradedState()
+                case .privateStream:
+                    markChannelValid()
+                    markPrivateAndClearDegradedState()
+                case .channelAway:
+                    markChannelValid()
+                    markAwayAndClearDegradedState()
+                case .channelHidden:
+                    markChannelValid()
+                    markHiddenAndClearDegradedState()
                 case .cloudflareBlocked:
                     cloudflareBlockCount += 1
                 default:
@@ -2909,15 +2950,6 @@ actor Channel {
             let duration = min(sleepChunk, adjustedWait - elapsed)
             try? await Task.sleep(nanoseconds: duration)
             elapsed += duration
-                case .privateStream:
-                    markChannelValid()
-                    markPrivateAndClearDegradedState()
-                case .channelAway:
-                    markChannelValid()
-                    markAwayAndClearDegradedState()
-                case .channelHidden:
-                    markChannelValid()
-                    markHiddenAndClearDegradedState()
         }
     }
     
@@ -2943,14 +2975,14 @@ actor Channel {
         liveStreamURL = stream.hlsSource
         markChannelValid()
 
-        if await shouldRemainOnBreakBeforeRecording(hlsSource: stream.hlsSource) {
+        if isManualRecordingRequest && !manualBreakOverrideActive && breakEnforced {
+            clearBreakEnforcement()
+        }
+        if (!isManualRecordingRequest || manualBreakOverrideActive),
+           await shouldRemainOnBreakBeforeRecording(hlsSource: stream.hlsSource) {
             throw ChaturbateError.channelOffline
         }
 
-        // Do not gate initial recording on Vision/person detection. The live stream itself
-        // is the authoritative readiness signal; no-person/break detection remains active
-        // after recording starts and can end a recording with the existing safeguards.
-        
         // Check is complete, now we're in recording mode
         isChecking = false
 
@@ -2970,6 +3002,16 @@ actor Channel {
                     }
                     activeHlsSource = refreshedStream.hlsSource
                     liveStreamURL = refreshedStream.hlsSource
+
+                    if Self.shouldCheckKnownBreakScreenBeforeRecording(isManual: isManualRecordingRequest),
+                       try await knownBreakScreenIsVisible(hlsSource: activeHlsSource) {
+                        breakEnforced = true
+                        breakEnforcedAt = Date()
+                        pendingBreakOfflineReason = "Break detection: known screen or message before automatic recording"
+                        addLog("Known break screen detected before automatic recording; waiting for a different stream frame")
+                        throw ChaturbateError.channelOffline
+                    }
+                    try Task.checkCancellation()
 
                     let playlist = try await withRequestSlot(priority: .high) {
                         try await client.getPlaylist(
@@ -3029,7 +3071,7 @@ actor Channel {
                     isRetryableSetupError = false
                 }
 
-                if isRetryableSetupError, setupAttempt < 2, (config.isAutoRecordEnabled || isManualRecordingRequest) && !shouldBlockRecordingThisSession {
+                if isRetryableSetupError, !breakEnforced, setupAttempt < 2, (config.isAutoRecordEnabled || isManualRecordingRequest) && !shouldBlockRecordingThisSession {
                     addLog("Stream setup returned offline/private, refreshing stream source and retrying once")
                     let refreshed = try await withRequestSlot(priority: .high) {
                         try await client.getStream(username: config.username)
@@ -3131,6 +3173,39 @@ actor Channel {
                         endWaitingForSlotMonitoring()
                         markOfflineAndClearDegradedState()
                     }
+                case .privateStream:
+                    markChannelValid()
+                    waitingOfflineProbeFailures += 1
+                    waitingTransientErrorCount = 0
+                    if Self.shouldTreatWaitingProbeFailureAsOffline(
+                        failureCount: waitingOfflineProbeFailures,
+                        wasOnlineBeforeFailure: wasOnlineBeforeFailure
+                    ) {
+                        endWaitingForSlotMonitoring()
+                        markPrivateAndClearDegradedState()
+                    }
+                case .channelAway:
+                    markChannelValid()
+                    waitingOfflineProbeFailures += 1
+                    waitingTransientErrorCount = 0
+                    if Self.shouldTreatWaitingProbeFailureAsOffline(
+                        failureCount: waitingOfflineProbeFailures,
+                        wasOnlineBeforeFailure: wasOnlineBeforeFailure
+                    ) {
+                        endWaitingForSlotMonitoring()
+                        markAwayAndClearDegradedState()
+                    }
+                case .channelHidden:
+                    markChannelValid()
+                    waitingOfflineProbeFailures += 1
+                    waitingTransientErrorCount = 0
+                    if Self.shouldTreatWaitingProbeFailureAsOffline(
+                        failureCount: waitingOfflineProbeFailures,
+                        wasOnlineBeforeFailure: wasOnlineBeforeFailure
+                    ) {
+                        endWaitingForSlotMonitoring()
+                        markHiddenAndClearDegradedState()
+                    }
                 case .cloudflareBlocked, .networkError, .ageVerification, .parsingError:
                     // Transient errors during waiting should be tracked separately.
                     // If too many accumulate, abort the wait to prevent channel from being stuck.
@@ -3173,39 +3248,6 @@ actor Channel {
                     endWaitingForSlotMonitoring()
                     markOfflineAndClearDegradedState()
                 } else {
-                case .privateStream:
-                    markChannelValid()
-                    waitingOfflineProbeFailures += 1
-                    waitingTransientErrorCount = 0
-                    if Self.shouldTreatWaitingProbeFailureAsOffline(
-                        failureCount: waitingOfflineProbeFailures,
-                        wasOnlineBeforeFailure: wasOnlineBeforeFailure
-                    ) {
-                        endWaitingForSlotMonitoring()
-                        markPrivateAndClearDegradedState()
-                    }
-                case .channelAway:
-                    markChannelValid()
-                    waitingOfflineProbeFailures += 1
-                    waitingTransientErrorCount = 0
-                    if Self.shouldTreatWaitingProbeFailureAsOffline(
-                        failureCount: waitingOfflineProbeFailures,
-                        wasOnlineBeforeFailure: wasOnlineBeforeFailure
-                    ) {
-                        endWaitingForSlotMonitoring()
-                        markAwayAndClearDegradedState()
-                    }
-                case .channelHidden:
-                    markChannelValid()
-                    waitingOfflineProbeFailures += 1
-                    waitingTransientErrorCount = 0
-                    if Self.shouldTreatWaitingProbeFailureAsOffline(
-                        failureCount: waitingOfflineProbeFailures,
-                        wasOnlineBeforeFailure: wasOnlineBeforeFailure
-                    ) {
-                        endWaitingForSlotMonitoring()
-                        markHiddenAndClearDegradedState()
-                    }
                     addLog("Waiting for slot: Unknown error (attempt #\(waitingTransientErrorCount)): \(error.localizedDescription)")
                 }
             }
@@ -3989,6 +4031,12 @@ actor Channel {
             case .privateStream:
                 addLog("Channel went private during stall; ending session")
                 throw error
+            case .channelAway:
+                addLog("Performer went away during stall; ending session")
+                throw error
+            case .channelHidden:
+                addLog("Channel became hidden during stall; ending session")
+                throw error
             case .channelOffline:
                 addLog("Channel went offline during stall; ending session")
                 throw error
@@ -4031,12 +4079,6 @@ actor Channel {
                 liveStreamURL = stream.hlsSource
                 markChannelValid()
                 markChannelOnlineNow()
-            case .channelAway:
-                addLog("Performer went away during stall; ending session")
-                throw error
-            case .channelHidden:
-                addLog("Channel became hidden during stall; ending session")
-                throw error
                 let refreshed = try await withRequestSlot(priority: .high) {
                     try await client.getPlaylist(
                         hlsSource: stream.hlsSource,
@@ -4296,6 +4338,21 @@ actor Channel {
         }
     }
 
+    private func markPrivateAndClearDegradedState() {
+        markOfflineAndClearDegradedState()
+        isPrivate = true
+    }
+
+    private func markAwayAndClearDegradedState() {
+        markOfflineAndClearDegradedState()
+        isAway = true
+    }
+
+    private func markHiddenAndClearDegradedState() {
+        markOfflineAndClearDegradedState()
+        isHidden = true
+    }
+
     private func clearDegradedState() {
         consecutiveSegmentFailures = 0
         lastSegmentFailureAt = nil
@@ -4338,21 +4395,6 @@ actor Channel {
     private func noteFailedSegmentDownload() {
         consecutiveSegmentFailures += 1
         lastSegmentFailureAt = Date()
-    private func markPrivateAndClearDegradedState() {
-        markOfflineAndClearDegradedState()
-        isPrivate = true
-    }
-
-    private func markAwayAndClearDegradedState() {
-        markOfflineAndClearDegradedState()
-        isAway = true
-    }
-
-    private func markHiddenAndClearDegradedState() {
-        markOfflineAndClearDegradedState()
-        isHidden = true
-    }
-
         degradedRecoveryStartedAt = nil
     }
 
@@ -5043,6 +5085,69 @@ actor Channel {
         return shouldRollToNewRecordingFileAfterStreamChange(filesizeBytes: filesizeBytes, durationSeconds: durationSeconds)
             ? false
             : true
+    }
+
+    nonisolated static func containsBreakScreenMessage(
+        _ text: String,
+        additionalKeywords: [String] = []
+    ) -> Bool {
+        let normalized = text
+            .lowercased()
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+
+        let phrases = [
+            "brb",
+            "be right back",
+            "back soon",
+            "back later",
+            "back in",
+            "on break",
+            "taking a break",
+            "taking break",
+            "break time",
+            "show over",
+            "show is over",
+            "stream is over",
+            "livestream ending",
+            "live stream ending",
+            "stream ending",
+            "broadcast is over",
+            "end of show",
+            "end of stream",
+            "livestream ended",
+            "live stream ended",
+            "stream ended",
+            "thanks for watching",
+            "thank you for watching",
+            "see you next time",
+            "see you tomorrow",
+            "see you soon",
+            "see you later",
+            "goodnight",
+            "good night",
+            "signing off",
+            "gone for the night",
+            "going offline",
+            "im offline",
+            "i am offline",
+            "offline for the night"
+        ]
+
+        let customPhrases = additionalKeywords.compactMap { keyword -> String? in
+            let normalizedKeyword = keyword
+                .lowercased()
+                .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            return normalizedKeyword.isEmpty ? nil : normalizedKeyword
+        }
+
+        return (phrases + customPhrases).contains { normalized.contains($0) }
+            || normalized.split(separator: " ").contains("break")
     }
 
     nonisolated static func shouldRollToNewRecordingFileAfterStreamChange(filesizeBytes: Int, durationSeconds: Double) -> Bool {
@@ -5789,6 +5894,9 @@ actor Channel {
 
     private func markChannelOnlineNow(updateLastOnline: Bool = true) {
         recordingOfflineConfirmation.reset()
+        isPrivate = false
+        isAway = false
+        isHidden = false
         let now = Int64(Date().timeIntervalSince1970)
         if !isOnline {
             onlineSinceAt = now
@@ -5801,10 +5909,34 @@ actor Channel {
 
     private func markChannelOffline() {
         isOnline = false
+        isPrivate = false
+        isAway = false
+        isHidden = false
         onlineSinceAt = nil
     }
 
+    private func markChannelPrivate() {
+        markChannelOffline()
+        isPrivate = true
+        liveStreamURL = nil
+    }
+
+    private func markChannelAway() {
+        markChannelOffline()
+        isAway = true
+        liveStreamURL = nil
+    }
+
+    private func markChannelHidden() {
+        markChannelOffline()
+        isHidden = true
+        liveStreamURL = nil
+    }
+
     private func markChannelInvalid() {
+        isPrivate = false
+        isAway = false
+        isHidden = false
         isInvalid = true
         config.isInvalid = true
         liveStreamURL = nil
@@ -5894,9 +6026,6 @@ actor Channel {
                     }
                     let lower = fileName.lowercased()
                     guard lower.hasSuffix(".ts")
-        isPrivate = false
-        isAway = false
-        isHidden = false
                         || lower.hasSuffix(".mp4")
                         || lower.hasSuffix(".mkv")
                         || lower.hasSuffix(".mov")
@@ -5909,34 +6038,10 @@ actor Channel {
                     }
                 }
             }
-        isPrivate = false
-        isAway = false
-        isHidden = false
         }
 
         let sorted = candidates.sorted { lhs, rhs in
-    private func markChannelPrivate() {
-        markChannelOffline()
-        isPrivate = true
-        liveStreamURL = nil
-    }
-
-    private func markChannelAway() {
-        markChannelOffline()
-        isAway = true
-        liveStreamURL = nil
-    }
-
-    private func markChannelHidden() {
-        markChannelOffline()
-        isHidden = true
-        liveStreamURL = nil
-    }
-
             let lhsDate = (try? FileManager.default.attributesOfItem(atPath: lhs)[.modificationDate] as? Date) ?? Date.distantPast
-        isPrivate = false
-        isAway = false
-        isHidden = false
             let rhsDate = (try? FileManager.default.attributesOfItem(atPath: rhs)[.modificationDate] as? Date) ?? Date.distantPast
             return lhsDate > rhsDate
         }
@@ -5969,6 +6074,13 @@ actor Channel {
         noPersonEvidenceExpiryAt = nil
         activePersonMotionSeconds = 0
         breakRecoveryPersonSamples = 0
+        breakScreenOCRMatches.reset()
+        ocrContentionStartedAt = nil
+        breakScreenVisualSamples = 0
+        breakScreenOCRTask?.cancel()
+        breakScreenOCRTask = nil
+        breakScreenOCRGeneration &+= 1
+        isBreakScreenOCRRunning = false
         breakEnforced = false
         breakEnforcedAt = nil
         staticFrameStreakSeconds = 0
@@ -6079,6 +6191,145 @@ actor Channel {
         return true
     }
 
+    nonisolated static func shouldCheckKnownBreakScreenBeforeRecording(isManual: Bool) -> Bool {
+        !isManual
+    }
+
+    private func knownBreakScreenIsVisible(hlsSource: String) async throws -> Bool {
+        guard config.breakScreenTemplate != nil || appConfig.breakScreenOCREnabled else { return false }
+        do {
+            for sample in 0..<2 {
+                try Task.checkCancellation()
+                let matched = try await inspectLatestStreamFrame(hlsSource: hlsSource) { [self] frame in
+                    await matchesKnownBreakScreen(frame)
+                }
+                try Task.checkCancellation()
+                if !matched { return false }
+                if sample == 0 { try await Task.sleep(nanoseconds: 1_000_000_000) }
+            }
+            return true
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            persistOCRDiagnostic("preflight-template unavailable error=\(error.localizedDescription)")
+            addLog("Break preflight unavailable; automatic recording will continue (\(error.localizedDescription))")
+            return false
+        }
+    }
+
+    private func matchesKnownBreakScreen(_ frame: CGImage) async -> Bool {
+        if let template = config.breakScreenTemplate,
+           let signature = Self.breakScreenSignature(
+               from: frame,
+               width: Self.breakScreenSignatureWidth,
+               height: Self.breakScreenSignatureHeight
+           ) {
+            let difference = Self.breakScreenDifference(signature, template.signature)
+            persistOCRDiagnostic(
+                "preflight-template difference=\(String(format: "%.4f", difference)) "
+                    + "source=\(template.source.rawValue)"
+            )
+            if difference <= Self.breakScreenMatchThreshold { return true }
+        }
+
+        guard appConfig.breakScreenOCREnabled, Date() >= breakScreenOCRCircuitOpenUntil else { return false }
+        let timeout = TimeInterval(max(1, min(15, appConfig.breakScreenOCRTimeoutSeconds)))
+        let keywords = appConfig.breakScreenOCRKeywords
+        let requestID = UUID()
+        let started = ProcessInfo.processInfo.systemUptime
+        let cpuStart = OCRDiagnostics.cpuSnapshot()
+        let username = config.username
+        guard let work = OCRDiagnostics.start(key: ocrWorkID, requestID: requestID, channel: username, source: "preflight", operation: {
+            let result = Self.recognizeBreakScreenText(frame, keywords: keywords)
+            return (result.succeeded, result)
+        }) else {
+            persistOCRDiagnostic("preflight-ocr skipped reason=ocr-slot-busy")
+            return false
+        }
+        persistOCRDiagnostic("preflight-ocr started request=\(requestID.uuidString) timeout_ms=\(Int(timeout * 1_000)) circuit_failures=\(max(1, min(20, appConfig.breakScreenOCRCircuitFailures))) circuit_cooldown_s=\(max(1, min(180, appConfig.breakScreenOCRCircuitCooldownMinutes)) * 60) build=\(AppBuildInfo.diagnosticLabel)")
+        do {
+            let result = try await withTimeoutInterval(timeout) { await work.value }
+            persistOCRDiagnostic(
+                "preflight-ocr completed request=\(requestID.uuidString) matched=\(result.matched) observations=\(result.observationCount) "
+                    + "max_confidence=\(String(format: "%.3f", result.maximumConfidence))"
+            )
+            if !result.succeeded {
+                recordBreakScreenOCRFailure("failed", generation: breakScreenOCRGeneration)
+                return false
+            }
+            breakScreenOCRConsecutiveFailures = 0
+            return result.matched
+        } catch {
+            if Task.isCancelled {
+                persistOCRDiagnostic("preflight-ocr cancelled request=\(requestID.uuidString)")
+                return false
+            }
+            let elapsed = OCRDiagnostics.milliseconds(ProcessInfo.processInfo.systemUptime - started)
+            let load = OCRDiagnostics.processLoad(since: cpuStart, end: OCRDiagnostics.cpuSnapshot())
+            await logOCRTimeoutContext(requestID: requestID, source: "preflight", elapsed: elapsed, timeout: timeout, load: load)
+            recordBreakScreenOCRFailure("timed out", generation: breakScreenOCRGeneration)
+            return false
+        }
+    }
+
+    private func inspectLatestStreamFrame<T>(
+        hlsSource: String,
+        _ inspect: @escaping (CGImage) async -> T
+    ) async throws -> T {
+        let playlist = try await withRequestSlot(priority: .high) {
+            try await client.getPlaylist(
+                hlsSource: hlsSource,
+                resolution: config.resolution,
+                framerate: config.framerate
+            )
+        }
+        let mediaHTTPClient = self.mediaHTTPClient
+        let mediaPlaylistContent = try await withRequestSlot(priority: .high) {
+            try await mediaHTTPClient.get(playlist.playlistURL)
+        }
+        let segments = try M3U8Parser.parseMediaPlaylist(mediaPlaylistContent)
+        guard let latestSegment = segments.last else {
+            throw ChaturbateError.parsingError("No media segment available for preflight break-screen check")
+        }
+
+        let segmentURL = resolveSegmentURL(latestSegment.uri, playlistURL: playlist.playlistURL)
+        let segmentData = try await downloadSegmentWithRetry(
+            httpClient: mediaHTTPClient,
+            url: segmentURL,
+            maxRetries: 1,
+            allowPaused: true,
+            updateStreamHealth: false
+        )
+        guard segmentData.count <= Self.pausedPreviewFallbackMaxSegmentBytes else {
+            throw ChaturbateError.parsingError("Preflight break-screen segment too large")
+        }
+
+        let initData = try await loadInitSegmentDataIfPresent(
+            mediaPlaylistContent: mediaPlaylistContent,
+            playlistURL: playlist.playlistURL,
+            httpClient: mediaHTTPClient
+        )
+        var previewData = Data()
+        if let initData { previewData.append(initData) }
+        previewData.append(segmentData)
+        let fileExtension = initData == nil ? "ts" : "mp4"
+        let previewURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("\(config.username)_break_template_\(UUID().uuidString).\(fileExtension)")
+        try previewData.write(to: previewURL, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: previewURL) }
+
+        let asset = AVURLAsset(url: previewURL)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 960, height: 540)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+        let image = try await withTimeoutInterval(4) {
+            try await generator.image(at: .zero).image
+        }
+        return await inspect(image)
+    }
+
     private func runPreflightFrameAnalysis(
         hlsSource: String,
         purpose: String,
@@ -6169,6 +6420,10 @@ actor Channel {
     }
 
     private func analyzeBreakFrameAndEvaluate(_ frameImage: CGImage) async -> Bool {
+        defer { scheduleBreakScreenOCR(frameImage) }
+        if evaluateBreakScreenTemplate(frameImage) {
+            return true
+        }
         guard let hasPerson = await analyzePersonInFrame(frameImage) else {
             // Skipped sample: keep accumulated state; don't treat it as evidence either way.
             return false
@@ -6177,6 +6432,87 @@ actor Channel {
             frameImage: frameImage,
             visionResult: BreakFrameVisionResult(hasPerson: hasPerson)
         )
+    }
+
+    func captureBreakScreenTemplate(from frameImage: CGImage) -> Bool {
+        learnBreakScreenTemplate(from: frameImage, source: .manual)
+    }
+
+    func setBreakScreenTemplate(
+        signature: [UInt8],
+        source: BreakScreenTemplateSource,
+        capturedAt: Date
+    ) {
+        config.breakScreenTemplate = BreakScreenTemplate(
+            signature: signature,
+            source: source,
+            capturedAt: Int64(capturedAt.timeIntervalSince1970)
+        )
+        breakScreenVisualSamples = 0
+        addLog("Break-screen template imported from review")
+        onBreakScreenTemplateChanged?()
+    }
+
+    @discardableResult
+    private func learnBreakScreenTemplate(
+        from frameImage: CGImage,
+        source: BreakScreenTemplateSource
+    ) -> Bool {
+        if source == .ocr, config.breakScreenTemplate?.source == .manual {
+            return false
+        }
+        guard let signature = Self.breakScreenSignature(
+            from: frameImage,
+            width: Self.breakScreenSignatureWidth,
+            height: Self.breakScreenSignatureHeight
+        ) else {
+            return false
+        }
+
+        config.breakScreenTemplate = BreakScreenTemplate(
+            signature: signature,
+            source: source,
+            capturedAt: Int64(Date().timeIntervalSince1970)
+        )
+        breakScreenVisualSamples = 0
+        let sourceLabel = source == .manual ? "manually" : "from OCR"
+        addLog("Break-screen template saved \(sourceLabel) for this channel")
+        persistOCRDiagnostic("template-saved source=\(source.rawValue) signature_bytes=\(signature.count)")
+        onBreakScreenTemplateChanged?()
+        return true
+    }
+
+    private func evaluateBreakScreenTemplate(_ frameImage: CGImage) -> Bool {
+        guard let template = config.breakScreenTemplate,
+              let signature = Self.breakScreenSignature(
+                from: frameImage,
+                width: Self.breakScreenSignatureWidth,
+                height: Self.breakScreenSignatureHeight
+              ) else {
+            breakScreenVisualSamples = 0
+            return false
+        }
+
+        let difference = Self.breakScreenDifference(signature, template.signature)
+        if difference <= Self.breakScreenMatchThreshold {
+            breakScreenVisualSamples += 1
+            persistOCRDiagnostic(
+                "template-match difference=\(String(format: "%.4f", difference)) "
+                    + "samples=\(breakScreenVisualSamples) source=\(template.source.rawValue)"
+            )
+        } else {
+            breakScreenVisualSamples = 0
+        }
+
+        guard breakScreenVisualSamples >= Self.breakScreenRequiredMatches else { return false }
+        breakScreenVisualSamples = 0
+        if !breakEnforced {
+            breakEnforced = true
+            breakEnforcedAt = Date()
+            pendingBreakOfflineReason = "Break detection: saved screen matched"
+            addLog("Break detection: saved \(config.username) screen matched")
+        }
+        return true
     }
 
     private func analyzePersonInFrame(_ image: CGImage) async -> Bool? {
@@ -6201,6 +6537,186 @@ actor Channel {
             let elapsed = Int(Date().timeIntervalSince(startedAt))
             logVisionFailure("Break person analysis (Vision, not OCR) did not finish within \(elapsed)s; skipping sample and holding this channel's slot until it completes")
             return nil
+        }
+    }
+
+    private func scheduleBreakScreenOCR(_ frameImage: CGImage) {
+        let now = Date()
+        guard !Task.isCancelled,
+              appConfig.breakScreenOCREnabled,
+              !isBreakScreenOCRRunning,
+              now >= breakScreenOCRCircuitOpenUntil,
+              now.timeIntervalSince(lastBreakScreenOCRAttemptAt) >= TimeInterval(max(5, min(300, appConfig.breakScreenOCRIntervalSeconds))) else {
+            return
+        }
+
+        let keywords = appConfig.breakScreenOCRKeywords
+        let requestID = UUID()
+        let startedUptime = ProcessInfo.processInfo.systemUptime
+        let cpuStart = OCRDiagnostics.cpuSnapshot()
+        let username = config.username
+        guard let work = OCRDiagnostics.start(key: ocrWorkID, requestID: requestID, channel: username, source: "live", operation: {
+            let result = Self.recognizeBreakScreenText(frameImage, keywords: keywords)
+            return (result.succeeded, result)
+        }) else {
+            if ocrContentionStartedAt == nil { ocrContentionStartedAt = startedUptime }
+            let state = VisionWorkLimiter.ocrShared.snapshot(key: ocrWorkID)
+            if state.keyIsActive {
+                persistOCRDiagnostic("skipped reason=previous-request-still-running active=\(state.active) limit=\(state.limit)")
+            } else {
+                persistOCRDiagnostic("skipped reason=ocr-slot-busy active=\(state.active) limit=\(state.limit)")
+            }
+            return
+        }
+
+        let contentionMilliseconds = ocrContentionStartedAt.map { OCRDiagnostics.milliseconds(startedUptime - $0) } ?? 0
+        ocrContentionStartedAt = nil
+        lastBreakScreenOCRAttemptAt = now
+        isBreakScreenOCRRunning = true
+        let timeout = TimeInterval(max(1, min(15, appConfig.breakScreenOCRTimeoutSeconds)))
+        let generation = breakScreenOCRGeneration
+        persistOCRDiagnostic("started request=\(requestID.uuidString) source=live timeout_ms=\(Int(timeout * 1_000)) interval_s=\(max(5, min(300, appConfig.breakScreenOCRIntervalSeconds))) required_matches=\(max(1, min(10, appConfig.breakScreenOCRRequiredMatches))) circuit_failures=\(max(1, min(20, appConfig.breakScreenOCRCircuitFailures))) circuit_cooldown_s=\(max(1, min(180, appConfig.breakScreenOCRCircuitCooldownMinutes)) * 60) contention_ms=\(contentionMilliseconds) build=\(AppBuildInfo.diagnosticLabel)")
+        breakScreenOCRTask?.cancel()
+        breakScreenOCRTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.withTimeoutInterval(timeout) { await work.value }
+                let elapsedMilliseconds = OCRDiagnostics.milliseconds(ProcessInfo.processInfo.systemUptime - startedUptime)
+                await self.applyBreakScreenOCRResult(
+                    result,
+                    elapsedMilliseconds: elapsedMilliseconds,
+                    generation: generation,
+                    frameImage: frameImage,
+                    requestID: requestID
+                )
+            } catch is CancellationError {
+                await self.finishBreakScreenOCRCancellation(generation: generation)
+            } catch {
+                let elapsedMilliseconds = OCRDiagnostics.milliseconds(ProcessInfo.processInfo.systemUptime - startedUptime)
+                let load = OCRDiagnostics.processLoad(since: cpuStart, end: OCRDiagnostics.cpuSnapshot())
+                await self.logOCRTimeoutContext(requestID: requestID, source: "live", elapsed: elapsedMilliseconds, timeout: timeout, load: load)
+                await self.recordBreakScreenOCRFailure(
+                    "timed out",
+                    generation: generation,
+                    elapsedMilliseconds: elapsedMilliseconds,
+                    configuredTimeoutMilliseconds: Int(timeout * 1_000)
+                )
+            }
+        }
+    }
+
+    private func applyBreakScreenOCRResult(
+        _ result: BreakScreenOCRResult,
+        elapsedMilliseconds: Int,
+        generation: UInt64,
+        frameImage: CGImage,
+        requestID: UUID
+    ) {
+        guard generation == breakScreenOCRGeneration else {
+            persistOCRDiagnostic("discarded reason=stale-request elapsed_ms=\(elapsedMilliseconds)")
+            return
+        }
+        isBreakScreenOCRRunning = false
+        breakScreenOCRTask = nil
+        guard appConfig.breakScreenOCREnabled else {
+            persistOCRDiagnostic("discarded reason=disabled-after-start elapsed_ms=\(elapsedMilliseconds)")
+            return
+        }
+
+        guard result.succeeded else {
+            breakScreenOCRMatches.reset()
+            let failure = result.failureDescription ?? "unknown Vision error"
+            persistOCRDiagnostic("failed request=\(requestID.uuidString) elapsed_ms=\(elapsedMilliseconds) observations=\(result.observationCount) error=\(failure)")
+            recordBreakScreenOCRFailure("failed", generation: generation)
+            return
+        }
+        breakScreenOCRConsecutiveFailures = 0
+
+        let currentSignature = result.matched
+            ? Self.breakScreenSignature(
+                from: frameImage,
+                width: Self.breakScreenSignatureWidth,
+                height: Self.breakScreenSignatureHeight
+            )
+            : nil
+        let stableMatchedFrame = breakScreenOCRMatches.record(
+            matched: result.matched, signature: currentSignature, threshold: Self.breakScreenMatchThreshold
+        )
+
+        let requiredMatches = max(1, min(10, appConfig.breakScreenOCRRequiredMatches))
+        let confidence = String(format: "%.3f", result.maximumConfidence)
+        persistOCRDiagnostic(
+            "completed request=\(requestID.uuidString) elapsed_ms=\(elapsedMilliseconds) observations=\(result.observationCount) "
+                + "max_confidence=\(confidence) "
+                + "matched=\(result.matched) consecutive_matches=\(breakScreenOCRMatches.count) required_matches=\(requiredMatches)"
+        )
+        guard breakScreenOCRMatches.count >= requiredMatches else { return }
+
+        breakScreenOCRMatches.reset()
+        if stableMatchedFrame { learnBreakScreenTemplate(from: frameImage, source: .ocr) }
+        guard !breakEnforced else { return }
+        breakEnforced = true
+        breakEnforcedAt = Date()
+        pendingBreakOfflineReason = "Break detection: break/end message detected on stream"
+        let preview = String(result.text.prefix(120)).trimmingCharacters(in: .whitespacesAndNewlines)
+        addLog(preview.isEmpty
+            ? pendingBreakOfflineReason!
+            : "\(pendingBreakOfflineReason!) (\(preview))")
+    }
+
+    private func recordBreakScreenOCRFailure(
+        _ reason: String,
+        generation: UInt64,
+        elapsedMilliseconds: Int? = nil,
+        configuredTimeoutMilliseconds: Int? = nil
+    ) {
+        guard generation == breakScreenOCRGeneration else { return }
+        isBreakScreenOCRRunning = false
+        breakScreenOCRTask = nil
+        breakScreenOCRMatches.reset()
+        breakScreenOCRConsecutiveFailures += 1
+        if let elapsedMilliseconds, let configuredTimeoutMilliseconds {
+            persistOCRDiagnostic(
+                "timeout elapsed_ms=\(elapsedMilliseconds) configured_timeout_ms=\(configuredTimeoutMilliseconds)"
+            )
+        }
+
+        let failureLimit = max(1, min(20, appConfig.breakScreenOCRCircuitFailures))
+        let cooldownMinutes = max(1, min(180, appConfig.breakScreenOCRCircuitCooldownMinutes))
+        if breakScreenOCRConsecutiveFailures >= failureLimit {
+            breakScreenOCRCircuitOpenUntil = Date().addingTimeInterval(TimeInterval(cooldownMinutes * 60))
+            persistOCRDiagnostic("circuit-open reason=\(reason) failures=\(breakScreenOCRConsecutiveFailures) cooldown_s=\(cooldownMinutes * 60)")
+            logOCRFailure("Break-screen OCR paused for \(cooldownMinutes)m after \(failureLimit) consecutive \(reason) samples")
+        } else {
+            persistOCRDiagnostic("failure reason=\(reason) consecutive_failures=\(breakScreenOCRConsecutiveFailures) limit=\(failureLimit)")
+            logOCRFailure("Break-screen OCR \(reason); failure \(breakScreenOCRConsecutiveFailures)/\(failureLimit)")
+        }
+    }
+
+    private func finishBreakScreenOCRCancellation(generation: UInt64) {
+        guard generation == breakScreenOCRGeneration else { return }
+        isBreakScreenOCRRunning = false
+        breakScreenOCRTask = nil
+        breakScreenOCRMatches.reset()
+        persistOCRDiagnostic("cancelled reason=channel-or-session-state-reset")
+    }
+
+    private func logOCRTimeoutContext(requestID: UUID, source: String, elapsed: Int, timeout: TimeInterval, load: String) async {
+        let automatic = await recordingCoordinator.getStats().activeRecordings
+        let manual = await manualRecordingSlotManager.getActiveSlotCount()
+        persistOCRDiagnostic("timeout-context request=\(requestID.uuidString) source=\(source) elapsed_ms=\(elapsed) configured_timeout_ms=\(Int(timeout * 1_000)) handler_delay_ms=\(max(0, elapsed - Int(timeout * 1_000))) automatic_slots=\(automatic) manual_slots=\(manual) \(load)")
+    }
+
+    private func logOCRFailure(_ message: String) {
+        guard Date().timeIntervalSince(lastOCRFailureLogAt) >= 60 else { return }
+        lastOCRFailureLogAt = Date()
+        addLog(message)
+    }
+
+    private func persistOCRDiagnostic(_ message: String) {
+        let channel = config.username
+        Task {
+            await FileLogger.shared.logOCRDiagnostic(message, channel: channel)
         }
     }
 
@@ -6392,6 +6908,46 @@ actor Channel {
         return pixels
     }
 
+    nonisolated static func breakScreenSignature(
+        from image: CGImage,
+        width: Int,
+        height: Int
+    ) -> [UInt8]? {
+        var pixels = [UInt8](repeating: 0, count: width * height)
+        guard let context = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return nil
+        }
+
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let count = Double(max(1, pixels.count))
+        let mean = pixels.reduce(0.0) { $0 + Double($1) } / count
+        let variance = pixels.reduce(0.0) {
+            let delta = Double($1) - mean
+            return $0 + delta * delta
+        } / count
+        let standardDeviation = max(24.0, sqrt(variance))
+
+        return pixels.map { pixel in
+            let normalized = 128.0 + (Double(pixel) - mean) * 48.0 / standardDeviation
+            return UInt8(max(0.0, min(255.0, normalized)))
+        }
+    }
+
+    nonisolated static func breakScreenDifference(_ lhs: [UInt8], _ rhs: [UInt8]) -> Double {
+        guard lhs.count == rhs.count, !lhs.isEmpty else { return 1.0 }
+        let total = zip(lhs, rhs).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) }
+        return Double(total) / Double(lhs.count * 255)
+    }
+
     private func meanAbsoluteDifference(_ lhs: [UInt8], _ rhs: [UInt8]) -> Double {
         guard lhs.count == rhs.count, !lhs.isEmpty else { return 1.0 }
 
@@ -6401,6 +6957,46 @@ actor Channel {
         }
 
         return Double(totalDifference) / Double(lhs.count * 255)
+    }
+
+    nonisolated private static func recognizeBreakScreenText(
+        _ image: CGImage,
+        keywords: [String]
+    ) -> BreakScreenOCRResult {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .fast
+        request.revision = VNRecognizeTextRequestRevision3
+        request.usesLanguageCorrection = false
+
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        do {
+            try handler.perform([request])
+            let recognizedLines = (request.results ?? []).compactMap { observation -> String? in
+                guard let candidate = observation.topCandidates(1).first,
+                      candidate.confidence >= 0.45 else {
+                    return nil
+                }
+                return candidate.string
+            }
+            let text = recognizedLines.joined(separator: "\n")
+            return BreakScreenOCRResult(
+                succeeded: true,
+                matched: containsBreakScreenMessage(text, additionalKeywords: keywords),
+                text: text,
+                observationCount: recognizedLines.count,
+                maximumConfidence: (request.results ?? []).compactMap { $0.topCandidates(1).first?.confidence }.max() ?? 0,
+                failureDescription: nil
+            )
+        } catch {
+            return BreakScreenOCRResult(
+                succeeded: false,
+                matched: false,
+                text: "",
+                observationCount: 0,
+                maximumConfidence: 0,
+                failureDescription: error.localizedDescription
+            )
+        }
     }
 
     nonisolated private static func detectHumanPresenceInImage(_ image: CGImage) -> Bool {
@@ -6581,6 +7177,29 @@ actor Channel {
                 }
             }
         }
+    }
+}
+
+struct BreakScreenOCRMatchTracker {
+    private(set) var count = 0
+    private var previousSignature: [UInt8]?
+
+    mutating func record(matched: Bool, signature: [UInt8]?, threshold: Double) -> Bool {
+        guard matched else {
+            reset()
+            return false
+        }
+        count += 1
+        let stable = signature.flatMap { current in
+            previousSignature.map { Channel.breakScreenDifference($0, current) <= threshold }
+        } ?? false
+        previousSignature = signature
+        return stable
+    }
+
+    mutating func reset() {
+        count = 0
+        previousSignature = nil
     }
 }
 
