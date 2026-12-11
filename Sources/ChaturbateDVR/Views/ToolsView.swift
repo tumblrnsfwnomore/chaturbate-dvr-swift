@@ -37,7 +37,7 @@ struct ToolsView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 260)
+                .fixedSize()
             }
             switch selectedTool {
             case .breakScreens: breakScreenView
@@ -83,6 +83,13 @@ struct ToolsView: View {
         .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
     }
 
+    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline)
+            content()
+        }
+    }
+
     private func statCard(_ title: String, _ value: String, tint: Color = .primary) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(value).font(.title2.weight(.semibold)).foregroundStyle(tint)
@@ -101,12 +108,18 @@ struct ToolsView: View {
                 .foregroundStyle(.secondary)
             HStack {
                 Stepper("Last \(auditDays) day\(auditDays == 1 ? "" : "s")", value: $auditDays, in: 1...31)
-                    .frame(width: 150)
+                    .fixedSize()
                     .disabled(audit.isRunning)
                 Toggle("All sessions", isOn: $auditAllSessions)
                     .help("Include every session in the period instead of only the newest one.")
                     .disabled(audit.isRunning)
                 Spacer()
+                if let text = audit.result?.text, audit.phase == .finished {
+                    Button("Copy Report") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                    }
+                }
                 if audit.isRunning {
                     ProgressView().controlSize(.small)
                     Button("Cancel") { audit.cancel() }
@@ -119,6 +132,7 @@ struct ToolsView: View {
             case .idle:
                 ContentUnavailableView("No audit yet", systemImage: "waveform.path.ecg",
                                        description: Text("Choose a period and run the audit."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .running:
                 banner(icon: "hourglass", tint: .blue, title: "Reading OCR logs…")
                 Spacer()
@@ -141,24 +155,18 @@ struct ToolsView: View {
         if let notice = result.notice {
             ContentUnavailableView("Nothing to report", systemImage: "doc.text.magnifyingglass",
                                    description: Text(notice))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Text(result.scope).font(.callout).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Copy Report") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(result.text, forType: .string)
-                        }
-                    }
+                    Text(result.scope).font(.callout).foregroundStyle(.secondary)
                     HStack(spacing: 10) {
                         statCard("OCR attempts", "\(result.attempts)")
                         statCard("Skipped", String(format: "%.1f%%", result.skipPercent))
                         statCard("Timeouts", "\(result.timeouts)", tint: result.timeouts > 0 ? .orange : .primary)
                         statCard("Failures", "\(result.failures)", tint: result.failures > 0 ? .red : .primary)
                     }
-                    GroupBox("Channels") {
+                    section("Channels") {
                         Table(result.channels) {
                             TableColumn("Channel", value: \.name)
                             TableColumn("Started") { Text("\($0.started)") }
@@ -169,10 +177,10 @@ struct ToolsView: View {
                             TableColumn("Timeouts") { Text("\($0.timeouts)") }
                             TableColumn("Failures") { Text("\($0.failures)") }
                         }
-                        .frame(height: min(320, CGFloat(result.channels.count) * 28 + 40))
+                        .frame(height: min(360, CGFloat(result.channels.count) * 24 + 36))
                     }
                     if !result.timeoutDetails.isEmpty {
-                        GroupBox("Timeouts (\(result.timeoutDetails.count) of \(result.timeoutDetailsTotal))") {
+                        section("Timeouts (\(result.timeoutDetails.count) of \(result.timeoutDetailsTotal))") {
                             Table(result.timeoutDetails) {
                                 TableColumn("Time", value: \.timestamp)
                                 TableColumn("Channel", value: \.channel)
@@ -180,11 +188,11 @@ struct ToolsView: View {
                                 TableColumn("Run ms") { Text($0.executionMs.map(String.init) ?? "–") }
                                 TableColumn("Delay ms") { Text($0.handlerDelayMs.map(String.init) ?? "–") }
                             }
-                            .frame(height: min(320, CGFloat(result.timeoutDetails.count) * 28 + 40))
+                            .frame(height: min(360, CGFloat(result.timeoutDetails.count) * 24 + 36))
                         }
                     }
                     if !result.configurations.isEmpty {
-                        GroupBox("Configurations (\(result.configurationsTotal))") {
+                        section("Configurations (\(result.configurationsTotal))") {
                             VStack(alignment: .leading, spacing: 4) {
                                 ForEach(result.configurations, id: \.self) {
                                     Text($0).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
@@ -209,13 +217,13 @@ struct ToolsView: View {
                     Text("All channels").tag("")
                     ForEach(channelNames.sorted(), id: \.self) { name in Text(name).tag(name) }
                 }
-                .frame(width: 220)
+                .fixedSize()
                 Stepper("Recordings: \(limit)", value: $limit, in: 1...500, step: 10)
-                    .frame(width: 180)
+                    .fixedSize()
                 Stepper("Tail: \(tail)s", value: $tail, in: 120...1800, step: 60)
-                    .frame(width: 160)
+                    .fixedSize()
                 Stepper("Interval: \(interval)s", value: $interval, in: 5...60, step: 5)
-                    .frame(width: 170)
+                    .fixedSize()
                 Toggle("Rescan", isOn: $force)
                 Spacer()
                 if scanner.isRunning {
@@ -237,6 +245,7 @@ struct ToolsView: View {
             if scanner.phase == .idle {
                 ContentUnavailableView("No scan yet", systemImage: "magnifyingglass",
                                        description: Text("Scans are read-only and run in a separate Tools process. Saving replaces the channel's existing template."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HSplitView {
                     candidateList.frame(minWidth: 420)
@@ -277,6 +286,7 @@ struct ToolsView: View {
             if scanner.candidates.isEmpty {
                 ContentUnavailableView(scanner.isRunning ? "Looking for candidates…" : "No candidates",
                                        systemImage: "photo.on.rectangle")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(scanner.candidates) { candidate in
                     candidateRow(candidate)
