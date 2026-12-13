@@ -16,6 +16,7 @@ struct SettingsView: View {
     @State private var sleepTimerLabel: String = ""
     @State private var showingLoginSheet = false
     @State private var breakOCRKeywordsText: String = ""
+    @State private var availableRecordingStorage: String = "Checking…"
     
     var body: some View {
         VStack(spacing: 0) {
@@ -82,6 +83,44 @@ struct SettingsView: View {
                                     }
                                     .buttonStyle(.bordered)
                                 }
+                            }
+
+                            Divider()
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("Minimum Free Space")
+                                        .font(.subheadline)
+                                        .fontWeight(.medium)
+                                    Spacer()
+                                    Stepper(value: Binding(
+                                        get: { manager.appConfig.minimumFreeSpaceGB },
+                                        set: {
+                                            manager.appConfig.minimumFreeSpaceGB = max(0, min(500, $0))
+                                            manager.saveAppConfig()
+                                            refreshRecordingStorage()
+                                        }
+                                    ), in: 0...500) {
+                                        Text(manager.appConfig.minimumFreeSpaceGB == 0
+                                             ? "Disabled"
+                                             : "\(manager.appConfig.minimumFreeSpaceGB) GB")
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                Text("New recordings and file rollovers stop before reducing the output volume below this reserve.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Text("Available now: \(availableRecordingStorage)")
+                                    .font(.caption2)
+                                    .foregroundColor(
+                                        manager.appConfig.minimumFreeSpaceGB > 0
+                                            && RecordingStoragePolicy.isBlocked(
+                                                availableBytes: availableRecordingStorageBytes,
+                                                minimumFreeSpaceGB: manager.appConfig.minimumFreeSpaceGB
+                                            )
+                                            ? .orange
+                                            : .secondary
+                                    )
                             }
                         }
                         .padding(16)
@@ -210,7 +249,7 @@ struct SettingsView: View {
                                         .fontWeight(.medium)
                                 }
                                 .toggleStyle(.switch)
-                                Text("Records each session with one ffmpeg process using copied timestamps, instead of writing segments directly. A separate preview process supplies thumbnails and break detection. Applies to new recordings only.")
+                                Text("Records each session with one ffmpeg process using copied timestamps, instead of writing segments directly. The same process supplies periodic thumbnail and break-detection frames. If the CDN rejects ffmpeg input, the app automatically falls back to segmented recording. Applies to new recordings only.")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                             }
@@ -663,6 +702,7 @@ struct SettingsView: View {
         }
         .onAppear {
             outputDirectory = manager.appConfig.outputDirectory
+            refreshRecordingStorage()
             webServerPortString = String(manager.appConfig.webServerPort)
             breakOCRKeywordsText = manager.appConfig.breakScreenOCRKeywords.joined(separator: "\n")
             updateSleepTimerLabel()
@@ -728,7 +768,27 @@ struct SettingsView: View {
         diagnosticsTimer?.invalidate()
         diagnosticsTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
             refreshDiagnostics()
+            refreshRecordingStorage()
             updateSleepTimerLabel()
+        }
+    }
+
+    @State private var availableRecordingStorageBytes: Int64 = .max
+
+    private func refreshRecordingStorage() {
+        do {
+            let status = try RecordingStoragePolicy.check(
+                outputDirectory: manager.appConfig.getOutputPath(),
+                minimumFreeSpaceGB: manager.appConfig.minimumFreeSpaceGB
+            )
+            availableRecordingStorageBytes = status.availableBytes
+            let formatter = ByteCountFormatter()
+            formatter.allowedUnits = [.useGB, .useMB]
+            formatter.countStyle = .file
+            availableRecordingStorage = formatter.string(fromByteCount: status.availableBytes)
+        } catch {
+            availableRecordingStorageBytes = 0
+            availableRecordingStorage = "Unavailable"
         }
     }
 

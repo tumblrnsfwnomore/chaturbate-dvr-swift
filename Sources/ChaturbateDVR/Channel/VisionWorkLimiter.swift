@@ -8,6 +8,7 @@ final class VisionWorkLimiter: @unchecked Sendable {
     private let lock = NSLock()
     private let limit: Int
     private var activeKeys: Set<UUID> = []
+    private var waiters: [(key: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
 
     init(limit: Int) {
         precondition(limit > 0)
@@ -32,6 +33,39 @@ final class VisionWorkLimiter: @unchecked Sendable {
         }
     }
 
+    func enqueue<T: Sendable>(
+        key: UUID,
+        operation: @escaping @Sendable () -> T
+    ) async -> Task<T, Never>? {
+        let acquired = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(returning: false)
+                } else if activeKeys.count < limit, activeKeys.insert(key).inserted {
+                    lock.unlock()
+                    continuation.resume(returning: true)
+                } else {
+                    waiters.append((key: key, continuation: continuation))
+                    lock.unlock()
+                }
+            }
+        } onCancel: {
+            cancelWaiter(key: key)
+        }
+
+        guard acquired, !Task.isCancelled else {
+            if acquired { finish(key: key) }
+            return nil
+        }
+
+        return Task.detached(priority: .utility) { [self] in
+            defer { finish(key: key) }
+            return operation()
+        }
+    }
+
     func snapshot(key: UUID) -> (active: Int, limit: Int, keyIsActive: Bool) {
         lock.lock()
         defer { lock.unlock() }
@@ -40,7 +74,29 @@ final class VisionWorkLimiter: @unchecked Sendable {
 
     private func finish(key: UUID) {
         lock.lock()
-        activeKeys.remove(key)
+        let removed = activeKeys.remove(key)
+        guard removed != nil else {
+            lock.unlock()
+            return
+        }
+        if let next = waiters.first {
+            waiters.removeFirst()
+            activeKeys.insert(next.key)
+            lock.unlock()
+            next.continuation.resume(returning: true)
+            return
+        }
         lock.unlock()
+    }
+
+    private func cancelWaiter(key: UUID) {
+        lock.lock()
+        guard let index = waiters.firstIndex(where: { $0.key == key }) else {
+            lock.unlock()
+            return
+        }
+        let continuation = waiters.remove(at: index).continuation
+        lock.unlock()
+        continuation.resume(returning: false)
     }
 }

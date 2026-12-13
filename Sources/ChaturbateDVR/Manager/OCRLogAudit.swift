@@ -11,6 +11,7 @@ struct OCRAuditResult: Codable {
         var id: String { name }
         var name: String
         var started = 0
+        var queued = 0
         var completed = 0
         var averageMs = 0
         var p95Ms = 0
@@ -22,6 +23,13 @@ struct OCRAuditResult: Codable {
         var circuit = 0
         var templatesSaved = 0
         var templatesMatched = 0
+        var averageConfidence = 0.0
+        var p95Confidence = 0.0
+        var noText = 0
+        var lowConfidence = 0
+        var mediumConfidence = 0
+        var highConfidence = 0
+        var accurateFallbacks = 0
     }
 
     struct TimeoutRow: Codable, Identifiable {
@@ -70,6 +78,7 @@ enum OCRLogAudit {
 
     private struct Row {
         var started = 0
+        var queued = 0
         var completed = 0
         var skipped = 0
         var timeouts = 0
@@ -78,6 +87,12 @@ enum OCRLogAudit {
         var circuit = 0
         var saved = 0
         var templateMatches = 0
+        var confidence: [Double] = []
+        var noText = 0
+        var lowConfidence = 0
+        var mediumConfidence = 0
+        var highConfidence = 0
+        var accurateFallbacks = 0
         var elapsed: [Int] = []
     }
 
@@ -156,13 +171,30 @@ enum OCRLogAudit {
                 let settings = keys.compactMap { key in field(key, in: message).map { "\(key)=\($0)" } }
                 configurations.insert("build=\(build) \(settings.joined(separator: " "))")
             }
-            if message.hasPrefix("started ") {
+            if message.hasPrefix("queued ") {
+                row.queued += 1
+            } else if message.hasPrefix("started ") {
                 row.started += 1
                 if let value = field("contention_ms", in: message).flatMap(Int.init), value > 0 { contention.append(value) }
             } else if message.hasPrefix("completed ") {
                 row.completed += 1
                 if let elapsed = field("elapsed_ms", in: message).flatMap(Int.init) { row.elapsed.append(elapsed) }
                 if field("matched", in: message) == "true" { row.matched += 1 }
+                if field("accurate_fallback", in: message) == "true" { row.accurateFallbacks += 1 }
+                let observations = field("observations", in: message).flatMap(Int.init)
+                let loggedConfidence = field("max_confidence", in: message).flatMap(Double.init)
+                if observations == 0, (loggedConfidence ?? 0) == 0 {
+                    row.noText += 1
+                } else if let confidence = loggedConfidence {
+                    row.confidence.append(confidence)
+                    if confidence < 0.45 {
+                        row.lowConfidence += 1
+                    } else if confidence < 0.80 {
+                        row.mediumConfidence += 1
+                    } else {
+                        row.highConfidence += 1
+                    }
+                }
             } else if message.hasPrefix("skipped ") {
                 row.skipped += 1
             } else if message.hasPrefix("timeout ") {
@@ -191,15 +223,21 @@ enum OCRLogAudit {
         for name in rows.keys.sorted() {
             guard let row = rows[name] else { continue }
             let elapsed = row.elapsed.sorted()
+            let confidence = row.confidence.sorted()
             result.channels.append(OCRAuditResult.ChannelRow(
-                name: name, started: row.started, completed: row.completed,
+                name: name, started: row.started, queued: row.queued, completed: row.completed,
                 averageMs: elapsed.isEmpty ? 0 : elapsed.reduce(0, +) / elapsed.count,
                 p95Ms: elapsed.isEmpty ? 0 : elapsed[max(0, Int(Double(elapsed.count) * 0.95) - 1)],
                 maxMs: elapsed.last ?? 0, matches: row.matched, skips: row.skipped,
                 timeouts: row.timeouts, failures: row.failures, circuit: row.circuit,
-                templatesSaved: row.saved, templatesMatched: row.templateMatches))
+                templatesSaved: row.saved, templatesMatched: row.templateMatches,
+                averageConfidence: confidence.isEmpty ? 0 : confidence.reduce(0, +) / Double(confidence.count),
+                p95Confidence: confidence.isEmpty ? 0 : confidence[max(0, Int(Double(confidence.count) * 0.95) - 1)],
+                noText: row.noText, lowConfidence: row.lowConfidence,
+                mediumConfidence: row.mediumConfidence, highConfidence: row.highConfidence,
+                accurateFallbacks: row.accurateFallbacks))
         }
-        let starts = rows.values.reduce(0) { $0 + $1.started }
+        let starts = rows.values.reduce(0) { $0 + max($1.queued, $1.started) }
         result.skips = rows.values.reduce(0) { $0 + $1.skipped }
         result.attempts = starts + result.skips
         result.skipPercent = result.attempts == 0 ? 0 : 100 * Double(result.skips) / Double(result.attempts)
@@ -229,9 +267,16 @@ enum OCRLogAudit {
 
     private static func render(_ result: OCRAuditResult) -> String {
         var lines = ["OCR audit: last \(result.days) day(s), \(result.scope)", "",
-                     "Channel | Started | Completed | Avg / p95 / max | Matches | Skips | Timeouts | Failures | Circuit | Templates saved/matched"]
+                     "Channel | Queued | Started | Completed | Avg / p95 / max | Matches | Quality none/low/med/high | Confidence avg/p95 | Accurate fallback | Skips | Timeouts | Failures | Circuit | Templates saved/matched"]
         for row in result.channels {
-            lines.append("\(row.name) | \(row.started) | \(row.completed) | \(row.averageMs)/\(row.p95Ms)/\(row.maxMs) ms | \(row.matches) | \(row.skips) | \(row.timeouts) | \(row.failures) | \(row.circuit) | \(row.templatesSaved)/\(row.templatesMatched)")
+            lines.append(
+                "\(row.name) | \(max(row.queued, row.started)) | \(row.started) | \(row.completed) | "
+                    + "\(row.averageMs)/\(row.p95Ms)/\(row.maxMs) ms | \(row.matches) | "
+                    + "\(row.noText)/\(row.lowConfidence)/\(row.mediumConfidence)/\(row.highConfidence) | "
+                    + "\(String(format: "%.2f/%.2f", row.averageConfidence, row.p95Confidence)) | "
+                    + "\(row.accurateFallbacks) | \(row.skips) | \(row.timeouts) | \(row.failures) | "
+                    + "\(row.circuit) | \(row.templatesSaved)/\(row.templatesMatched)"
+            )
         }
         lines += ["", "Live attempts: \(result.attempts); skips: \(result.skips) (\(String(format: "%.1f", result.skipPercent))%); timeouts: \(result.timeouts); failures: \(result.failures).",
                   "Timing averages and maxima include completed live requests only. Preflight diagnostic events: \(result.preflightEvents)."]

@@ -318,6 +318,7 @@ struct AppConfig: Codable {
     var framerate: Int = 30
     var resolution: Int = 1080
     var outputDirectory: String = ""
+    var minimumFreeSpaceGB: Int = 10
     var pattern: String = "{{.Username}}_{{.Year}}-{{.Month}}-{{.Day}}_{{.Hour}}-{{.Minute}}-{{.Second}}{{if .Sequence}}_{{.Sequence}}{{end}}"
     var maxDuration: Int = 0
     var maxFilesize: Int = 0
@@ -338,7 +339,7 @@ struct AppConfig: Codable {
     // OCR requests are optional, rate-limited, and isolated from person detection.
     var breakScreenOCREnabled: Bool = true
     var breakScreenOCRIntervalSeconds: Int = 30
-    var breakScreenOCRTimeoutSeconds: Int = 3
+    var breakScreenOCRTimeoutSeconds: Int = 5
     var breakScreenOCRRequiredMatches: Int = 2
     var breakScreenOCRCircuitFailures: Int = 3
     var breakScreenOCRCircuitCooldownMinutes: Int = 15
@@ -360,6 +361,7 @@ struct AppConfig: Codable {
         framerate = try container.decodeIfPresent(Int.self, forKey: .framerate) ?? 30
         resolution = try container.decodeIfPresent(Int.self, forKey: .resolution) ?? 1080
         outputDirectory = try container.decodeIfPresent(String.self, forKey: .outputDirectory) ?? ""
+        minimumFreeSpaceGB = try container.decodeIfPresent(Int.self, forKey: .minimumFreeSpaceGB) ?? 10
         pattern = try container.decodeIfPresent(String.self, forKey: .pattern) ?? "{{.Username}}_{{.Year}}-{{.Month}}-{{.Day}}_{{.Hour}}-{{.Minute}}-{{.Second}}{{if .Sequence}}_{{.Sequence}}{{end}}"
         maxDuration = try container.decodeIfPresent(Int.self, forKey: .maxDuration) ?? 0
         maxFilesize = try container.decodeIfPresent(Int.self, forKey: .maxFilesize) ?? 0
@@ -380,7 +382,7 @@ struct AppConfig: Codable {
         breakAnalysisIntervalSeconds = try container.decodeIfPresent(Int.self, forKey: .breakAnalysisIntervalSeconds) ?? 10
         breakScreenOCREnabled = try container.decodeIfPresent(Bool.self, forKey: .breakScreenOCREnabled) ?? true
         breakScreenOCRIntervalSeconds = try container.decodeIfPresent(Int.self, forKey: .breakScreenOCRIntervalSeconds) ?? 30
-        breakScreenOCRTimeoutSeconds = try container.decodeIfPresent(Int.self, forKey: .breakScreenOCRTimeoutSeconds) ?? 3
+        breakScreenOCRTimeoutSeconds = try container.decodeIfPresent(Int.self, forKey: .breakScreenOCRTimeoutSeconds) ?? 5
         breakScreenOCRRequiredMatches = try container.decodeIfPresent(Int.self, forKey: .breakScreenOCRRequiredMatches) ?? 2
         breakScreenOCRCircuitFailures = try container.decodeIfPresent(Int.self, forKey: .breakScreenOCRCircuitFailures) ?? 3
         breakScreenOCRCircuitCooldownMinutes = try container.decodeIfPresent(Int.self, forKey: .breakScreenOCRCircuitCooldownMinutes) ?? 15
@@ -404,7 +406,7 @@ struct AppConfig: Codable {
     }
     
     private enum CodingKeys: String, CodingKey {
-        case framerate, resolution, outputDirectory, pattern
+        case framerate, resolution, outputDirectory, minimumFreeSpaceGB, pattern
         case maxDuration, maxFilesize, interval
         case authMode, selectedBrowser
         case inAppCookies, inAppUserAgent, loggedInUsername, hasCompletedOnboarding

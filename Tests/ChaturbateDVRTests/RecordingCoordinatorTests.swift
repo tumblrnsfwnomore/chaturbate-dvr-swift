@@ -170,6 +170,7 @@ final class RecordingCoordinatorTests: XCTestCase {
     func testBreakScreenOCRDefaultKeywordsArePrepopulated() {
         let config = AppConfig()
         XCTAssertFalse(config.breakScreenOCRKeywords.isEmpty)
+        XCTAssertEqual(config.breakScreenOCRTimeoutSeconds, 5)
         XCTAssertTrue(config.breakScreenOCRKeywords.contains("Livestream ending"))
         XCTAssertTrue(config.breakScreenOCRKeywords.contains("Thanks for watching"))
         XCTAssertTrue(config.breakScreenOCRKeywords.contains("I'm offline"))
@@ -191,6 +192,10 @@ final class RecordingCoordinatorTests: XCTestCase {
         XCTAssertTrue(Channel.containsBreakScreenMessage("I WILL BE RIGHT BACK"))
         XCTAssertTrue(Channel.containsBreakScreenMessage("tokens | stream is over"))
         XCTAssertTrue(Channel.containsBreakScreenMessage("AFK for a bit", additionalKeywords: ["AFK for a bit"]))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("I WILL BE R1GHT BACK"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("B R B"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("8R8"))
+        XCTAssertTrue(Channel.containsBreakScreenMessage("G0ING OFFL1NE"))
         XCTAssertFalse(Channel.containsBreakScreenMessage("Interactive live show"))
     }
 
@@ -227,6 +232,24 @@ final class RecordingCoordinatorTests: XCTestCase {
     func testKnownBreakScreenPreflightOnlyGatesAutomaticRecordings() {
         XCTAssertTrue(Channel.shouldCheckKnownBreakScreenBeforeRecording(isManual: false))
         XCTAssertFalse(Channel.shouldCheckKnownBreakScreenBeforeRecording(isManual: true))
+    }
+
+    func testVisualBreakRecoveryWaitsForSavedScreenToDisappear() {
+        XCTAssertTrue(
+            Channel.shouldWaitForBreakScreenToDisappear(
+                reason: "Break detection: saved screen matched"
+            )
+        )
+        XCTAssertTrue(
+            Channel.shouldWaitForBreakScreenToDisappear(
+                reason: "Break detection: known screen or message before automatic recording"
+            )
+        )
+        XCTAssertFalse(
+            Channel.shouldWaitForBreakScreenToDisappear(
+                reason: "Break detection: no person + minimal motion"
+            )
+        )
     }
 
     func testPausedStatusWaitOnlyWakesWhenRecordingIsReenabled() {

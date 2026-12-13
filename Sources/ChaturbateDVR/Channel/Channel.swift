@@ -1496,6 +1496,7 @@ actor Channel {
         let text: String
         let observationCount: Int
         let maximumConfidence: Float
+        let usedAccurateFallback: Bool
         let failureDescription: String?
     }
 
@@ -1684,7 +1685,6 @@ actor Channel {
     private var breakScreenOCRGeneration: UInt64 = 0
     private var isBreakScreenOCRRunning: Bool = false
     private var lastBreakScreenOCRAttemptAt: Date = .distantPast
-    private var ocrContentionStartedAt: TimeInterval?
     private var breakScreenOCRConsecutiveFailures: Int = 0
     private var breakScreenOCRCircuitOpenUntil: Date = .distantPast
     private var lastOCRFailureLogAt: Date = .distantPast
@@ -1709,6 +1709,7 @@ actor Channel {
     private var currentRecordingTimingSuspect: Bool = false
     private var currentRecordingTimingIssueReasons: Set<String> = []
     private var lastRecordingProgressPersistAt: Date = .distantPast
+    private var lastStorageCapacityCheckAt: Date = .distantPast
     private var isFirstCheck: Bool = true
     private var isInGlobalRecordingPauseMode: Bool = false
     
@@ -1728,9 +1729,9 @@ actor Channel {
     private var isManualRecordingRequest: Bool = false
     private var recordingOfflineConfirmation = RecordingOfflineConfirmation()
     private var singlePassProcess: Process?
-    private var singlePassSidecarProcess: Process?
     private var singlePassPreviewPath: String?
     private var singlePassRecordLogPath: String?
+    private var singlePassRelay: LocalHLSRelay?
     
     init(
         config: ChannelConfig,
@@ -1762,6 +1763,7 @@ actor Channel {
 
     func updateAppConfig(_ newAppConfig: AppConfig) {
         appConfig = newAppConfig
+        lastStorageCapacityCheckAt = .distantPast
         client = ChaturbateClient(config: newAppConfig)
         mediaHTTPClient = HTTPClient(config: newAppConfig)
     }
@@ -2708,6 +2710,13 @@ actor Channel {
                         waitTime = max(waitTime, 30 * 60)
                         addLog("\(cbError.localizedDescription). Retrying in \(formatWaitTime(waitTime))")
                         cloudflareBlockCount = 0
+                    case .recordingBreakHold(let reason):
+                        waitTime = min(waitTime, 45)
+                        markChannelValid()
+                        markChannelOnlineNow()
+                        isChecking = false
+                        addLog("\(reason). Channel remains online; automatic recording will retry in \(formatWaitTime(waitTime))")
+                        cloudflareBlockCount = 0
                     case .channelOffline:
                         let breakReason = consumePendingBreakOfflineReason()
                         if breakReason != nil {
@@ -2816,6 +2825,11 @@ actor Channel {
                         isChecking = false
                         waitTime = max(waitTime, 30)  // Add minimum backoff on slot failure
                         addLog("Slot request failed (timeout or unavailable). Retrying in \(formatWaitTime(waitTime))")
+                        cloudflareBlockCount = 0
+                    case .storageLimitReached, .storageCapacityUnavailable:
+                        waitTime = max(waitTime, 60)
+                        isChecking = false
+                        addLog("\(cbError.localizedDescription). Retrying in \(formatWaitTime(waitTime))")
                         cloudflareBlockCount = 0
                     default:
                         addLog("Error: \(cbError.localizedDescription). Retrying in \(formatWaitTime(waitTime))")
@@ -2980,7 +2994,9 @@ actor Channel {
         }
         if (!isManualRecordingRequest || manualBreakOverrideActive),
            await shouldRemainOnBreakBeforeRecording(hlsSource: stream.hlsSource) {
-            throw ChaturbateError.channelOffline
+            throw ChaturbateError.recordingBreakHold(
+                pendingBreakOfflineReason ?? "Break detection: automatic recording remains held"
+            )
         }
 
         // Check is complete, now we're in recording mode
@@ -3003,16 +3019,6 @@ actor Channel {
                     activeHlsSource = refreshedStream.hlsSource
                     liveStreamURL = refreshedStream.hlsSource
 
-                    if Self.shouldCheckKnownBreakScreenBeforeRecording(isManual: isManualRecordingRequest),
-                       try await knownBreakScreenIsVisible(hlsSource: activeHlsSource) {
-                        breakEnforced = true
-                        breakEnforcedAt = Date()
-                        pendingBreakOfflineReason = "Break detection: known screen or message before automatic recording"
-                        addLog("Known break screen detected before automatic recording; waiting for a different stream frame")
-                        throw ChaturbateError.channelOffline
-                    }
-                    try Task.checkCancellation()
-
                     let playlist = try await withRequestSlot(priority: .high) {
                         try await client.getPlaylist(
                             hlsSource: activeHlsSource,
@@ -3020,6 +3026,17 @@ actor Channel {
                             framerate: config.framerate
                         )
                     }
+
+                    if Self.shouldCheckKnownBreakScreenBeforeRecording(isManual: isManualRecordingRequest),
+                       try await knownBreakScreenIsVisible(playlist: playlist) {
+                        breakEnforced = true
+                        breakEnforcedAt = Date()
+                        pendingBreakOfflineReason = "Break detection: known screen or message before automatic recording"
+                        addLog("Known break screen detected before automatic recording; waiting for a different stream frame")
+                        throw ChaturbateError.recordingBreakHold(pendingBreakOfflineReason!)
+                    }
+                    try Task.checkCancellation()
+
                     activeAudioPlaylistURL = playlist.audioPlaylistURL
 
                     endWaitingForSlotMonitoring()
@@ -3047,7 +3064,25 @@ actor Channel {
                     }
 
                     if appConfig.singlePassRecordingEnabled {
-                        try await recordSinglePass(playlist: playlist)
+                        do {
+                            try await recordSinglePass(playlist: playlist)
+                        } catch SinglePassFailure.inputAccessDenied {
+                            closeCurrentFile(resetStats: true)
+                            addLog("Single-pass input was rejected by the CDN; switching this session to segmented recording")
+                            let refreshedStream = try await withRequestSlot(priority: .high) {
+                                try await client.getStream(username: config.username)
+                            }
+                            let fallbackPlaylist = try await withRequestSlot(priority: .high) {
+                                try await client.getPlaylist(
+                                    hlsSource: refreshedStream.hlsSource,
+                                    resolution: config.resolution,
+                                    framerate: config.framerate
+                                )
+                            }
+                            liveStreamURL = refreshedStream.hlsSource
+                            activeAudioPlaylistURL = fallbackPlaylist.audioPlaylistURL
+                            try await watchSegments(playlist: fallbackPlaylist)
+                        }
                     } else {
                         if playlist.audioPlaylistURL != nil {
                             addLog("Split audio playlist detected; recording audio sidecar for final MP4 mux")
@@ -3468,7 +3503,8 @@ actor Channel {
 
     /// Records the stream with one ffmpeg process that copies packets and keeps source timestamps,
     /// avoiding the separate video/audio files and estimated retiming used by the segment path.
-    /// A sidecar ffmpeg writes a periodic preview frame that feeds break and person detection.
+    /// A second output from that process writes a periodic preview frame that feeds break and
+    /// person detection without opening a duplicate HLS session.
     private func recordSinglePass(playlist: Playlist) async throws {
         addLog("Single-pass recording enabled; segment preview buffer is skipped for this session")
         var sessionProgress = SinglePassSessionProgress()
@@ -3512,11 +3548,40 @@ actor Channel {
         case sessionLimit(String)
     }
 
+    private enum SinglePassFailure: Error {
+        case inputAccessDenied
+    }
+
+    static func shouldFallbackFromSinglePass(errorLines: [String]) -> Bool {
+        errorLines.contains { line in
+            let normalized = line.lowercased()
+            return normalized.contains("403")
+                && (normalized.contains("forbidden") || normalized.contains("access denied"))
+        }
+    }
+
     static func singlePassRecordingArguments(
-        playlist: Playlist, userAgent: String, cookies: String, workingPath: String
+        playlist: Playlist,
+        userAgent: String,
+        cookies: String,
+        workingPath: String,
+        previewPath: String? = nil
     ) -> [String] {
-        let inputOptions = ["-user_agent", userAgent]
-            + (cookies.isEmpty ? [] : ["-headers", "Cookie: \(cookies)\r\n"])
+        var headers = [
+            "X-Requested-With: XMLHttpRequest",
+            "Accept: application/vnd.apple.mpegurl, application/x-mpegURL, video/mp2t, video/mp4, */*",
+            "Cache-Control: no-cache",
+            "Pragma: no-cache",
+        ]
+        if !cookies.isEmpty {
+            headers.insert("Cookie: \(cookies)", at: 0)
+        }
+        let inputOptions = [
+            "-user_agent", userAgent,
+            "-headers", headers.joined(separator: "\r\n") + "\r\n",
+            "-allowed_extensions", "ALL",
+            "-f", "hls",
+        ]
         var args = ["-hide_banner", "-nostdin", "-loglevel", "error"]
             + inputOptions + ["-i", playlist.playlistURL]
         if let audioURL = playlist.audioPlaylistURL {
@@ -3524,11 +3589,18 @@ actor Channel {
         } else {
             args += ["-map", "0:v:0", "-map", "0:a:0?"]
         }
-        return args + [
+        args += [
             "-copyts", "-start_at_zero", "-fflags", "+genpts", "-c", "copy",
             "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
             "-f", "mp4", "-y", workingPath,
         ]
+        if let previewPath {
+            args += [
+                "-map", "0:v:0", "-an", "-vf", "fps=1/5", "-update", "1",
+                "-q:v", "5", "-f", "image2", "-y", previewPath,
+            ]
+        }
+        return args
     }
 
     private func startSinglePassFile(playlist: Playlist) async throws {
@@ -3546,26 +3618,34 @@ actor Channel {
         }
 
         let userAgent = appConfig.getUserAgent()
-        let cookies = await appConfig.getCookies()
-        let headerArgs: [String] = cookies.isEmpty ? [] : ["-headers", "Cookie: \(cookies)\r\n"]
-        let commonInputArgs = ["-hide_banner", "-nostdin", "-loglevel", "error", "-user_agent", userAgent] + headerArgs
+        let previewPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ctbdvr-preview-\(UUID().uuidString).jpg").path
+        singlePassPreviewPath = previewPath
 
+        let relay = LocalHLSRelay(httpClient: mediaHTTPClient)
+        _ = try await relay.start()
+        singlePassRelay = relay
+        let relayPlaylist = Playlist(
+            playlistURL: try relay.localURL(for: playlist.playlistURL),
+            audioPlaylistURL: try playlist.audioPlaylistURL.map { try relay.localURL(for: $0) },
+            rootURL: playlist.rootURL,
+            resolution: playlist.resolution,
+            framerate: playlist.framerate,
+            codecs: playlist.codecs,
+            audioLikelyPresent: playlist.audioLikelyPresent
+        )
         let recordArgs = Self.singlePassRecordingArguments(
-            playlist: playlist, userAgent: userAgent, cookies: cookies, workingPath: workingPath
+            playlist: relayPlaylist,
+            userAgent: userAgent,
+            cookies: "",
+            workingPath: workingPath,
+            previewPath: previewPath
         )
         let recordLogPath = FileManager.default.temporaryDirectory
             .appendingPathComponent("ctbdvr-singlepass-\(UUID().uuidString).log").path
         singlePassRecordLogPath = recordLogPath
         singlePassProcess = try launchSinglePassFFmpeg(arguments: recordArgs, errorLogPath: recordLogPath)
-
-        let previewPath = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ctbdvr-preview-\(UUID().uuidString).jpg").path
-        singlePassPreviewPath = previewPath
-        singlePassSidecarProcess = try launchSinglePassFFmpeg(arguments: commonInputArgs + [
-            "-i", playlist.playlistURL, "-an", "-vf", "fps=1/5", "-update", "1", "-q:v", "5",
-            "-f", "image2", "-y", previewPath,
-        ])
-        addLog("Single-pass ffmpeg started; analysis sidecar sampling every 5s")
+        addLog("Single-pass ffmpeg started; preview output sampling every 5s")
     }
 
     private func launchSinglePassFFmpeg(arguments: [String], errorLogPath: String? = nil) throws -> Process {
@@ -3612,8 +3692,11 @@ actor Channel {
 
         while !Task.isCancelled && (config.isAutoRecordEnabled || isManualRecordingRequest) && !shouldBlockRecordingThisSession && (appConfig.recordingEnabled || isManualRecordingRequest) {
             if breakEnforced {
-                throw ChaturbateError.channelOffline
+                throw ChaturbateError.recordingBreakHold(
+                    pendingBreakOfflineReason ?? "Break detection: automatic recording remains held"
+                )
             }
+            try ensureRecordingStorageAvailable(force: false)
 
             let attributes = try? FileManager.default.attributesOfItem(atPath: workingPath)
             let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
@@ -3641,8 +3724,12 @@ actor Channel {
             if !recordProcess.isRunning {
                 let status = recordProcess.terminationStatus
                 addLog("Single-pass ffmpeg exited with status \(status)")
-                for line in singlePassErrorTail() {
+                let errorLines = singlePassErrorTail()
+                for line in errorLines {
                     addLog("ffmpeg: \(line)")
+                }
+                if Self.shouldFallbackFromSinglePass(errorLines: errorLines) {
+                    throw SinglePassFailure.inputAccessDenied
                 }
                 // A zero exit with real output usually means the stream ended cleanly.
                 if status == 0, size > 0 {
@@ -3668,13 +3755,10 @@ actor Channel {
     }
 
     private func stopSinglePassProcesses() async {
-        let sidecar = singlePassSidecarProcess
-        singlePassSidecarProcess = nil
-
         let recordProcess = singlePassProcess
         singlePassProcess = nil
 
-        let processes = [sidecar, recordProcess].compactMap { $0 }
+        let processes = [recordProcess].compactMap { $0 }
         for process in processes where process.isRunning {
             process.interrupt()
         }
@@ -3706,6 +3790,8 @@ actor Channel {
             try? FileManager.default.removeItem(atPath: recordLogPath)
         }
         singlePassRecordLogPath = nil
+        singlePassRelay?.stop()
+        singlePassRelay = nil
     }
 
     private func waitForFFmpegProcessesToExit(_ processes: [Process], timeout: TimeInterval) async {
@@ -3765,7 +3851,9 @@ actor Channel {
         while !Task.isCancelled && (config.isAutoRecordEnabled || isManualRecordingRequest) && !shouldBlockRecordingThisSession && (appConfig.recordingEnabled || isManualRecordingRequest) {
             // Exit recording if break detection has been triggered (still frame, no person, etc)
             if breakEnforced {
-                throw ChaturbateError.channelOffline
+                throw ChaturbateError.recordingBreakHold(
+                    pendingBreakOfflineReason ?? "Break detection: automatic recording remains held"
+                )
             }
 
             // A stalled playlist keeps answering without new segments, so nothing else ends the session.
@@ -4426,6 +4514,7 @@ actor Channel {
         if (!config.isAutoRecordEnabled && !isManualRecordingRequest) || shouldBlockRecordingThisSession {
             throw ChaturbateError.paused
         }
+        try ensureRecordingStorageAvailable(force: false)
 
         let normalizedSegment = normalizeFragmentDecodeTimeIfNeeded(data)
         let normalizedSegmentData = normalizedSegment.data
@@ -4495,7 +4584,9 @@ actor Channel {
                 await FileLogger.shared.logLiveThumbnailSuccess(channel: config.username)
             }
             if thumbnailResult.breakDetected {
-                throw ChaturbateError.channelOffline
+                throw ChaturbateError.recordingBreakHold(
+                    pendingBreakOfflineReason ?? "Break detection: automatic recording remains held"
+                )
             }
         }
         
@@ -4659,6 +4750,7 @@ actor Channel {
 
         let directory = fileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try ensureRecordingStorageAvailable(at: directory, force: true)
 
         if FileManager.default.fileExists(atPath: workingURL.path) {
             try FileManager.default.removeItem(at: workingURL)
@@ -4730,6 +4822,43 @@ actor Channel {
             )
             let waitingFor = singlePass ? "awaiting single-pass output" : "awaiting segments"
             addLog("Recording file created: \(fileExtension.uppercased()) (0 KB, \(waitingFor))")
+        }
+    }
+
+    private func ensureRecordingStorageAvailable(at directory: URL? = nil, force: Bool) throws {
+        guard appConfig.minimumFreeSpaceGB > 0 else { return }
+        if !force, Date().timeIntervalSince(lastStorageCapacityCheckAt) < 10 {
+            return
+        }
+
+        let outputDirectory: URL
+        if let directory {
+            outputDirectory = directory
+        } else if let currentWorkingFilename {
+            outputDirectory = URL(fileURLWithPath: currentWorkingFilename).deletingLastPathComponent()
+        } else {
+            let baseOutput = config.outputDirectory.isEmpty ? appConfig.getOutputPath() : config.outputDirectory
+            outputDirectory = URL(fileURLWithPath: baseOutput)
+        }
+
+        let status: RecordingStoragePolicy.Status
+        do {
+            status = try RecordingStoragePolicy.check(
+                outputDirectory: outputDirectory.path,
+                minimumFreeSpaceGB: appConfig.minimumFreeSpaceGB
+            )
+        } catch {
+            lastStorageCapacityCheckAt = Date()
+            throw ChaturbateError.storageCapacityUnavailable(outputDirectory.path)
+        }
+        lastStorageCapacityCheckAt = Date()
+
+        if status.isBlocked {
+            throw ChaturbateError.storageLimitReached(
+                availableBytes: status.availableBytes,
+                minimumBytes: status.minimumBytes,
+                path: outputDirectory.path
+            )
         }
     }
 
@@ -5146,8 +5275,61 @@ actor Channel {
             return normalizedKeyword.isEmpty ? nil : normalizedKeyword
         }
 
-        return (phrases + customPhrases).contains { normalized.contains($0) }
+        let allPhrases = phrases + customPhrases
+        return allPhrases.contains {
+            normalized.contains($0)
+                || ($0.count <= 4 && normalized.contains(spacedAcronym($0)))
+                || correctedOCRText(normalized).contains($0)
+                || containsFuzzyPhrase(normalized, phrase: $0)
+        }
             || normalized.split(separator: " ").contains("break")
+    }
+
+    nonisolated private static func spacedAcronym(_ phrase: String) -> String {
+        phrase.filter { !$0.isWhitespace }.map(String.init).joined(separator: " ")
+    }
+
+    nonisolated private static func correctedOCRText(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "0", with: "o")
+            .replacingOccurrences(of: "1", with: "i")
+            .replacingOccurrences(of: "5", with: "s")
+            .replacingOccurrences(of: "8", with: "b")
+    }
+
+    nonisolated private static func containsFuzzyPhrase(_ text: String, phrase: String) -> Bool {
+        guard phrase.count >= 6, text.count >= phrase.count - 1 else { return false }
+        let textCharacters = Array(text)
+        let target = Array(correctedOCRText(phrase))
+        for length in max(1, target.count - 1)...(target.count + 1) where length <= textCharacters.count {
+            for start in 0...(textCharacters.count - length) {
+                let candidate = String(textCharacters[start..<(start + length)])
+                if editDistance(candidate, correctedOCRText(phrase)) <= 1 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    nonisolated static func editDistance(_ lhs: String, _ rhs: String) -> Int {
+        let left = Array(lhs)
+        let right = Array(rhs)
+        var previous = Array(0...right.count)
+        var current = [Int](repeating: 0, count: right.count + 1)
+        for leftIndex in left.indices {
+            current[0] = leftIndex + 1
+            for rightIndex in right.indices {
+                let substitution = previous[rightIndex] + (left[leftIndex] == right[rightIndex] ? 0 : 1)
+                current[rightIndex + 1] = min(
+                    previous[rightIndex + 1] + 1,
+                    current[rightIndex] + 1,
+                    substitution
+                )
+            }
+            swap(&previous, &current)
+        }
+        return previous[right.count]
     }
 
     nonisolated static func shouldRollToNewRecordingFileAfterStreamChange(filesizeBytes: Int, durationSeconds: Double) -> Bool {
@@ -6075,7 +6257,6 @@ actor Channel {
         activePersonMotionSeconds = 0
         breakRecoveryPersonSamples = 0
         breakScreenOCRMatches.reset()
-        ocrContentionStartedAt = nil
         breakScreenVisualSamples = 0
         breakScreenOCRTask?.cancel()
         breakScreenOCRTask = nil
@@ -6132,11 +6313,17 @@ actor Channel {
         lastBreakAnalysisAt = nil
         // DO NOT reset lastBreakLumaFrame here - we need to preserve motion tracking
         // across preflight samples to detect static content (which is a stronger signal than person detection)
-        pendingBreakOfflineReason = nil
+        if !breakEnforced {
+            pendingBreakOfflineReason = nil
+        }
     }
 
     private func shouldRemainOnBreakBeforeRecording(hlsSource: String) async -> Bool {
         guard breakEnforced else { return false }
+
+        if Self.shouldWaitForBreakScreenToDisappear(reason: pendingBreakOfflineReason) {
+            return await shouldRemainOnVisualBreakBeforeRecording(hlsSource: hlsSource)
+        }
 
         let isNoPersonBreak = pendingBreakOfflineReason?.localizedCaseInsensitiveContains("no person") == true
             || pendingBreakOfflineReason?.localizedCaseInsensitiveContains("no-person") == true
@@ -6168,11 +6355,10 @@ actor Channel {
                     breakRecoveryPersonSamples = 0
                 }
             } catch {
-                // Fail closed while break is enforced to avoid short record/re-offline
+                // Fail closed while break is enforced to avoid short record/rehold
                 // flaps when recheck probes are transiently failing.
                 breakRecoveryPersonSamples = 0
-                pendingBreakOfflineReason = "Break hold: recheck failed (\(error.localizedDescription)); keeping stream offline"
-                addLog(pendingBreakOfflineReason ?? "Break hold: recheck failed; keeping stream offline")
+                addLog("Break hold: recheck failed (\(error.localizedDescription)); keeping automatic recording paused")
                 return true
             }
 
@@ -6191,16 +6377,63 @@ actor Channel {
         return true
     }
 
+    private func shouldRemainOnVisualBreakBeforeRecording(hlsSource: String) async -> Bool {
+        let playlist: Playlist
+        do {
+            playlist = try await withRequestSlot(priority: .high) {
+                try await client.getPlaylist(
+                    hlsSource: hlsSource,
+                    resolution: config.resolution,
+                    framerate: config.framerate
+                )
+            }
+        } catch is CancellationError {
+            return true
+        } catch {
+            addLog("Break hold: visual recheck failed (\(error.localizedDescription)); keeping automatic recording paused")
+            return true
+        }
+
+        for sample in 0..<2 {
+            do {
+                let stillVisible = try await inspectLatestStreamFrame(playlist: playlist) { [self] frame in
+                    await matchesKnownBreakScreen(frame)
+                }
+                if stillVisible { return true }
+            } catch is CancellationError {
+                return true
+            } catch {
+                addLog("Break hold: visual recheck failed (\(error.localizedDescription)); keeping automatic recording paused")
+                return true
+            }
+
+            if sample == 0 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+
+        clearBreakEnforcement()
+        addLog("Break screen cleared; automatic recording may resume")
+        return false
+    }
+
     nonisolated static func shouldCheckKnownBreakScreenBeforeRecording(isManual: Bool) -> Bool {
         !isManual
     }
 
-    private func knownBreakScreenIsVisible(hlsSource: String) async throws -> Bool {
+    nonisolated static func shouldWaitForBreakScreenToDisappear(reason: String?) -> Bool {
+        guard let reason else { return false }
+        return reason.localizedCaseInsensitiveContains("known screen")
+            || reason.localizedCaseInsensitiveContains("saved screen matched")
+            || reason.localizedCaseInsensitiveContains("break/end message")
+    }
+
+    private func knownBreakScreenIsVisible(playlist: Playlist) async throws -> Bool {
         guard config.breakScreenTemplate != nil || appConfig.breakScreenOCREnabled else { return false }
         do {
             for sample in 0..<2 {
                 try Task.checkCancellation()
-                let matched = try await inspectLatestStreamFrame(hlsSource: hlsSource) { [self] frame in
+                let matched = try await inspectLatestStreamFrame(playlist: playlist) { [self] frame in
                     await matchesKnownBreakScreen(frame)
                 }
                 try Task.checkCancellation()
@@ -6218,6 +6451,7 @@ actor Channel {
     }
 
     private func matchesKnownBreakScreen(_ frame: CGImage) async -> Bool {
+        var templateMatches = false
         if let template = config.breakScreenTemplate,
            let signature = Self.breakScreenSignature(
                from: frame,
@@ -6229,8 +6463,9 @@ actor Channel {
                 "preflight-template difference=\(String(format: "%.4f", difference)) "
                     + "source=\(template.source.rawValue)"
             )
-            if difference <= Self.breakScreenMatchThreshold { return true }
+            templateMatches = difference <= Self.breakScreenMatchThreshold
         }
+        if templateMatches { return true }
 
         guard appConfig.breakScreenOCREnabled, Date() >= breakScreenOCRCircuitOpenUntil else { return false }
         let timeout = TimeInterval(max(1, min(15, appConfig.breakScreenOCRTimeoutSeconds)))
@@ -6239,19 +6474,33 @@ actor Channel {
         let started = ProcessInfo.processInfo.systemUptime
         let cpuStart = OCRDiagnostics.cpuSnapshot()
         let username = config.username
-        guard let work = OCRDiagnostics.start(key: ocrWorkID, requestID: requestID, channel: username, source: "preflight", operation: {
-            let result = Self.recognizeBreakScreenText(frame, keywords: keywords)
-            return (result.succeeded, result)
-        }) else {
-            persistOCRDiagnostic("preflight-ocr skipped reason=ocr-slot-busy")
-            return false
-        }
-        persistOCRDiagnostic("preflight-ocr started request=\(requestID.uuidString) timeout_ms=\(Int(timeout * 1_000)) circuit_failures=\(max(1, min(20, appConfig.breakScreenOCRCircuitFailures))) circuit_cooldown_s=\(max(1, min(180, appConfig.breakScreenOCRCircuitCooldownMinutes)) * 60) build=\(AppBuildInfo.diagnosticLabel)")
+        persistOCRDiagnostic("preflight-ocr queued request=\(requestID.uuidString)")
         do {
-            let result = try await withTimeoutInterval(timeout) { await work.value }
+            let work = try await withTimeoutInterval(timeout) {
+                guard let work = await OCRDiagnostics.enqueue(
+                    key: self.ocrWorkID,
+                    requestID: requestID,
+                    channel: username,
+                    source: "preflight",
+                    operation: {
+                        let result = Self.recognizeBreakScreenText(frame, keywords: keywords)
+                        return (result.succeeded, result)
+                    }
+                ) else {
+                    throw CancellationError()
+                }
+                return work
+            }
+            let elapsedMilliseconds = OCRDiagnostics.milliseconds(
+                ProcessInfo.processInfo.systemUptime - started
+            )
+            let remainingTimeout = max(0.1, timeout - Double(elapsedMilliseconds) / 1_000)
+            persistOCRDiagnostic("preflight-ocr started request=\(requestID.uuidString) timeout_ms=\(Int(timeout * 1_000)) contention_ms=\(elapsedMilliseconds) circuit_failures=\(max(1, min(20, appConfig.breakScreenOCRCircuitFailures))) circuit_cooldown_s=\(max(1, min(180, appConfig.breakScreenOCRCircuitCooldownMinutes)) * 60) build=\(AppBuildInfo.diagnosticLabel)")
+            let result = try await withTimeoutInterval(remainingTimeout) { await work.value }
             persistOCRDiagnostic(
                 "preflight-ocr completed request=\(requestID.uuidString) matched=\(result.matched) observations=\(result.observationCount) "
-                    + "max_confidence=\(String(format: "%.3f", result.maximumConfidence))"
+                    + "max_confidence=\(String(format: "%.3f", result.maximumConfidence)) "
+                    + "accurate_fallback=\(result.usedAccurateFallback)"
             )
             if !result.succeeded {
                 recordBreakScreenOCRFailure("failed", generation: breakScreenOCRGeneration)
@@ -6273,16 +6522,9 @@ actor Channel {
     }
 
     private func inspectLatestStreamFrame<T>(
-        hlsSource: String,
+        playlist: Playlist,
         _ inspect: @escaping (CGImage) async -> T
     ) async throws -> T {
-        let playlist = try await withRequestSlot(priority: .high) {
-            try await client.getPlaylist(
-                hlsSource: hlsSource,
-                resolution: config.resolution,
-                framerate: config.framerate
-            )
-        }
         let mediaHTTPClient = self.mediaHTTPClient
         let mediaPlaylistContent = try await withRequestSlot(priority: .high) {
             try await mediaHTTPClient.get(playlist.playlistURL)
@@ -6420,18 +6662,27 @@ actor Channel {
     }
 
     private func analyzeBreakFrameAndEvaluate(_ frameImage: CGImage) async -> Bool {
-        defer { scheduleBreakScreenOCR(frameImage) }
         if evaluateBreakScreenTemplate(frameImage) {
+            scheduleBreakScreenOCR(frameImage, urgently: false)
             return true
         }
         guard let hasPerson = await analyzePersonInFrame(frameImage) else {
             // Skipped sample: keep accumulated state; don't treat it as evidence either way.
+            scheduleBreakScreenOCR(
+                frameImage,
+                urgently: latestPersonDetected == false || isNoPersonLikely || staticFrameStreakSeconds > 0
+            )
             return false
         }
-        return evaluateBreakSignalIfNeeded(
+        let breakDetected = evaluateBreakSignalIfNeeded(
             frameImage: frameImage,
             visionResult: BreakFrameVisionResult(hasPerson: hasPerson)
         )
+        scheduleBreakScreenOCR(
+            frameImage,
+            urgently: !hasPerson || isNoPersonLikely || staticFrameStreakSeconds > 0
+        )
+        return breakDetected
     }
 
     func captureBreakScreenTemplate(from frameImage: CGImage) -> Bool {
@@ -6540,13 +6791,17 @@ actor Channel {
         }
     }
 
-    private func scheduleBreakScreenOCR(_ frameImage: CGImage) {
+    private func scheduleBreakScreenOCR(_ frameImage: CGImage, urgently: Bool) {
         let now = Date()
+        let configuredInterval = TimeInterval(max(5, min(300, appConfig.breakScreenOCRIntervalSeconds)))
+        let effectiveInterval = urgently
+            ? min(configuredInterval, 5.0)
+            : configuredInterval + breakScreenOCRJitterSeconds
         guard !Task.isCancelled,
               appConfig.breakScreenOCREnabled,
               !isBreakScreenOCRRunning,
               now >= breakScreenOCRCircuitOpenUntil,
-              now.timeIntervalSince(lastBreakScreenOCRAttemptAt) >= TimeInterval(max(5, min(300, appConfig.breakScreenOCRIntervalSeconds))) else {
+              now.timeIntervalSince(lastBreakScreenOCRAttemptAt) >= effectiveInterval else {
             return
         }
 
@@ -6555,32 +6810,53 @@ actor Channel {
         let startedUptime = ProcessInfo.processInfo.systemUptime
         let cpuStart = OCRDiagnostics.cpuSnapshot()
         let username = config.username
-        guard let work = OCRDiagnostics.start(key: ocrWorkID, requestID: requestID, channel: username, source: "live", operation: {
-            let result = Self.recognizeBreakScreenText(frameImage, keywords: keywords)
-            return (result.succeeded, result)
-        }) else {
-            if ocrContentionStartedAt == nil { ocrContentionStartedAt = startedUptime }
-            let state = VisionWorkLimiter.ocrShared.snapshot(key: ocrWorkID)
-            if state.keyIsActive {
-                persistOCRDiagnostic("skipped reason=previous-request-still-running active=\(state.active) limit=\(state.limit)")
-            } else {
-                persistOCRDiagnostic("skipped reason=ocr-slot-busy active=\(state.active) limit=\(state.limit)")
-            }
-            return
-        }
-
-        let contentionMilliseconds = ocrContentionStartedAt.map { OCRDiagnostics.milliseconds(startedUptime - $0) } ?? 0
-        ocrContentionStartedAt = nil
         lastBreakScreenOCRAttemptAt = now
         isBreakScreenOCRRunning = true
         let timeout = TimeInterval(max(1, min(15, appConfig.breakScreenOCRTimeoutSeconds)))
+        let intervalSeconds = max(5, min(300, appConfig.breakScreenOCRIntervalSeconds))
+        let requiredMatches = max(1, min(10, appConfig.breakScreenOCRRequiredMatches))
+        let circuitFailures = max(1, min(20, appConfig.breakScreenOCRCircuitFailures))
+        let circuitCooldownSeconds = max(1, min(180, appConfig.breakScreenOCRCircuitCooldownMinutes)) * 60
         let generation = breakScreenOCRGeneration
-        persistOCRDiagnostic("started request=\(requestID.uuidString) source=live timeout_ms=\(Int(timeout * 1_000)) interval_s=\(max(5, min(300, appConfig.breakScreenOCRIntervalSeconds))) required_matches=\(max(1, min(10, appConfig.breakScreenOCRRequiredMatches))) circuit_failures=\(max(1, min(20, appConfig.breakScreenOCRCircuitFailures))) circuit_cooldown_s=\(max(1, min(180, appConfig.breakScreenOCRCircuitCooldownMinutes)) * 60) contention_ms=\(contentionMilliseconds) build=\(AppBuildInfo.diagnosticLabel)")
+        persistOCRDiagnostic(
+            "queued request=\(requestID.uuidString) source=live urgent=\(urgently) "
+                + "effective_interval_s=\(Int(effectiveInterval.rounded()))"
+        )
         breakScreenOCRTask?.cancel()
         breakScreenOCRTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await self.withTimeoutInterval(timeout) { await work.value }
+                let work = try await self.withTimeoutInterval(timeout) {
+                    guard let work = await OCRDiagnostics.enqueue(
+                        key: self.ocrWorkID,
+                        requestID: requestID,
+                        channel: username,
+                        source: "live",
+                        operation: {
+                            let result = Self.recognizeBreakScreenText(frameImage, keywords: keywords)
+                            return (result.succeeded, result)
+                        }
+                    ) else {
+                        throw CancellationError()
+                    }
+                    return work
+                }
+                let contentionMilliseconds = OCRDiagnostics.milliseconds(
+                    ProcessInfo.processInfo.systemUptime - startedUptime
+                )
+                await self.persistOCRDiagnostic(
+                    "started request=\(requestID.uuidString) source=live timeout_ms=\(Int(timeout * 1_000)) "
+                        + "interval_s=\(intervalSeconds) "
+                        + "required_matches=\(requiredMatches) "
+                        + "circuit_failures=\(circuitFailures) "
+                        + "circuit_cooldown_s=\(circuitCooldownSeconds) "
+                        + "contention_ms=\(contentionMilliseconds) build=\(AppBuildInfo.diagnosticLabel)"
+                )
+                let remainingTimeout = max(
+                    0.1,
+                    timeout - Double(contentionMilliseconds) / 1_000
+                )
+                let result = try await self.withTimeoutInterval(remainingTimeout) { await work.value }
                 let elapsedMilliseconds = OCRDiagnostics.milliseconds(ProcessInfo.processInfo.systemUptime - startedUptime)
                 await self.applyBreakScreenOCRResult(
                     result,
@@ -6603,6 +6879,13 @@ actor Channel {
                 )
             }
         }
+    }
+
+    private var breakScreenOCRJitterSeconds: TimeInterval {
+        let hash = config.username.unicodeScalars.reduce(17) {
+            ($0 &* 31 &+ Int($1.value)) & 0x7fffffff
+        }
+        return TimeInterval(hash % 5)
     }
 
     private func applyBreakScreenOCRResult(
@@ -6648,7 +6931,8 @@ actor Channel {
         persistOCRDiagnostic(
             "completed request=\(requestID.uuidString) elapsed_ms=\(elapsedMilliseconds) observations=\(result.observationCount) "
                 + "max_confidence=\(confidence) "
-                + "matched=\(result.matched) consecutive_matches=\(breakScreenOCRMatches.count) required_matches=\(requiredMatches)"
+                + "accurate_fallback=\(result.usedAccurateFallback) matched=\(result.matched) "
+                + "consecutive_matches=\(breakScreenOCRMatches.count) required_matches=\(requiredMatches)"
         )
         guard breakScreenOCRMatches.count >= requiredMatches else { return }
 
@@ -6963,28 +7247,66 @@ actor Channel {
         _ image: CGImage,
         keywords: [String]
     ) -> BreakScreenOCRResult {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .fast
-        request.revision = VNRecognizeTextRequestRevision3
-        request.usesLanguageCorrection = false
+        struct Recognition: Sendable {
+            let matched: Bool
+            let text: String
+            let observationCount: Int
+            let maximumConfidence: Float
+        }
 
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        do {
-            try handler.perform([request])
-            let recognizedLines = (request.results ?? []).compactMap { observation -> String? in
-                guard let candidate = observation.topCandidates(1).first,
-                      candidate.confidence >= 0.45 else {
-                    return nil
-                }
-                return candidate.string
+        func recognize(_ level: VNRequestTextRecognitionLevel) throws -> Recognition {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = level
+            request.revision = VNRecognizeTextRequestRevision3
+            request.recognitionLanguages = ["en-US"]
+            request.usesLanguageCorrection = false
+            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+            let candidates = (request.results ?? []).compactMap { $0.topCandidates(1).first }
+            let recognizedLines = candidates.compactMap { candidate -> String? in
+                candidate.confidence >= 0.30 ? candidate.string : nil
             }
             let text = recognizedLines.joined(separator: "\n")
-            return BreakScreenOCRResult(
-                succeeded: true,
+            return Recognition(
                 matched: containsBreakScreenMessage(text, additionalKeywords: keywords),
                 text: text,
                 observationCount: recognizedLines.count,
-                maximumConfidence: (request.results ?? []).compactMap { $0.topCandidates(1).first?.confidence }.max() ?? 0,
+                maximumConfidence: candidates.map(\.confidence).max() ?? 0
+            )
+        }
+
+        do {
+            let fast = try recognize(.fast)
+            guard !fast.matched,
+                  fast.observationCount == 0 || fast.maximumConfidence < 0.80 else {
+                return BreakScreenOCRResult(
+                    succeeded: true,
+                    matched: fast.matched,
+                    text: fast.text,
+                    observationCount: fast.observationCount,
+                    maximumConfidence: fast.maximumConfidence,
+                    usedAccurateFallback: false,
+                    failureDescription: nil
+                )
+            }
+            guard let accurate = try? recognize(.accurate),
+                  accurate.matched || accurate.maximumConfidence >= fast.maximumConfidence else {
+                return BreakScreenOCRResult(
+                    succeeded: true,
+                    matched: false,
+                    text: fast.text,
+                    observationCount: fast.observationCount,
+                    maximumConfidence: fast.maximumConfidence,
+                    usedAccurateFallback: false,
+                    failureDescription: nil
+                )
+            }
+            return BreakScreenOCRResult(
+                succeeded: true,
+                matched: accurate.matched,
+                text: accurate.text,
+                observationCount: accurate.observationCount,
+                maximumConfidence: accurate.maximumConfidence,
+                usedAccurateFallback: true,
                 failureDescription: nil
             )
         } catch {
@@ -6994,6 +7316,7 @@ actor Channel {
                 text: "",
                 observationCount: 0,
                 maximumConfidence: 0,
+                usedAccurateFallback: false,
                 failureDescription: error.localizedDescription
             )
         }

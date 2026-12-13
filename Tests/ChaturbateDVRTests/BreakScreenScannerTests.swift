@@ -3,6 +3,23 @@ import AVFoundation
 @testable import ChaturbateDVR
 
 final class BreakScreenScannerTests: XCTestCase {
+    private final class OrderRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [Int] = []
+
+        func append(_ value: Int) {
+            lock.lock()
+            values.append(value)
+            lock.unlock()
+        }
+
+        var snapshot: [Int] {
+            lock.lock()
+            defer { lock.unlock() }
+            return values
+        }
+    }
+
     private func hasSignal(_ semaphore: DispatchSemaphore) -> Bool {
         semaphore.wait(timeout: .now()) == .success
     }
@@ -83,6 +100,47 @@ final class BreakScreenScannerTests: XCTestCase {
         } catch is CancellationError {
             XCTAssertEqual(limiter.snapshot(key: UUID()).active, 1)
         }
+    }
+
+    func testVisionQueueStartsWorkInReservationOrder() async throws {
+        let limiter = VisionWorkLimiter(limit: 1)
+        let releaseFirst = DispatchSemaphore(value: 0)
+        let firstStarted = expectation(description: "first started")
+        let secondStarted = expectation(description: "second started")
+        let thirdStarted = expectation(description: "third started")
+        let first = try XCTUnwrap(limiter.start(key: UUID()) {
+            firstStarted.fulfill()
+            releaseFirst.wait()
+            return 1
+        })
+        await fulfillment(of: [firstStarted], timeout: 1)
+
+        let order = OrderRecorder()
+        async let secondResult = limiter.enqueue(key: UUID()) {
+            order.append(2)
+            secondStarted.fulfill()
+            return 2
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        async let thirdResult = limiter.enqueue(key: UUID()) {
+            order.append(3)
+            thirdStarted.fulfill()
+            return 3
+        }
+
+        releaseFirst.signal()
+        let firstValue = await first.value
+        XCTAssertEqual(firstValue, 1)
+        let secondOptional = await secondResult
+        let thirdOptional = await thirdResult
+        let second = try XCTUnwrap(secondOptional)
+        let third = try XCTUnwrap(thirdOptional)
+        let secondValue = await second.value
+        let thirdValue = await third.value
+        XCTAssertEqual(secondValue, 2)
+        XCTAssertEqual(thirdValue, 3)
+        await fulfillment(of: [secondStarted, thirdStarted], timeout: 1)
+        XCTAssertEqual(order.snapshot, [2, 3])
     }
 
     func testScanVisionWorkDoesNotOccupyLiveVisionSlots() async throws {

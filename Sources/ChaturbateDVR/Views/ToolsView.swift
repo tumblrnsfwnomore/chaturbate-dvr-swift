@@ -170,9 +170,17 @@ struct ToolsView: View {
                         Table(result.channels) {
                             TableColumn("Channel", value: \.name)
                             TableColumn("Started") { Text("\($0.started)") }
-                            TableColumn("Avg ms") { Text("\($0.averageMs)") }
-                            TableColumn("p95 ms") { Text("\($0.p95Ms)") }
-                            TableColumn("Max ms") { Text("\($0.maxMs)") }
+                            TableColumn("Avg/p95/max") {
+                                Text("\($0.averageMs)/\($0.p95Ms)/\($0.maxMs) ms")
+                            }
+                            TableColumn("Matches") { Text("\($0.matches)") }
+                            TableColumn("Quality") {
+                                Text("\($0.noText)/\($0.lowConfidence)/\($0.mediumConfidence)/\($0.highConfidence)")
+                                    .help("No text / low / medium / high confidence")
+                            }
+                            TableColumn("Confidence") {
+                                Text(String(format: "%.0f%%", $0.averageConfidence * 100))
+                            }
                             TableColumn("Skips") { Text("\($0.skips)") }
                             TableColumn("Timeouts") { Text("\($0.timeouts)") }
                             TableColumn("Failures") { Text("\($0.failures)") }

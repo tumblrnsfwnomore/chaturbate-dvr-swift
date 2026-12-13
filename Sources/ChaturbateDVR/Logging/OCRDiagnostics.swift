@@ -30,6 +30,29 @@ enum OCRDiagnostics {
         }
     }
 
+    static func enqueue<Value: Sendable>(
+        key: UUID,
+        requestID: UUID,
+        channel: String,
+        source: String,
+        onFinish: @escaping @Sendable (String, String) -> Void = { message, channel in
+            OCRDiagnostics.logFinished(message, channel)
+        },
+        operation: @escaping @Sendable () -> (succeeded: Bool, value: Value)
+    ) async -> Task<Value, Never>? {
+        let submitted = ProcessInfo.processInfo.systemUptime
+        return await VisionWorkLimiter.ocrShared.enqueue(key: key) {
+            let started = ProcessInfo.processInfo.systemUptime
+            let result = operation()
+            let finished = ProcessInfo.processInfo.systemUptime
+            let message = "vision-finished request=\(requestID.uuidString) source=\(source) "
+                + "dispatch_ms=\(milliseconds(started - submitted)) execution_ms=\(milliseconds(finished - started)) "
+                + "succeeded=\(result.succeeded)"
+            onFinish(message, channel)
+            return result.value
+        }
+    }
+
     private static func logFinished(_ message: String, _ channel: String) {
         Task.detached { await FileLogger.shared.logOCRDiagnostic(message, channel: channel) }
     }

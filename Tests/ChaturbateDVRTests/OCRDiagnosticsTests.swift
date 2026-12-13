@@ -39,7 +39,9 @@ final class OCRDiagnosticsTests: XCTestCase {
         let file = directory.appendingPathComponent("chaturbate-dvr-ocr-\(formatter.string(from: Date())).log")
         let log = """
         10:00:00.000 [OCR] [old] version=1 session=OLD started timeout_ms=3000
-        10:01:00.000 [OCR] [fixture] version=1 session=NEW started request=abc source=live contention_ms=450 timeout_ms=3000
+        10:01:00.000 [OCR] [fixture] version=1 session=NEW queued request=abc source=live urgent=true effective_interval_s=5
+        10:01:00.450 [OCR] [fixture] version=1 session=NEW started request=abc source=live contention_ms=450 timeout_ms=5000
+        10:01:00.700 [OCR] [fixture] version=1 session=NEW completed request=abc elapsed_ms=700 observations=3 max_confidence=0.82 accurate_fallback=true matched=false consecutive_matches=0 required_matches=2
         10:01:03.050 [OCR] [fixture] version=1 session=NEW timeout elapsed_ms=3050 configured_timeout_ms=3000
         10:01:03.051 [OCR] [fixture] version=1 session=NEW timeout-context request=abc source=live handler_delay_ms=50 configured_timeout_ms=3000 process_cpu_pct=120.0 resident_bytes=1000 automatic_slots=4 manual_slots=1
         10:01:05.000 [OCR] [fixture] version=1 session=NEW vision-finished request=abc source=live execution_ms=5000 succeeded=true
@@ -67,6 +69,10 @@ final class OCRDiagnosticsTests: XCTestCase {
         XCTAssertTrue(result.contains("source=preflight"))
         XCTAssertTrue(result.contains("cpu=120.0%"))
         XCTAssertTrue(result.contains("contention before a successful start: 450 ms"))
+        XCTAssertTrue(result.contains("Confidence avg/p95"))
+        XCTAssertTrue(result.contains("0/0/0/1"))
+        XCTAssertTrue(result.contains("0.82/0.82"))
+        XCTAssertTrue(result.contains("Accurate fallback"))
 
         request.audit = ToolsAuditOptions(logDirectory: directory.path, days: 1, allSessions: true)
         var allReport: String?
