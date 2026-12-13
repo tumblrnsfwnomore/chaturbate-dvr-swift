@@ -10,6 +10,7 @@ private final class RoomStatusServer: @unchecked Sendable {
     private var roomStatus = "offline"
     private var httpStatus = 200
     private var banned = false
+    private var bannedOnlyForXHR = false
 
     init() throws {
         let parameters = NWParameters.tcp
@@ -33,7 +34,7 @@ private final class RoomStatusServer: @unchecked Sendable {
             }
             listener.newConnectionHandler = { [weak self] connection in
                 connection.start(queue: .global())
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] _, _, _, _ in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] requestData, _, _, _ in
                     guard let self else {
                         connection.cancel()
                         return
@@ -43,14 +44,17 @@ private final class RoomStatusServer: @unchecked Sendable {
                     let roomStatus = self.roomStatus
                     let httpStatus = self.httpStatus
                     let banned = self.banned
+                    let bannedOnlyForXHR = self.bannedOnlyForXHR
                     self.lock.unlock()
+                    let request = requestData.map { String(decoding: $0, as: UTF8.self) } ?? ""
+                    let isXHR = request.localizedCaseInsensitiveContains("X-Requested-With: XMLHttpRequest")
                     let dossier: String
                     if online {
                         dossier = #"\u007b\u0022hls_source\u0022:\u0022http://127.0.0.1/live.m3u8\u0022\u007d"#
                     } else {
                         dossier = #"\u007b\u0022room_status\u0022:\u0022"# + roomStatus + #"\u0022,\u0022hls_source\u0022:\u0022\u0022\u007d"#
                     }
-                    let body = banned
+                    let body = (banned && (!bannedOnlyForXHR || isXHR))
                         ? #"{"denied_message":"Access denied. This room has been banned."}"#
                         : #"window.initialRoomDossier = ""# + dossier + #"";"#
                     let statusText = httpStatus == 403 ? "Forbidden" : "OK"
@@ -101,6 +105,12 @@ private final class RoomStatusServer: @unchecked Sendable {
     func setBanned(_ value: Bool = true) {
         lock.lock()
         banned = value
+        lock.unlock()
+    }
+
+    func setBannedOnlyForXHR(_ value: Bool = true) {
+        lock.lock()
+        bannedOnlyForXHR = value
         lock.unlock()
     }
 
@@ -300,6 +310,38 @@ final class RecordingOfflineTests: XCTestCase {
         await channel.refreshChannelStatus()
         let markedInvalid = await waitForChannel(channel) { $0.isInvalid }
         XCTAssertTrue(markedInvalid)
+        await channel.shutdownForTermination()
+    }
+
+    func testRefreshRecoversFromMisleadingXHRBan() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setBanned()
+
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:\(port)/"
+        let channel = Channel(
+            config: ChannelConfig(isAutoRecordEnabled: false, username: "letiziafulkers1"),
+            appConfig: config,
+            requestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingRequestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingCoordinator: RecordingCoordinator(maxConcurrent: 1),
+            manualRecordingSlotManager: ManualRecordingSlotManager(),
+            recordingLedger: RecordingLedger(
+                appFolder: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+        )
+
+        await channel.refreshChannelStatus()
+        let markedInvalid = await waitForChannel(channel) { $0.isInvalid }
+        XCTAssertTrue(markedInvalid)
+
+        server.setOnline()
+        server.setBannedOnlyForXHR()
+        await channel.refreshChannelStatus()
+        let recovered = await waitForChannel(channel) { $0.isOnline && !$0.isInvalid }
+        XCTAssertTrue(recovered)
         await channel.shutdownForTermination()
     }
 

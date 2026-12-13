@@ -287,7 +287,8 @@ actor ChaturbateClient {
 
     private func shouldTryHTMLFallback(for error: ChaturbateError) -> Bool {
         switch error {
-        case .privateStream,
+        case .channelBanned,
+             .privateStream,
              .channelAway,
              .channelHidden,
              .channelOffline,
