@@ -495,6 +495,67 @@ final class RecordingCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testBulkTrashMovesFilesAndMarksMissingEntriesDeleted() async throws {
+        let directory = makeIsolatedDirectory()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let ledger = RecordingLedger(appFolder: directory)
+        await ledger.initialize()
+
+        let existingURL = directory.appendingPathComponent("existing.mp4")
+        let missingURL = directory.appendingPathComponent("missing.mp4")
+        try Data("recording".utf8).write(to: existingURL)
+
+        let createdExistingID = await ledger.startRecording(
+            channelUsername: "test",
+            filePath: existingURL.path,
+            workingFilePath: nil,
+            container: "mp4",
+            startedAt: Date()
+        )
+        let existingID = try XCTUnwrap(createdExistingID)
+        await ledger.finishRecording(
+            recordingID: existingID,
+            endedAt: Date(),
+            durationSeconds: 1,
+            fileSizeBytes: 9,
+            finalPath: existingURL.path,
+            wasRemuxed: false,
+            status: "completed"
+        )
+
+        let createdMissingID = await ledger.startRecording(
+            channelUsername: "test",
+            filePath: missingURL.path,
+            workingFilePath: nil,
+            container: "mp4",
+            startedAt: Date()
+        )
+        let missingID = try XCTUnwrap(createdMissingID)
+        await ledger.finishRecording(
+            recordingID: missingID,
+            endedAt: Date(),
+            durationSeconds: 1,
+            fileSizeBytes: 9,
+            finalPath: missingURL.path,
+            wasRemuxed: false,
+            status: "missing"
+        )
+
+        let manager = ChannelManager(testingAppFolder: directory)
+        let result = await manager.moveRecordingsToTrash(
+            paths: [existingURL.path, missingURL.path, existingURL.path]
+        )
+
+        XCTAssertEqual(Set(result.movedPaths), [existingURL.path, missingURL.path])
+        XCTAssertTrue(result.failures.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: existingURL.path))
+        let existingDetail = await manager.getRecordingDetail(path: existingURL.path)
+        let missingDetail = await manager.getRecordingDetail(path: missingURL.path)
+        XCTAssertEqual(existingDetail?.status, "deleted")
+        XCTAssertEqual(missingDetail?.status, "deleted")
+    }
+
+    @MainActor
     func testIsolatedManagerUsesItsOwnLedgerWithoutStartingRecovery() async throws {
         let directory = makeIsolatedDirectory()
         let ledger = RecordingLedger(appFolder: directory)

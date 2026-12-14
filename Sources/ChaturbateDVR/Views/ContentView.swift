@@ -2176,15 +2176,19 @@ struct RecordingsLibraryView: View {
     @State private var durationProbeTask: Task<Void, Never>?
     @State private var refreshRecordingsTask: Task<Void, Never>?
     @State private var isLoadingRecordings = true
-    @State private var isCombineMode = false
+    @State private var isSelectionMode = false
     @State private var isCombineSheetPresented = false
     @State private var isSplitGroupsSheetPresented = false
     @State private var combinePendingSplitGroupID: Int64?
-    @State private var combineSelection: Set<String> = []
+    @State private var selectedRecordingPaths: Set<String> = []
     @State private var combinePendingPaths: [String] = []
     @State private var combineMoveOriginals = true
     @State private var combineError: String?
     @State private var isOptimizeSheetPresented = false
+    @State private var optimizationPaths: [String] = []
+    @State private var isBulkTrashConfirmationPresented = false
+    @State private var isBulkActionErrorPresented = false
+    @State private var bulkActionErrorMessage = ""
 
     private let gridColumns = [GridItem(.adaptive(minimum: Self.thumbnailCardMinimumWidth), spacing: Self.thumbnailCardSpacing)]
 
@@ -2315,71 +2319,121 @@ struct RecordingsLibraryView: View {
                         }
                         .buttonStyle(.bordered)
 
-                        if isCombineMode {
+                        if isSelectionMode {
+                            Text("\(selectedRecordingPaths.count) selected")
+                                .font(.subheadline.weight(.semibold))
+
+                            Button("Select Page") {
+                                selectedRecordingPaths.formUnion(pageItems.map(\.path))
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button("Select All Visible") {
+                                selectedRecordingPaths.formUnion(cachedVisibleRecordings.map(\.path))
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(cachedVisibleRecordings.isEmpty)
+
                             Button {
                                 combineSelected()
                             } label: {
                                 Label("Combine Selected", systemImage: "rectangle.stack.badge.plus").frame(height: 22)
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(combineSelection.count < 2)
+                            .disabled(selectedCombinePaths.count < 2)
 
                             Button {
-                                combineSelection.removeAll()
-                                isCombineMode = false
+                                optimizationPaths = selectedOptimizablePaths
+                                isOptimizeSheetPresented = true
                             } label: {
-                                Label("Clear", systemImage: "xmark").frame(height: 22)
+                                Label("Optimize Selected", systemImage: "leaf.arrow.triangle.circlepath").frame(height: 22)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(selectedOptimizablePaths.isEmpty)
+
+                            Button {
+                                repairSelected()
+                            } label: {
+                                Label("Repair Selected", systemImage: "wrench.and.screwdriver").frame(height: 22)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(
+                                selectedRepairablePaths.isEmpty
+                                    || manager.isRepairingFlaggedRecordings
+                            )
+
+                            Button {
+                                revealSelected()
+                            } label: {
+                                Label("Reveal", systemImage: "folder").frame(height: 22)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(selectedRevealablePaths.isEmpty)
+
+                            Button(role: .destructive) {
+                                isBulkTrashConfirmationPresented = true
+                            } label: {
+                                Label("Move To Trash", systemImage: "trash").frame(height: 22)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(selectedTrashablePaths.isEmpty)
+
+                            Button("Done") {
+                                exitSelectionMode()
                             }
                             .buttonStyle(.bordered)
                         } else {
                             Button {
                                 if !isGroupedByChannel || selectedChannelGroup != nil {
-                                    isCombineMode = true
+                                    isSelectionMode = true
                                 }
                             } label: {
-                                Label("Combine", systemImage: "rectangle.stack.badge.plus").frame(height: 22)
+                                Label("Select", systemImage: "checkmark.circle").frame(height: 22)
                             }
                             .buttonStyle(.bordered)
                             .disabled(isGroupedByChannel && selectedChannelGroup == nil)
                         }
 
-                        Button {
-                            isSplitGroupsSheetPresented = true
-                        } label: {
-                            Label("Combine Splits", systemImage: "arrow.triangle.merge").frame(height: 22)
-                        }
-                        .buttonStyle(.bordered)
+                        if !isSelectionMode {
+                            Button {
+                                isSplitGroupsSheetPresented = true
+                            } label: {
+                                Label("Combine Splits", systemImage: "arrow.triangle.merge").frame(height: 22)
+                            }
+                            .buttonStyle(.bordered)
 
-                        Button {
-                            isOptimizeSheetPresented = true
-                        } label: {
-                            Label("Optimize", systemImage: "leaf.arrow.triangle.circlepath").frame(height: 22)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(optimizablePaths.isEmpty)
+                            Button {
+                                optimizationPaths = optimizablePaths
+                                isOptimizeSheetPresented = true
+                            } label: {
+                                Label("Optimize", systemImage: "leaf.arrow.triangle.circlepath").frame(height: 22)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(optimizablePaths.isEmpty)
 
-                        Button {
-                            manager.startRepairForFlaggedRecordings()
-                        } label: {
-                            Label(manager.isRepairingFlaggedRecordings ? "Repairing..." : "Repair Flagged", systemImage: "wrench.and.screwdriver").frame(height: 22)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(manager.isRepairingFlaggedRecordings || manager.recordingRepairSummary.needsRemux == 0)
+                            Button {
+                                manager.startRepairForFlaggedRecordings()
+                            } label: {
+                                Label(manager.isRepairingFlaggedRecordings ? "Repairing..." : "Repair Flagged", systemImage: "wrench.and.screwdriver").frame(height: 22)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(manager.isRepairingFlaggedRecordings || manager.recordingRepairSummary.needsRemux == 0)
 
-                        Button {
-                            searchText = ""
-                            selectedChannelFilter = "All Channels"
-                            selectedTagFilters.removeAll()
-                            isDateFilterEnabled = false
-                            selectedDateFilter = Date()
-                            repairFilter = .all
-                            sortOption = .newest
-                            currentPage = 0
-                            selectedChannelGroup = nil
-                        } label: {
-                            Label("Clear Filters", systemImage: "xmark.circle").frame(height: 22)
+                            Button {
+                                searchText = ""
+                                selectedChannelFilter = "All Channels"
+                                selectedTagFilters.removeAll()
+                                isDateFilterEnabled = false
+                                selectedDateFilter = Date()
+                                repairFilter = .all
+                                sortOption = .newest
+                                currentPage = 0
+                                selectedChannelGroup = nil
+                            } label: {
+                                Label("Clear Filters", systemImage: "xmark.circle").frame(height: 22)
+                            }
+                            .buttonStyle(.bordered)
                         }
-                        .buttonStyle(.bordered)
                     }
                     .controlSize(.small)
                 }
@@ -2428,6 +2482,7 @@ struct RecordingsLibraryView: View {
                         if isGroupedByChannel, let selectedChannelGroup {
                             HStack(spacing: 8) {
                                 Button {
+                                    exitSelectionMode()
                                     self.selectedChannelGroup = nil
                                     currentPage = 0
                                     recomputeVisibleCaches()
@@ -2461,10 +2516,10 @@ struct RecordingsLibraryView: View {
                                     }
                                 } else {
                                     ForEach(pageItems) { item in
-                                        let isSelected = combineSelection.contains(item.path)
+                                        let isSelected = selectedRecordingPaths.contains(item.path)
                                         Button {
-                                            if isCombineMode {
-                                                toggleCombineSelection(for: item.path)
+                                            if isSelectionMode {
+                                                toggleRecordingSelection(for: item.path)
                                             } else {
                                                 let contextPaths = cachedVisibleRecordings
                                                     .map(\.path)
@@ -2485,7 +2540,7 @@ struct RecordingsLibraryView: View {
                                                     }
                                                 )
 
-                                                if isCombineMode {
+                                                if isSelectionMode {
                                                     Circle()
                                                         .fill(isSelected ? Color.accentColor : Color.black.opacity(0.35))
                                                         .frame(width: 26, height: 26)
@@ -2572,8 +2627,8 @@ struct RecordingsLibraryView: View {
             }
         }
         .sheet(isPresented: $isOptimizeSheetPresented) {
-            RecordingOptimizationSheet(paths: optimizablePaths) { options in
-                let paths = optimizablePaths
+            RecordingOptimizationSheet(paths: optimizationPaths) { options in
+                let paths = optimizationPaths
                 onOpenTasks?()
                 Task {
                     await manager.optimizeRecordings(paths: paths, options: options)
@@ -2583,35 +2638,58 @@ struct RecordingsLibraryView: View {
                 }
             }
         }
+        .confirmationDialog(
+            "Move \(selectedTrashablePaths.count) Recording\(selectedTrashablePaths.count == 1 ? "" : "s") to Trash?",
+            isPresented: $isBulkTrashConfirmationPresented,
+            titleVisibility: .visible
+        ) {
+            Button("Move To Trash", role: .destructive) {
+                moveSelectedToTrash()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The selected files will be moved to the macOS Trash and removed from the active recording library.")
+        }
+        .alert("Some Recordings Could Not Be Updated", isPresented: $isBulkActionErrorPresented) {
+            Button("OK") {}
+        } message: {
+            Text(bulkActionErrorMessage)
+        }
         .onChange(of: repairFilter) { _, _ in
             currentPage = 0
             selectedChannelGroup = nil
+            exitSelectionMode()
             recomputeVisibleCaches()
         }
         .onChange(of: selectedChannelFilter) { _, _ in
             currentPage = 0
             selectedChannelGroup = nil
+            exitSelectionMode()
             recomputeVisibleCaches()
         }
         .onChange(of: selectedTagFilters) { _, _ in
             currentPage = 0
             selectedChannelGroup = nil
+            exitSelectionMode()
             recomputeVisibleCaches()
         }
         .onChange(of: searchText) { _, _ in
             currentPage = 0
             selectedChannelGroup = nil
+            exitSelectionMode()
             recomputeVisibleCaches()
         }
         .onChange(of: isDateFilterEnabled) { _, _ in
             currentPage = 0
             selectedChannelGroup = nil
+            exitSelectionMode()
             recomputeVisibleCaches()
         }
         .onChange(of: selectedDateFilter) { _, _ in
             if isDateFilterEnabled {
                 currentPage = 0
                 selectedChannelGroup = nil
+                exitSelectionMode()
                 recomputeVisibleCaches()
             }
         }
@@ -2621,8 +2699,7 @@ struct RecordingsLibraryView: View {
         }
         .onChange(of: isGroupedByChannel) { _, _ in
             selectedChannelGroup = nil
-            isCombineMode = false
-            combineSelection.removeAll()
+            exitSelectionMode()
             currentPage = 0
             recomputeVisibleCaches()
         }
@@ -2642,12 +2719,17 @@ struct RecordingsLibraryView: View {
         }
     }
 
-    private func toggleCombineSelection(for path: String) {
-        if combineSelection.contains(path) {
-            combineSelection.remove(path)
+    private func toggleRecordingSelection(for path: String) {
+        if selectedRecordingPaths.contains(path) {
+            selectedRecordingPaths.remove(path)
         } else {
-            combineSelection.insert(path)
+            selectedRecordingPaths.insert(path)
         }
+    }
+
+    private func exitSelectionMode() {
+        selectedRecordingPaths.removeAll()
+        isSelectionMode = false
     }
 
     private var optimizablePaths: [String] {
@@ -2660,11 +2742,51 @@ struct RecordingsLibraryView: View {
             .map(\.path)
     }
 
+    private var selectedRecordings: [RecordingLibraryItem] {
+        cachedVisibleRecordings.filter { selectedRecordingPaths.contains($0.path) }
+    }
+
+    private var selectedCombinePaths: [String] {
+        selectedRecordings
+            .filter { $0.isPreviewable && !$0.isInProgress && $0.recordingStatus != "finalizing" }
+            .map(\.path)
+    }
+
+    private var selectedOptimizablePaths: [String] {
+        selectedRecordings
+            .filter {
+                $0.isPreviewable
+                    && !$0.isMissing
+                    && $0.recordingStatus == "completed"
+            }
+            .map(\.path)
+    }
+
+    private var selectedRepairablePaths: [String] {
+        selectedRecordings
+            .filter {
+                $0.isPreviewable
+                    && !$0.isInProgress
+                    && $0.recordingStatus != "finalizing"
+                    && $0.fileExtension.lowercased() == "mp4"
+            }
+            .map(\.path)
+    }
+
+    private var selectedRevealablePaths: [String] {
+        selectedRecordings.filter(\.isPreviewable).map(\.path)
+    }
+
+    private var selectedTrashablePaths: [String] {
+        selectedRecordings
+            .filter { !$0.isInProgress && $0.recordingStatus != "finalizing" }
+            .map(\.path)
+    }
+
     private func combineSelected() {
-        let selectedPaths = orderedCombinePaths(Array(combineSelection))
+        let selectedPaths = orderedCombinePaths(selectedCombinePaths)
         guard selectedPaths.count >= 2 else {
-            combineSelection.removeAll()
-            isCombineMode = false
+            exitSelectionMode()
             return
         }
 
@@ -2673,6 +2795,50 @@ struct RecordingsLibraryView: View {
         combineMoveOriginals = true
         combineError = nil
         isCombineSheetPresented = true
+    }
+
+    private func revealSelected() {
+        let urls = selectedRevealablePaths.map { URL(fileURLWithPath: $0) }
+        guard !urls.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+
+    private func repairSelected() {
+        let paths = selectedRepairablePaths
+        guard !paths.isEmpty else { return }
+        onOpenTasks?()
+        Task {
+            let failures = await manager.repairRecordings(paths: paths)
+            await MainActor.run {
+                if failures.isEmpty {
+                    loadAllRecordingsFromDatabase()
+                } else {
+                    presentBulkActionFailures(failures)
+                }
+            }
+        }
+    }
+
+    private func moveSelectedToTrash() {
+        let paths = selectedTrashablePaths
+        guard !paths.isEmpty else { return }
+        Task {
+            let result = await manager.moveRecordingsToTrash(paths: paths)
+            await MainActor.run {
+                selectedRecordingPaths.subtract(Set(result.movedPaths))
+                loadAllRecordingsFromDatabase()
+                presentBulkActionFailures(result.failures)
+            }
+        }
+    }
+
+    private func presentBulkActionFailures(_ failures: [String: String]) {
+        guard !failures.isEmpty else { return }
+        bulkActionErrorMessage = failures
+            .sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
+            .map { "\(URL(fileURLWithPath: $0.key).lastPathComponent): \($0.value)" }
+            .joined(separator: "\n")
+        isBulkActionErrorPresented = true
     }
 
     private func splitSuggestionScopeDescription(visibleCount: Int) -> String {
@@ -2689,7 +2855,7 @@ struct RecordingsLibraryView: View {
     }
 
     private func startCombineForSplitGroup(_ group: SplitRecordingGroup) {
-        combineSelection.removeAll()
+        selectedRecordingPaths.removeAll()
         combinePendingPaths = group.paths
         combinePendingSplitGroupID = group.id
         combineMoveOriginals = true
@@ -2723,8 +2889,7 @@ struct RecordingsLibraryView: View {
         combineError = nil
         let moveOriginals = combineMoveOriginals
         isCombineSheetPresented = false
-        isCombineMode = false
-        combineSelection.removeAll()
+        exitSelectionMode()
         combinePendingPaths.removeAll()
         onOpenTasks?()
 
@@ -2737,7 +2902,7 @@ struct RecordingsLibraryView: View {
                     moveOriginalsToTrash: moveOriginals
                 )
                 await MainActor.run {
-                    combineSelection.removeAll()
+                    selectedRecordingPaths.removeAll()
                     combinePendingPaths.removeAll()
                     isCombineSheetPresented = false
                     loadAllRecordingsFromDatabase()
@@ -2749,9 +2914,9 @@ struct RecordingsLibraryView: View {
             } catch {
                 await MainActor.run {
                     combineError = error.localizedDescription
-                    isCombineMode = false
+                    isSelectionMode = false
                     combinePendingPaths.removeAll()
-                    combineSelection.removeAll()
+                    selectedRecordingPaths.removeAll()
                     isCombineSheetPresented = true
                 }
             }
@@ -2767,8 +2932,7 @@ struct RecordingsLibraryView: View {
                 Spacer()
                 Button("Cancel") {
                     isCombineSheetPresented = false
-                    combineSelection.removeAll()
-                    isCombineMode = false
+                    exitSelectionMode()
                 }
                 .buttonStyle(.bordered)
             }

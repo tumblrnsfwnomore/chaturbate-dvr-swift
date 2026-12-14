@@ -67,6 +67,11 @@ struct RecordingOptimizationOptions: Sendable {
     }
 }
 
+struct RecordingBulkTrashResult {
+    let movedPaths: [String]
+    let failures: [String: String]
+}
+
 private final class OptimizationProcessRegistry: @unchecked Sendable {
     static let shared = OptimizationProcessRegistry()
     private let lock = NSLock()
@@ -1155,6 +1160,29 @@ class ChannelManager: ObservableObject {
 
             await self.finishRecordingRepairRun()
         }
+    }
+
+    func repairRecordings(paths: [String]) async -> [String: String] {
+        var failures: [String: String] = [:]
+        var repairedPaths = Set<String>()
+
+        for path in paths {
+            let canonicalPath = Self.canonicalRecordingPath(path)
+            guard repairedPaths.insert(canonicalPath).inserted else { continue }
+            guard FileManager.default.fileExists(atPath: canonicalPath) else {
+                failures[path] = "The recording file is missing."
+                continue
+            }
+            guard Self.isClearlyAbandonedRecording(path: canonicalPath) else {
+                failures[path] = "The recording is active, finalizing, or was modified recently."
+                continue
+            }
+            if let failure = await performRecordingRepair(path: canonicalPath) {
+                failures[path] = failure
+            }
+        }
+
+        return failures
     }
 
     /// Shared repair path for Repair Flagged and per-recording Repair.
@@ -3176,6 +3204,54 @@ class ChannelManager: ObservableObject {
         updateRecordingRepairSummary()
         saveRepairIndex()
         saveAuditCache()
+    }
+
+    func moveRecordingsToTrash(paths: [String]) async -> RecordingBulkTrashResult {
+        var movedPaths: [String] = []
+        var failures: [String: String] = [:]
+        var processedPaths = Set<String>()
+
+        for path in paths {
+            let normalizedPath = (path as NSString).expandingTildeInPath
+            let canonicalPath = Self.canonicalRecordingPath(normalizedPath)
+            guard processedPaths.insert(canonicalPath).inserted else { continue }
+
+            guard !LiveRecordingRegistry.shared.contains(canonicalPath) else {
+                failures[path] = "The recording is still active."
+                continue
+            }
+
+            let fileURL = URL(fileURLWithPath: canonicalPath)
+            if FileManager.default.fileExists(atPath: canonicalPath) {
+                do {
+                    var resultingURL: NSURL?
+                    try FileManager.default.trashItem(at: fileURL, resultingItemURL: &resultingURL)
+                } catch {
+                    failures[path] = error.localizedDescription
+                    continue
+                }
+            }
+
+            await recordingLedger.markRecordingMovedToTrash(
+                recordingID: 0,
+                filePath: canonicalPath
+            )
+            recordingRepairStates.removeValue(forKey: canonicalPath)
+            repairedRecordingIndex.removeValue(forKey: canonicalPath)
+            auditCache.removeValue(forKey: canonicalPath)
+            movedPaths.append(path)
+        }
+
+        if !movedPaths.isEmpty {
+            updateRecordingRepairSummary()
+            saveRepairIndex()
+            saveAuditCache()
+        }
+
+        return RecordingBulkTrashResult(
+            movedPaths: movedPaths,
+            failures: failures
+        )
     }
 
     func getChannelRecordingPaths(username: String) async -> [String] {

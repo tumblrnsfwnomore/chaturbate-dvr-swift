@@ -13,6 +13,7 @@ A native macOS application for recording Chaturbate streams, built with Swift an
 - Customizable filename patterns
 - Automatic file splitting by duration or size
 - Trim a completed recording or split it into two or more files at draggable cut points
+- Select multiple recordings to combine, optimize, repair, reveal, or move them to Trash in bulk
 - Optimize one recording or the current filtered library using H.264/H.265 with selectable quality
 - Native macOS SwiftUI interface
 - Persistent channel configuration
