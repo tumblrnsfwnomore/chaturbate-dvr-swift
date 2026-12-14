@@ -2,9 +2,11 @@ import Foundation
 
 enum ChaturbateError: LocalizedError {
     case invalidChannel
+    case offlineMode
     case channelBanned
     case channelOffline
     case authenticationRequired
+    case streamAccessExpired
     case cloudflareBlocked
     case ageVerification
     case privateStream
@@ -22,12 +24,16 @@ enum ChaturbateError: LocalizedError {
         switch self {
         case .invalidChannel:
             return "Channel does not exist (404)"
+        case .offlineMode:
+            return "Network access is disabled in Offline Mode"
         case .channelBanned:
             return "Channel is banned"
         case .channelOffline:
             return "Channel is offline"
         case .authenticationRequired:
             return "Authentication required (session expired)"
+        case .streamAccessExpired:
+            return "Stream access expired"
         case .cloudflareBlocked:
             return "Channel was blocked by Cloudflare"
         case .ageVerification:

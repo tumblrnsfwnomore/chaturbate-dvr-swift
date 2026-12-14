@@ -3,6 +3,17 @@ import XCTest
 @testable import ChaturbateDVR
 
 final class SinglePassRecordingTests: XCTestCase {
+    func testOfflineModeDefaultsOffAndRoundTrips() throws {
+        let decoder = JSONDecoder()
+        XCTAssertFalse(AppConfig().offlineMode)
+        XCTAssertFalse(try decoder.decode(AppConfig.self, from: Data("{}".utf8)).offlineMode)
+
+        var config = AppConfig()
+        config.offlineMode = true
+        let decoded = try decoder.decode(AppConfig.self, from: JSONEncoder().encode(config))
+        XCTAssertTrue(decoded.offlineMode)
+    }
+
     func testSinglePassDefaultsOnAndPreservesSavedChoice() throws {
         XCTAssertTrue(AppConfig().singlePassRecordingEnabled)
         let decoder = JSONDecoder()

@@ -1604,6 +1604,7 @@ actor Channel {
     private(set) var isChecking: Bool = false
     private(set) var isWaitingForRecordingSlot: Bool = false
     private(set) var isInvalid: Bool
+    private(set) var invalidReason: ChannelInvalidReason?
     
     private var currentFile: FileHandle?
     private var currentWorkingFilename: String?
@@ -1756,6 +1757,7 @@ actor Channel {
         self.manualRecordingSlotManager = manualRecordingSlotManager
         self.recordingLedger = recordingLedger
         self.isInvalid = config.isInvalid
+        self.invalidReason = config.invalidReason
         
         // Load existing thumbnail if available
         self.thumbnailPath = Self.findExistingThumbnail(username: config.username)
@@ -1807,6 +1809,24 @@ actor Channel {
         } else {
             addLog("Auto-record disabled")
         }
+
+    }
+
+    func enterOfflineMode() {
+        clearActiveRecordingTransientFailureState()
+        pausedOnlineStickyUntil = nil
+        isManualRecordingRequest = false
+        isChecking = false
+        monitoringTask?.cancel()
+        monitoringTask = nil
+        waitingForSlotStatusTask?.cancel()
+        waitingForSlotStatusTask = nil
+        endWaitingForSlotMonitoring()
+        closeCurrentFile(resetStats: true)
+        clearRecordingPreviewState(removeTempFile: true)
+        markOfflineAndClearDegradedState()
+        liveStreamURL = nil
+        addLog("Offline Mode enabled; network monitoring and recording stopped")
     }
     
     func pauseForSessionLimit(reason: String) {
@@ -1828,6 +1848,14 @@ actor Channel {
     }
     
     func resume() {
+        guard !appConfig.offlineMode, !isInvalid else {
+            if isInvalid {
+                addLog("Auto-record start skipped for invalid/banned channel")
+                return
+            }
+            enterOfflineMode()
+            return
+        }
         clearActiveRecordingTransientFailureState()
         config.isAutoRecordEnabled = true
         shouldBlockRecordingThisSession = false
@@ -1847,6 +1875,14 @@ actor Channel {
     /// Request manual recording: starts recording immediately for this session without changing auto-record setting.
     /// If already recording or session is blocked, attempts to proceed anyway.
     func requestManualRecording() {
+        guard !appConfig.offlineMode else {
+            addLog("Manual recording unavailable in Offline Mode")
+            return
+        }
+        guard !isInvalid else {
+            addLog("Manual recording unavailable for invalid/banned channel; refresh manually to recheck")
+            return
+        }
         clearActiveRecordingTransientFailureState()
         shouldBlockRecordingThisSession = false
         isManualRecordingRequest = true
@@ -1876,7 +1912,7 @@ actor Channel {
         let state = config.isAutoRecordEnabled ? "enabled" : "disabled"
         addLog("Auto-record \(state)")
         
-        if config.isAutoRecordEnabled && monitoringTask == nil {
+        if config.isAutoRecordEnabled && !appConfig.offlineMode && monitoringTask == nil {
             // Start monitoring if auto-record just got enabled and we're not already monitoring
             monitoringTask = Task {
                 await monitor()
@@ -1903,8 +1939,11 @@ actor Channel {
                 addLog("Manual status check: channel is online")
             } catch let cbError as ChaturbateError {
                 switch cbError {
-                case .invalidChannel, .channelBanned:
-                    markChannelInvalid()
+                case .invalidChannel:
+                    markChannelInvalid(reason: .notFound)
+                    addLog("Manual status check: \(cbError.localizedDescription)")
+                case .channelBanned:
+                    markChannelInvalid(reason: .banned)
                     addLog("Manual status check: \(cbError.localizedDescription)")
                 case .channelOffline:
                     markChannelOffline()
@@ -2182,6 +2221,7 @@ actor Channel {
             isChecking: isChecking,
             isWaitingForRecordingSlot: effectiveWaitingForSlot,
             isInvalid: isInvalid,
+            invalidReason: invalidReason,
             cloudflareBlockCount: cloudflareBlockCount,
             isPersonDetected: latestPersonDetected,
             isNoPersonDetected: isNoPersonLikely,
@@ -2215,7 +2255,12 @@ actor Channel {
     }
 
     func refreshPausedOnlineStatus(bypassRateLimit: Bool = false) async {
-        guard !config.isAutoRecordEnabled, !isManualRecordingRequest, !isChecking else { return }
+        guard !config.isAutoRecordEnabled,
+              !isManualRecordingRequest,
+              !isChecking,
+              !isInvalid else {
+            return
+        }
 
         let wasOnline = isOnline
         isChecking = true
@@ -2263,8 +2308,11 @@ actor Channel {
             var detectedNonPublicState = false
             if let cbError = error as? ChaturbateError {
                 switch cbError {
-                case .invalidChannel, .channelBanned:
-                    markChannelInvalid()
+                case .invalidChannel:
+                    markChannelInvalid(reason: .notFound)
+                    addLog("Background check: \(cbError.localizedDescription) (marked not found)")
+                case .channelBanned:
+                    markChannelInvalid(reason: .banned)
                     addLog("Background check: \(cbError.localizedDescription) (marked invalid)")
                 case .authenticationRequired:
                     addLog("Background check: authentication required (session expired)")
@@ -2364,8 +2412,12 @@ actor Channel {
                         return nil
                     }
                     return liveStreamURL
-                case .invalidChannel, .channelBanned:
-                    markChannelInvalid()
+                case .invalidChannel:
+                    markChannelInvalid(reason: .notFound)
+                    liveStreamURL = nil
+                    return nil
+                case .channelBanned:
+                    markChannelInvalid(reason: .banned)
                     liveStreamURL = nil
                     return nil
                 default:
@@ -2432,8 +2484,12 @@ actor Channel {
                     if playbackOfflineProbeFailures >= 2 || !isOnline {
                         markHiddenAndClearDegradedState()
                     }
-                case .invalidChannel, .channelBanned:
-                    markChannelInvalid()
+                case .invalidChannel:
+                    markChannelInvalid(reason: .notFound)
+                    liveStreamURL = nil
+                    markOfflineAndClearDegradedState()
+                case .channelBanned:
+                    markChannelInvalid(reason: .banned)
                     liveStreamURL = nil
                     markOfflineAndClearDegradedState()
                 default:
@@ -2705,10 +2761,13 @@ actor Channel {
                         recordingOfflineConfirmation.reset()
                     }
                     switch cbError {
-                    case .invalidChannel, .channelBanned:
-                        markChannelInvalid()
-                        waitTime = max(waitTime, 30 * 60)
-                        addLog("\(cbError.localizedDescription). Retrying in \(formatWaitTime(waitTime))")
+                    case .invalidChannel:
+                        markChannelInvalid(reason: .notFound)
+                        addLog("\(cbError.localizedDescription). Automatic scans stopped; use manual refresh to recheck")
+                        cloudflareBlockCount = 0
+                    case .channelBanned:
+                        markChannelInvalid(reason: .banned)
+                        addLog("\(cbError.localizedDescription). Automatic scans stopped; use manual refresh to recheck")
                         cloudflareBlockCount = 0
                     case .recordingBreakHold(let reason):
                         waitTime = min(waitTime, 45)
@@ -2841,6 +2900,11 @@ actor Channel {
                     cloudflareBlockCount = 0
                 }
 
+                if isInvalid {
+                    isManualRecordingRequest = false
+                    isChecking = false
+                    break
+                }
                 if !config.isAutoRecordEnabled && !isManualRecordingRequest {
                     break
                 }
@@ -2918,8 +2982,10 @@ actor Channel {
         } catch {
             if let cbError = error as? ChaturbateError {
                 switch cbError {
-                case .invalidChannel, .channelBanned:
-                    markChannelInvalid()
+                case .invalidChannel:
+                    markChannelInvalid(reason: .notFound)
+                case .channelBanned:
+                    markChannelInvalid(reason: .banned)
                 case .channelOffline, .authenticationRequired:
                     markOfflineAndClearDegradedState()
                 case .privateStream:
@@ -3100,7 +3166,7 @@ actor Channel {
             } catch let cbError as ChaturbateError {
                 let isRetryableSetupError: Bool
                 switch cbError {
-                case .privateStream, .channelAway, .channelHidden, .channelOffline:
+                case .privateStream, .channelAway, .channelHidden, .channelOffline, .streamAccessExpired:
                     isRetryableSetupError = true
                 default:
                     isRetryableSetupError = false
@@ -3194,10 +3260,14 @@ actor Channel {
 
             if let cbError = error as? ChaturbateError {
                 switch cbError {
-                case .invalidChannel, .channelBanned:
-                    markChannelInvalid()
+                case .invalidChannel:
+                    markChannelInvalid(reason: .notFound)
                     endWaitingForSlotMonitoring()
-                    addLog("Waiting for slot: \(cbError.localizedDescription) (marked invalid)")
+                    addLog("Waiting for slot: \(cbError.localizedDescription) (marked not found)")
+                case .channelBanned:
+                    markChannelInvalid(reason: .banned)
+                    endWaitingForSlotMonitoring()
+                    addLog("Waiting for slot: \(cbError.localizedDescription) (marked banned)")
                 case .channelOffline, .authenticationRequired:
                     waitingOfflineProbeFailures += 1
                     waitingTransientErrorCount = 0  // Reset transient counter on offline signals
@@ -3847,6 +3917,7 @@ actor Channel {
         var lastProgressAt = Date()
         var stallHealAttempts = 0
         var lastStallHealAt: Date?
+        var streamAccessRefreshes = 0
         
         while !Task.isCancelled && (config.isAutoRecordEnabled || isManualRecordingRequest) && !shouldBlockRecordingThisSession && (appConfig.recordingEnabled || isManualRecordingRequest) {
             // Exit recording if break detection has been triggered (still frame, no person, etc)
@@ -3884,6 +3955,16 @@ actor Channel {
                 case .privateStream, .channelAway, .channelHidden, .channelOffline:
                     // Short private/offline reports are often failed requests; keep the file open unless it persists.
                     playlist = try await awaitReturnFromPrivateOrOffline(after: error)
+                    continue
+                case .streamAccessExpired:
+                    streamAccessRefreshes += 1
+                    guard streamAccessRefreshes <= 3 else {
+                        throw error
+                    }
+                    let delayNanoseconds = UInt64(2 << (streamAccessRefreshes - 1)) * 1_000_000_000
+                    addLog("Stream access token expired; refreshing signed playlist after \(delayNanoseconds / 1_000_000_000)s (attempt \(streamAccessRefreshes)/3)")
+                    try await Task.sleep(nanoseconds: delayNanoseconds)
+                    playlist = try await refreshExpiredStreamAccess()
                     continue
                 default:
                     addLog("Playlist fetch failed (\(error.localizedDescription)); retrying in place")
@@ -4000,6 +4081,18 @@ actor Channel {
                     if Task.isCancelled || (!config.isAutoRecordEnabled && !isManualRecordingRequest) || shouldBlockRecordingThisSession {
                         throw error
                     }
+                    if let cbError = error as? ChaturbateError,
+                       case .streamAccessExpired = cbError {
+                        streamAccessRefreshes += 1
+                        guard streamAccessRefreshes <= 3 else {
+                            throw error
+                        }
+                        let delayNanoseconds = UInt64(2 << (streamAccessRefreshes - 1)) * 1_000_000_000
+                        addLog("Audio stream access token expired; refreshing signed playlists after \(delayNanoseconds / 1_000_000_000)s (attempt \(streamAccessRefreshes)/3)")
+                        try await Task.sleep(nanoseconds: delayNanoseconds)
+                        playlist = try await refreshExpiredStreamAccess()
+                        continue
+                    }
                     addLog("Audio playlist fetch failed (\(error.localizedDescription)); retrying next cycle without ending the file")
                     audioContent = ""
                 }
@@ -4064,6 +4157,7 @@ actor Channel {
                         throw error
                     }
                 }
+
             }
             
             // Detect if we're stuck with no segments (indicates potential stream issue)
@@ -4091,6 +4185,7 @@ actor Channel {
                 }
             }
             
+            streamAccessRefreshes = 0
             try await Task.sleep(nanoseconds: 1_000_000_000) // 1 second
         }
 
@@ -4102,6 +4197,23 @@ actor Channel {
         if !appConfig.recordingEnabled && !Task.isCancelled && config.isAutoRecordEnabled && !shouldBlockRecordingThisSession && !isManualRecordingRequest {
             addLog("Recording globally disabled, waiting for recording to be re-enabled")
         }
+    }
+
+    private func refreshExpiredStreamAccess() async throws -> Playlist {
+        let stream = try await withRequestSlot(priority: .high) {
+            try await client.getStream(username: config.username)
+        }
+        let refreshed = try await withRequestSlot(priority: .high) {
+            try await client.getPlaylist(
+                hlsSource: stream.hlsSource,
+                resolution: config.resolution,
+                framerate: config.framerate
+            )
+        }
+        liveStreamURL = stream.hlsSource
+        activeAudioPlaylistURL = refreshed.audioPlaylistURL
+        addLog("Refreshed stream access and signed playlists")
+        return refreshed
     }
 
     /// Re-checks channel status after a stall. Throws offline/private so the caller splits as before;

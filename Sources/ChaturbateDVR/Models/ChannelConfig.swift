@@ -39,6 +39,11 @@ struct BreakScreenTemplate: Codable, Equatable {
     let capturedAt: Int64
 }
 
+enum ChannelInvalidReason: String, Codable {
+    case notFound = "not_found"
+    case banned = "banned"
+}
+
 struct ChannelConfig: Codable, Identifiable {
     var id: String { username }
     var isAutoRecordEnabled: Bool
@@ -55,6 +60,7 @@ struct ChannelConfig: Codable, Identifiable {
     var lastOnlineAt: Int64?
     var recordingHistory: [String]
     var isInvalid: Bool
+    var invalidReason: ChannelInvalidReason?
     var bioMetadata: BioMetadata?
     var aliases: [String] // former or alternate usernames that redirect to this channel
     var breakScreenTemplate: BreakScreenTemplate?
@@ -74,6 +80,7 @@ struct ChannelConfig: Codable, Identifiable {
         lastOnlineAt: Int64? = nil,
         recordingHistory: [String] = [],
         isInvalid: Bool = false,
+        invalidReason: ChannelInvalidReason? = nil,
         bioMetadata: BioMetadata? = nil,
         aliases: [String] = [],
         breakScreenTemplate: BreakScreenTemplate? = nil
@@ -92,6 +99,7 @@ struct ChannelConfig: Codable, Identifiable {
         self.lastOnlineAt = lastOnlineAt
         self.recordingHistory = recordingHistory
         self.isInvalid = isInvalid
+        self.invalidReason = invalidReason ?? (isInvalid ? .notFound : nil)
         self.bioMetadata = bioMetadata
         self.aliases = Self.normalizeAliases(aliases, excluding: self.username)
         self.breakScreenTemplate = breakScreenTemplate
@@ -113,6 +121,7 @@ struct ChannelConfig: Codable, Identifiable {
         case lastOnlineAt
         case recordingHistory
         case isInvalid
+        case invalidReason
         case bioMetadata
         case aliases
         case breakScreenTemplate
@@ -143,6 +152,8 @@ struct ChannelConfig: Codable, Identifiable {
         lastOnlineAt = try container.decodeIfPresent(Int64.self, forKey: .lastOnlineAt)
         recordingHistory = try container.decodeIfPresent([String].self, forKey: .recordingHistory) ?? []
         isInvalid = try container.decodeIfPresent(Bool.self, forKey: .isInvalid) ?? false
+        invalidReason = try container.decodeIfPresent(ChannelInvalidReason.self, forKey: .invalidReason)
+            ?? (isInvalid ? .notFound : nil)
         bioMetadata = try container.decodeIfPresent(BioMetadata.self, forKey: .bioMetadata)
         aliases = Self.normalizeAliases(try container.decodeIfPresent([String].self, forKey: .aliases) ?? [], excluding: username)
         breakScreenTemplate = try container.decodeIfPresent(BreakScreenTemplate.self, forKey: .breakScreenTemplate)
@@ -164,6 +175,7 @@ struct ChannelConfig: Codable, Identifiable {
         try container.encodeIfPresent(lastOnlineAt, forKey: .lastOnlineAt)
         try container.encode(recordingHistory, forKey: .recordingHistory)
         try container.encode(isInvalid, forKey: .isInvalid)
+        try container.encodeIfPresent(invalidReason, forKey: .invalidReason)
         try container.encodeIfPresent(bioMetadata, forKey: .bioMetadata)
         try container.encode(aliases, forKey: .aliases)
         try container.encodeIfPresent(breakScreenTemplate, forKey: .breakScreenTemplate)
@@ -219,6 +231,7 @@ struct ChannelInfo: Identifiable {
     var isChecking: Bool
     var isWaitingForRecordingSlot: Bool
     var isInvalid: Bool
+    var invalidReason: ChannelInvalidReason?
     var cloudflareBlockCount: Int
     var isPersonDetected: Bool?
     var isNoPersonDetected: Bool
@@ -243,6 +256,9 @@ struct RuntimeDiagnostics {
     var checkingChannels: Int
     var degradedChannels: Int
     var cloudflareBlockedChannels: Int
+    var globalBackoffSecondsRemaining: Int
+    var globalBackoffFailureRounds: Int
+    var globalRecoveryProbeInFlight: Bool
     var activeRecordings: Int
     var queuedRecordings: Int
     var maxConcurrentRecordings: Int
@@ -259,6 +275,9 @@ struct RuntimeDiagnostics {
         checkingChannels: 0,
         degradedChannels: 0,
         cloudflareBlockedChannels: 0,
+        globalBackoffSecondsRemaining: 0,
+        globalBackoffFailureRounds: 0,
+        globalRecoveryProbeInFlight: false,
         activeRecordings: 0,
         queuedRecordings: 0,
         maxConcurrentRecordings: 0,
@@ -347,6 +366,7 @@ struct AppConfig: Codable {
     var breakScreenOCRSuggestedKeywords: [String] = []
     var webServerEnabled: Bool = false
     var webServerPort: Int = 8888
+    var offlineMode: Bool = false
     var recordingEnabled: Bool = true
     var sleepMode: SleepMode = .off
     var sleepTimerMinutes: Int = 60
@@ -393,6 +413,7 @@ struct AppConfig: Codable {
         breakScreenOCRSuggestedKeywords = try container.decodeIfPresent([String].self, forKey: .breakScreenOCRSuggestedKeywords) ?? []
         webServerEnabled = try container.decodeIfPresent(Bool.self, forKey: .webServerEnabled) ?? false
         webServerPort = try container.decodeIfPresent(Int.self, forKey: .webServerPort) ?? 8888
+        offlineMode = try container.decodeIfPresent(Bool.self, forKey: .offlineMode) ?? false
         recordingEnabled = try container.decodeIfPresent(Bool.self, forKey: .recordingEnabled) ?? true
         sleepMode = try container.decodeIfPresent(SleepMode.self, forKey: .sleepMode) ?? .off
         sleepTimerMinutes = try container.decodeIfPresent(Int.self, forKey: .sleepTimerMinutes) ?? 60
@@ -426,6 +447,7 @@ struct AppConfig: Codable {
         case breakScreenOCRSuggestedKeywords
         case webServerEnabled
         case webServerPort
+        case offlineMode
         case recordingEnabled
         case sleepMode
         case sleepTimerMinutes

@@ -19,6 +19,8 @@ ICON_WORK_PATH="$DIST_DIR/chaturbate-icon-work.png"
 
 echo "Building release executable..."
 cd "$ROOT_DIR"
+HELPER_BUILD_DIR="$ROOT_DIR/.build/media-tls-helper"
+"$ROOT_DIR/scripts/build-media-tls-helper.sh" "$HELPER_BUILD_DIR"
 swift build -c release
 
 EXECUTABLE_PATH="$ROOT_DIR/.build/release/$APP_NAME"
@@ -138,6 +140,8 @@ iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/${ICON_NAME}.icns"
 
 cp "$EXECUTABLE_PATH" "$MACOS_DIR/$APP_NAME"
 chmod +x "$MACOS_DIR/$APP_NAME"
+cp "$HELPER_BUILD_DIR/ChaturbateDVRMediaTLSHelper" "$MACOS_DIR/ChaturbateDVRMediaTLSHelper"
+chmod +x "$MACOS_DIR/ChaturbateDVRMediaTLSHelper"
 
 # Copy web server resources
 mkdir -p "$RESOURCES_DIR/WebServer"

@@ -6,16 +6,44 @@ struct Stream {
 
 actor ChaturbateClient {
     private let httpClient: HTTPClient
+    private let anonymousHTTPClient: HTTPClient
     private let config: AppConfig
     
     init(config: AppConfig) {
         self.config = config
         self.httpClient = HTTPClient(config: config)
+        var anonymousConfig = config
+        anonymousConfig.authMode = .inAppWebView
+        anonymousConfig.selectedBrowser = .none
+        anonymousConfig.inAppCookies = [:]
+        anonymousConfig.loggedInUsername = ""
+        self.anonymousHTTPClient = HTTPClient(
+            config: anonymousConfig,
+            includeSessionCookies: false
+        )
     }
     
     func getStream(username: String) async throws -> Stream {
+        do {
+            let stream = try await fetchStream(username: username, client: anonymousHTTPClient)
+            return stream
+        } catch {
+            guard config.isAuthenticated(),
+                  let cbError = error as? ChaturbateError,
+                  shouldTryAuthenticatedFallback(for: cbError) else {
+                throw error
+            }
+            await FileLogger.shared.log(
+                "[stream] Anonymous probe requires account access; retrying with authenticated session",
+                channel: username
+            )
+            return try await fetchStream(username: username, client: httpClient)
+        }
+    }
+
+    private func fetchStream(username: String, client: HTTPClient) async throws -> Stream {
         let url = "\(config.domain)\(username)"
-        let (data, statusCode) = try await httpClient.getDataWithStatus(url)
+        let (data, statusCode) = try await client.getDataWithStatus(url)
 
         if statusCode == 404 {
             throw ChaturbateError.invalidChannel
@@ -32,7 +60,7 @@ actor ChaturbateClient {
             await FileLogger.shared.log("[stream] XHR probe classified as \(cbError.localizedDescription); retrying with HTML", channel: username)
 
             do {
-                let htmlBody = try await httpClient.getHTML(url)
+                let htmlBody = try await client.getHTML(url)
                 let stream = try parseStream(htmlBody)
                 await FileLogger.shared.log("[stream] HTML fallback succeeded", channel: username)
                 return stream
@@ -44,7 +72,11 @@ actor ChaturbateClient {
     }
 
     func resolveRedirectedUsername(username: String) async -> String? {
-        try? await httpClient.redirectedRoomSlug(for: username)
+        try? await anonymousHTTPClient.redirectedRoomSlug(for: username)
+    }
+
+    func authenticatedSessionIsValid() async throws -> Bool {
+        try await httpClient.authenticatedSessionIsValid()
     }
 
     func validateChannel(username: String) async throws {
@@ -293,6 +325,19 @@ actor ChaturbateClient {
              .channelHidden,
              .channelOffline,
              .parsingError:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func shouldTryAuthenticatedFallback(for error: ChaturbateError) -> Bool {
+        switch error {
+        case .authenticationRequired,
+             .ageVerification,
+             .privateStream,
+             .channelAway,
+             .channelHidden:
             return true
         default:
             return false

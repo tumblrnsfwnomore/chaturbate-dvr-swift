@@ -22,6 +22,47 @@ private func injectChaturbateCookies(_ cookieMap: [String: String], into store: 
     group.notify(queue: .main, execute: completion)
 }
 
+func mergeChaturbateCookies(_ cookies: [HTTPCookie]) -> [String: String] {
+    cookies
+        .filter {
+            let domain = $0.domain.lowercased()
+            return domain == "chaturbate.com"
+                || domain.hasSuffix(".chaturbate.com")
+        }
+        .sorted { left, right in
+            let leftCanonical = left.domain.hasPrefix(".")
+            let rightCanonical = right.domain.hasPrefix(".")
+            if leftCanonical != rightCanonical {
+                return !leftCanonical && rightCanonical
+            }
+            return left.domain.count > right.domain.count
+        }
+        .reduce(into: [String: String]()) { result, cookie in
+            guard !cookie.value.isEmpty || result[cookie.name] == nil else { return }
+            result[cookie.name] = cookie.value
+        }
+}
+
+func clearChaturbateCookies(completion: @escaping () -> Void) {
+    let store = WKWebsiteDataStore.default().httpCookieStore
+    store.getAllCookies { cookies in
+        let chaturbateCookies = cookies.filter {
+            let domain = $0.domain.lowercased()
+            return domain == "chaturbate.com" || domain.hasSuffix(".chaturbate.com")
+        }
+        guard !chaturbateCookies.isEmpty else {
+            completion()
+            return
+        }
+        let group = DispatchGroup()
+        for cookie in chaturbateCookies {
+            group.enter()
+            store.delete(cookie) { group.leave() }
+        }
+        group.notify(queue: .main, execute: completion)
+    }
+}
+
 struct ChaturbateLoginSheet: View {
     @ObservedObject var manager: ChannelManager
     @Binding var isPresented: Bool
@@ -59,7 +100,7 @@ struct ChaturbateLoginSheet: View {
 
             Divider()
 
-            ChaturbateLoginWebView(existingCookies: manager.appConfig.inAppCookies) { cookies, userAgent, username in
+            ChaturbateLoginWebView { cookies, userAgent, username in
                 guard !isSaving else { return }
                 isSaving = true
                 statusMessage = "Saving authenticated session..."
@@ -74,7 +115,6 @@ struct ChaturbateLoginSheet: View {
 }
 
 private struct ChaturbateLoginWebView: NSViewRepresentable {
-    let existingCookies: [String: String]
     let onAuthenticated: (_ cookies: [String: String], _ userAgent: String, _ username: String?) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -88,7 +128,7 @@ private struct ChaturbateLoginWebView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
+        configuration.websiteDataStore = .nonPersistent()
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.customUserAgent = Self.desktopUserAgent
@@ -96,10 +136,8 @@ private struct ChaturbateLoginWebView: NSViewRepresentable {
         context.coordinator.attach(webView)
 
         let targetURL = URL(string: "https://chaturbate.com/auth/login/")
-        injectChaturbateCookies(existingCookies, into: configuration.websiteDataStore.httpCookieStore) {
-            if let url = targetURL {
-                webView.load(URLRequest(url: url))
-            }
+        if let url = targetURL {
+            webView.load(URLRequest(url: url))
         }
 
         return webView
@@ -134,8 +172,7 @@ private struct ChaturbateLoginWebView: NSViewRepresentable {
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
                 guard !self.didCapture else { return }
 
-                let domainCookies = cookies.filter { $0.domain.contains("chaturbate.com") }
-                let cookieMap = Dictionary(uniqueKeysWithValues: domainCookies.map { ($0.name, $0.value) })
+                let cookieMap = mergeChaturbateCookies(cookies)
                 let hasSession = !(cookieMap["sessionid"] ?? "").isEmpty
                 let hasCSRF = !(cookieMap["csrftoken"] ?? "").isEmpty
 
@@ -234,7 +271,7 @@ private struct ChaturbatePageWebView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
+        configuration.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.customUserAgent = Self.desktopUserAgent
 

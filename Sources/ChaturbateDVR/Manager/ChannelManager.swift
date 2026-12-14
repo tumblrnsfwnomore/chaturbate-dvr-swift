@@ -500,6 +500,12 @@ actor RecordingCoordinator {
 
 @MainActor
 class ChannelManager: ObservableObject {
+    private enum SessionValidation {
+        case valid
+        case invalid
+        case unavailable
+        case notConfigured
+    }
     nonisolated private static let visibleWorkingFilePrefix = "cbdvr_inprogress_"
 
     /// Fixed once per process so recovery cutoffs never drift forward past live recordings.
@@ -612,6 +618,7 @@ class ChannelManager: ObservableObject {
     @Published private(set) var mergeSuggestions: [String: String] = [:]
     @Published var appConfig = AppConfig()
     @Published var runtimeDiagnostics: RuntimeDiagnostics = .empty
+    @Published var networkNotice: String?
     @Published var isHydratingChannels: Bool = true
     @Published var recordingRepairStates: [String: RecordingRepairState] = [:]
     @Published var recordingRepairSummary: RecordingRepairSummary = .empty
@@ -636,6 +643,7 @@ class ChannelManager: ObservableObject {
     private var offlineThumbnailBackfillTask: Task<Void, Never>?
     private var recordingLedgerMaintenanceTask: Task<Void, Never>?
     private var scheduledFollowedImportTask: Task<Void, Never>?
+    private var authenticationValidationTask: Task<Void, Never>?
     private var mp4RepairTask: Task<Void, Never>?
     private var recordingRepairRunTask: Task<Void, Never>?
     private var backgroundWorkerWatchdogTask: Task<Void, Never>?
@@ -757,6 +765,14 @@ class ChannelManager: ObservableObject {
         }
         
         loadAppConfig()
+        HTTPClient.setOfflineMode(appConfig.offlineMode)
+        HTTPClient.setAutomaticOfflineHandler { [weak self] failureRounds in
+            Task { @MainActor [weak self] in
+                guard let self, !self.appConfig.offlineMode else { return }
+                self.networkNotice = "Network automatically paused after \(failureRounds) consecutive CDN backoff rounds. Go Online to retry."
+                await self.setOfflineMode(true)
+            }
+        }
         loadRepairIndex()
         loadAuditCache()
 
@@ -771,14 +787,17 @@ class ChannelManager: ObservableObject {
         }
         
         loadConfig()
-        startPausedStatusChecks()
-        startRedirectChecks()
-        startOfflineThumbnailBackfill()
+        if !appConfig.offlineMode {
+            startPausedStatusChecks()
+            startRedirectChecks()
+            startOfflineThumbnailBackfill()
+            startScheduledFollowedImport()
+        }
 
         startRecordingLedgerMaintenance()
         startBackgroundWorkerWatchdog()
-        startScheduledFollowedImport()
         startSleepModeMonitor()
+        startAuthenticationValidation()
         ensureRecordingRepairMaintenanceRunning()
         startRepairForFlaggedRecordings()
         // Bio backfill is manual via on-demand refresh controls in Add Channel and Settings
@@ -794,10 +813,12 @@ class ChannelManager: ObservableObject {
     }
 
     deinit {
+        HTTPClient.setAutomaticOfflineHandler(nil)
         pausedStatusCheckTask?.cancel()
         redirectCheckTask?.cancel()
         recordingLedgerMaintenanceTask?.cancel()
         scheduledFollowedImportTask?.cancel()
+        authenticationValidationTask?.cancel()
         mp4RepairTask?.cancel()
         recordingRepairRunTask?.cancel()
         backgroundWorkerWatchdogTask?.cancel()
@@ -815,6 +836,7 @@ class ChannelManager: ObservableObject {
             level: "WARN"
         )
         await Channel.cancelPendingFinalizationsForTermination()
+        await MediaTLSProxy.shared.stop()
         await saveConfig()
     }
 
@@ -832,6 +854,8 @@ class ChannelManager: ObservableObject {
         recordingLedgerMaintenanceTask = nil
         scheduledFollowedImportTask?.cancel()
         scheduledFollowedImportTask = nil
+        authenticationValidationTask?.cancel()
+        authenticationValidationTask = nil
         sleepTimerTask?.cancel()
         sleepTimerTask = nil
         backgroundWorkerWatchdogTask?.cancel()
@@ -840,6 +864,7 @@ class ChannelManager: ObservableObject {
         mp4RepairTask = nil
         recordingRepairRunTask?.cancel()
         recordingRepairRunTask = nil
+        await MediaTLSProxy.shared.stop()
 
         stopWebServer()
 
@@ -1747,6 +1772,7 @@ class ChannelManager: ObservableObject {
     }
     
     func saveAppConfig() {
+        HTTPClient.setOfflineMode(appConfig.offlineMode)
         let appConfigSnapshot = appConfig
         let appConfigURL = self.appConfigURL
 
@@ -1794,13 +1820,127 @@ class ChannelManager: ObservableObject {
         }
     }
 
+    func setOfflineMode(_ enabled: Bool) async {
+        guard appConfig.offlineMode != enabled else { return }
+        if enabled {
+            appConfig.offlineMode = true
+            HTTPClient.setOfflineMode(true)
+            for channel in channels.values {
+                await channel.updateAppConfig(appConfig)
+            }
+            pausedStatusCheckTask?.cancel()
+            pausedStatusCheckTask = nil
+            redirectCheckTask?.cancel()
+            redirectCheckTask = nil
+            offlineThumbnailBackfillTask?.cancel()
+            offlineThumbnailBackfillTask = nil
+            scheduledFollowedImportTask?.cancel()
+            scheduledFollowedImportTask = nil
+
+            for channel in channels.values {
+                await channel.enterOfflineMode()
+            }
+            await FileLogger.shared.log("[manager] Offline Mode enabled; all network activity stopped")
+        } else {
+            appConfig.offlineMode = false
+            HTTPClient.setOfflineMode(false)
+            let validation = appConfig.isAuthenticated()
+                ? await validateSavedSessionIfNeeded()
+                : SessionValidation.notConfigured
+            if validation == .invalid {
+                networkNotice = "Saved account session is expired. Continuing anonymously; sign in to restore account features."
+            }
+            networkNotice = validation == .unavailable
+                ? "Session validation is temporarily unavailable. Network monitoring continues with the saved session."
+                : (appConfig.isAuthenticated() ? nil : "Anonymous Online Mode is active; account-only features are unavailable.")
+
+            for channel in channels.values {
+                await channel.updateAppConfig(appConfig)
+            }
+
+            startRedirectChecks()
+            startOfflineThumbnailBackfill()
+            startScheduledFollowedImport()
+            startAuthenticationValidation()
+            for (index, channel) in channels.values.enumerated() {
+                let info = await channel.getInfo()
+                if info.isAutoRecordEnabled {
+                    await channel.resume()
+                }
+                if info.isAutoRecordEnabled && index + 1 < channels.count {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            }
+            startPausedStatusChecks()
+            await FileLogger.shared.log("[manager] Offline Mode disabled; network monitoring resumed")
+        }
+
+        saveAppConfig()
+    }
+
+    private func startAuthenticationValidation() {
+        authenticationValidationTask?.cancel()
+        guard appConfig.authMode == .inAppWebView,
+              appConfig.hasValidInAppSession(),
+              !appConfig.offlineMode else {
+            return
+        }
+
+        authenticationValidationTask = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                switch await self.validateSavedSessionIfNeeded() {
+                case .valid, .unavailable:
+                    break
+                case .invalid:
+                    self.networkNotice = "Chaturbate session expired. Continuing anonymously; sign in to restore account features."
+                    return
+                case .notConfigured:
+                    return
+                }
+
+                try? await Task.sleep(nanoseconds: 15 * 60 * 1_000_000_000)
+                guard !self.appConfig.offlineMode else { return }
+            }
+        }
+    }
+
+    private func validateSavedSessionIfNeeded() async -> SessionValidation {
+        guard appConfig.isAuthenticated() else { return .notConfigured }
+        guard !appConfig.offlineMode else { return .unavailable }
+
+        let client = ChaturbateClient(config: appConfig)
+        do {
+            let isValid = try await client.authenticatedSessionIsValid()
+            guard !isValid else { return .valid }
+            await FileLogger.shared.log(
+                "[manager] saved in-app session is invalid; clearing stale cookies",
+                level: "WARN"
+            )
+            if appConfig.authMode == .inAppWebView {
+                await signOutInAppSession()
+            }
+            return .invalid
+        } catch ChaturbateError.offlineMode, is CancellationError {
+            return .unavailable
+        } catch {
+            await FileLogger.shared.log(
+                "[manager] session validation unavailable; preserving saved session: \(error.localizedDescription)",
+                level: "WARN"
+            )
+            return .unavailable
+        }
+    }
+
     func setInAppSession(cookies: [String: String], userAgent: String, username: String?) {
         appConfig.authMode = .inAppWebView
         appConfig.inAppCookies = cookies
         appConfig.inAppUserAgent = userAgent
         appConfig.loggedInUsername = username ?? ""
         appConfig.hasCompletedOnboarding = true
+        networkNotice = nil
         saveAppConfig()
+        startAuthenticationValidation()
     }
 
     func completeOnboardingWithoutLogin() {
@@ -1808,11 +1948,19 @@ class ChannelManager: ObservableObject {
         saveAppConfig()
     }
 
-    func signOutInAppSession() {
+    func signOutInAppSession() async {
         appConfig.inAppCookies = [:]
         appConfig.inAppUserAgent = ""
         appConfig.loggedInUsername = ""
         appConfig.authMode = .inAppWebView
+        authenticationValidationTask?.cancel()
+        authenticationValidationTask = nil
+        networkNotice = "Signed out. Anonymous public streaming remains available."
+        await withCheckedContinuation { continuation in
+            clearChaturbateCookies {
+                continuation.resume()
+            }
+        }
         saveAppConfig()
     }
     
@@ -1878,6 +2026,7 @@ class ChannelManager: ObservableObject {
             lastOnlineAt: config.lastOnlineAt,
             recordingHistory: config.recordingHistory,
             isInvalid: config.isInvalid,
+            invalidReason: config.invalidReason,
             bioMetadata: config.bioMetadata,
             aliases: config.aliases
         )
@@ -2071,6 +2220,7 @@ class ChannelManager: ObservableObject {
             lastOnlineAt: newConfig.lastOnlineAt,
             recordingHistory: newConfig.recordingHistory,
             isInvalid: newConfig.isInvalid,
+            invalidReason: newConfig.invalidReason,
             aliases: newConfig.aliases + currentAliases + (shouldRename ? [username] : [])
         )
         
@@ -3390,6 +3540,7 @@ class ChannelManager: ObservableObject {
 
         let coordinatorStats = await requestCoordinator.getStats()
         let recordingStats = await recordingCoordinator.getStats()
+        let backoffState = await HTTPClient.currentBackoffState()
         let activeManualRecordings = sortedInfos.filter { $0.isActivelyRecording && $0.isManualRecording }.count
         let activeAutomaticRecordings = sortedInfos.filter { $0.isActivelyRecording && !$0.isManualRecording }.count
 
@@ -3403,6 +3554,12 @@ class ChannelManager: ObservableObject {
             checkingChannels: sortedInfos.filter { $0.isChecking }.count,
             degradedChannels: sortedInfos.filter { $0.consecutiveSegmentFailures > 0 }.count,
             cloudflareBlockedChannels: sortedInfos.filter { $0.cloudflareBlockCount > 0 }.count,
+            globalBackoffSecondsRemaining: max(
+                0,
+                Int(ceil(backoffState.blockedUntil.timeIntervalSinceNow))
+            ),
+            globalBackoffFailureRounds: backoffState.consecutiveFailureRounds,
+            globalRecoveryProbeInFlight: backoffState.recoveryProbeInFlight,
             activeRecordings: recordingStats.activeRecordings,
             queuedRecordings: recordingStats.queuedRecordings,
             maxConcurrentRecordings: recordingStats.maxConcurrent,
@@ -3742,15 +3899,34 @@ class ChannelManager: ObservableObject {
                 let channel = makeChannel(config: config)
                 channels[config.username] = channel
                 
-                if config.isAutoRecordEnabled {
+                if config.isAutoRecordEnabled && !config.isInvalid {
                     unpausedChannels.append(channel)
-                } else {
+                } else if !config.isInvalid {
                     pausedChannels.append(channel)
                 }
             }
 
             // Mark initial hydration complete once channels are loaded into memory.
             isHydratingChannels = false
+
+            if appConfig.offlineMode {
+                for channel in channels.values {
+                    await channel.enterOfflineMode()
+                }
+                return
+            }
+
+            let validation = appConfig.isAuthenticated()
+                ? await validateSavedSessionIfNeeded()
+                : SessionValidation.notConfigured
+            if validation == .invalid {
+                networkNotice = "Saved account session is expired. Continuing with anonymous public streams; sign in to restore account features."
+            }
+            if validation == .unavailable {
+                networkNotice = "Session validation is temporarily unavailable. Monitoring continues with the saved session."
+            } else if !appConfig.isAuthenticated() {
+                networkNotice = "Anonymous Online Mode is active; account-only features are unavailable."
+            }
 
             // Priority 1: On launch, detect paused-online channels first.
             // Use bounded concurrency and bypass normal rate limiting so the UI
@@ -3962,6 +4138,7 @@ class ChannelManager: ObservableObject {
     }
 
     private func startRedirectChecks() {
+        guard !appConfig.offlineMode else { return }
         redirectCheckTask?.cancel()
         redirectCheckTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 60_000_000_000)
@@ -3974,6 +4151,7 @@ class ChannelManager: ObservableObject {
     }
 
     private func startPausedStatusChecks() {
+        guard !appConfig.offlineMode else { return }
         pausedStatusCheckTask?.cancel()
         noteBackgroundWorkerHeartbeat(.pausedStatus)
         Task {
@@ -4003,6 +4181,7 @@ class ChannelManager: ObservableObject {
     }
 
     private func startOfflineThumbnailBackfill() {
+        guard !appConfig.offlineMode else { return }
         offlineThumbnailBackfillTask?.cancel()
         noteBackgroundWorkerHeartbeat(.thumbnailBackfill)
         Task {
@@ -4094,6 +4273,7 @@ class ChannelManager: ObservableObject {
     }
 
     private func startScheduledFollowedImport() {
+        guard !appConfig.offlineMode else { return }
         scheduledFollowedImportTask?.cancel()
         scheduledFollowedImportTask = Task { [weak self] in
             guard let self else { return }
@@ -4157,6 +4337,10 @@ class ChannelManager: ObservableObject {
         var warnings: [String] = []
 
         for worker in BackgroundWorker.allCases {
+            if appConfig.offlineMode,
+               worker == .pausedStatus || worker == .thumbnailBackfill {
+                continue
+            }
             guard let lastHeartbeat = backgroundWorkerLastHeartbeat[worker] else { continue }
             let lagSeconds = now.timeIntervalSince(lastHeartbeat)
             if lagSeconds > worker.staleThresholdSeconds {
@@ -4340,7 +4524,8 @@ class ChannelManager: ObservableObject {
 
         for (username, channel) in channels {
             let isAutoRecordEnabled = await channel.config.isAutoRecordEnabled
-            if !isAutoRecordEnabled {
+            let isInvalid = await channel.config.isInvalid
+            if !isAutoRecordEnabled && !isInvalid {
                 pausedChannels.append((username, channel))
             }
         }

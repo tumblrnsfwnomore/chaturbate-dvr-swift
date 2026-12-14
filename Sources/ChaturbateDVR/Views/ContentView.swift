@@ -349,6 +349,20 @@ struct ContentView: View {
             )
         } detail: {
             VStack(spacing: 0) {
+                if manager.appConfig.offlineMode {
+                    HStack(spacing: 8) {
+                        Image(systemName: "wifi.slash")
+                            .foregroundColor(.orange)
+                        Text(manager.networkNotice
+                             ?? "Offline Mode is enabled. All network activity is stopped; local recordings and tools remain available.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(0.08))
+                }
                 if !manager.appConfig.recordingEnabled {
                     HStack(spacing: 8) {
                         Image(systemName: "record.circle")
@@ -4199,6 +4213,9 @@ struct ChannelPreviewCard: View {
     private var isHidden: Bool { info.isHidden }
     private var isOffline: Bool { !info.isOnline && !info.isPrivate && !info.isAway && !info.isHidden }
     private var isInvalid: Bool { info.isInvalid }
+    private var invalidStatusLabel: String {
+        info.invalidReason == .banned ? "Banned" : "Not Found"
+    }
     private var isDegraded: Bool { info.consecutiveSegmentFailures > 0 }
     private var hasTimelineMismatchAlert: Bool { info.timelineMismatchCount > 0 }
     private var showNoPersonBadge: Bool { info.isOnline && info.isNoPersonDetected && !info.isInvalid }
@@ -4303,7 +4320,7 @@ struct ChannelPreviewCard: View {
                             .clipShape(Capsule())
                             .padding(8)
                     } else if isInvalid {
-                        Text("Invalid")
+                        Text(invalidStatusLabel)
                             .font(.caption2)
                             .fontWeight(.semibold)
                             .padding(.horizontal, 7)
@@ -4385,7 +4402,7 @@ struct ChannelPreviewCard: View {
                         HStack(spacing: 6) {
                             Text(
                                 info.isInvalid
-                                    ? "Invalid (404)"
+                                    ? invalidStatusLabel
                                     : (isPrivate
                                         ? "Private (Online)"
                                         : (isAway
@@ -4526,6 +4543,7 @@ struct ActivitySidebarView: View {
     @State private var slotColumnCount: Int = 1
     @State private var showingCombinedLog = true
     @State private var showingManualQueuePlanner = false
+    @State private var showingLoginSheet = false
 
     private static var buildLabel: String {
         AppBuildInfo.label
@@ -4545,6 +4563,34 @@ struct ActivitySidebarView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             Divider()
+            if manager.runtimeDiagnostics.globalBackoffSecondsRemaining > 0
+                || manager.runtimeDiagnostics.globalRecoveryProbeInFlight {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundColor(.orange)
+                        Text("Network Backoff")
+                            .font(.headline)
+                            .fontWeight(.semibold)
+                            .foregroundColor(.primary)
+                    }
+
+                    Text(globalBackoffStatus)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text("Global requests are paused after repeated CDN 403/429 responses; backoff round \(manager.runtimeDiagnostics.globalBackoffFailureRounds).")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.08))
+                .cornerRadius(10)
+                .padding(.horizontal, 10)
+                .padding(.top, 10)
+            }
             if !manager.backgroundWorkerWarnings.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
@@ -4602,7 +4648,7 @@ struct ActivitySidebarView: View {
                                         Text("Not Signed In")
                                             .font(.subheadline)
                                             .fontWeight(.semibold)
-                                        Text("Open Settings to sign in")
+                                        Text("Anonymous public streaming available")
                                             .font(.caption)
                                             .foregroundColor(.secondary)
                                     }
@@ -4621,11 +4667,58 @@ struct ActivitySidebarView: View {
                                 }
                             }
                             Spacer()
+                            if manager.appConfig.hasValidInAppSession() {
+                                Button("Re-Login") {
+                                    showingLoginSheet = true
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+
+                                Button("Sign Out", role: .destructive) {
+                                    Task {
+                                        await manager.signOutInAppSession()
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            } else {
+                                Button("Sign In") {
+                                    showingLoginSheet = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color(NSColor.controlBackgroundColor))
                         .cornerRadius(10)
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Network")
+                            .font(.headline)
+                            .fontWeight(.semibold)
+                            .foregroundColor(.primary)
+
+                        Toggle(isOn: offlineModeBinding) {
+                            Label(
+                                manager.appConfig.offlineMode
+                                    ? "Offline Mode"
+                                    : (manager.appConfig.isAuthenticated()
+                                       ? "Online Mode"
+                                       : "Anonymous Online Mode"),
+                                systemImage: manager.appConfig.offlineMode ? "wifi.slash" : "wifi"
+                            )
+                            .font(.title3)
+                            .foregroundStyle(manager.appConfig.offlineMode ? Color.orange : Color.green)
+                        }
+                        .toggleStyle(.switch)
+
+                        Text("Offline Mode stops all channel checks, recording network traffic, and followed imports. It does not delete channel settings and local recording management remains available.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
@@ -4888,6 +4981,9 @@ struct ActivitySidebarView: View {
             .background(Color(NSColor.controlBackgroundColor))
         }
         .navigationTitle("Activity")
+        .sheet(isPresented: $showingLoginSheet) {
+            ChaturbateLoginSheet(manager: manager, isPresented: $showingLoginSheet)
+        }
         .sheet(isPresented: $showingManualQueuePlanner) {
             ManualQueuePlannerSheet(manager: manager, channelInfos: channelInfos)
         }
@@ -4963,6 +5059,29 @@ struct ActivitySidebarView: View {
                 manager.saveAppConfig()
             }
         )
+    }
+
+    private var offlineModeBinding: Binding<Bool> {
+        Binding(
+            get: { manager.appConfig.offlineMode },
+            set: { newValue in
+                Task {
+                    await manager.setOfflineMode(newValue)
+                }
+            }
+        )
+    }
+
+    private var globalBackoffStatus: String {
+        if manager.runtimeDiagnostics.globalRecoveryProbeInFlight {
+            return "CDN blocked — testing one recovery request"
+        }
+        let remaining = manager.runtimeDiagnostics.globalBackoffSecondsRemaining
+        let minutes = remaining / 60
+        let seconds = remaining % 60
+        return minutes > 0
+            ? "CDN blocked — retrying in \(minutes)m \(seconds)s"
+            : "CDN blocked — retrying in \(seconds)s"
     }
 
     private var sleepModeLabel: String {
@@ -8651,7 +8770,9 @@ struct ChannelInfoView: View {
     }
 
     private var channelStatusLabel: String {
-        if info.isInvalid { return "Invalid" }
+        if info.isInvalid {
+            return info.invalidReason == .banned ? "Banned" : "Not Found"
+        }
         if info.isPrivate { return "Private (Online)" }
         if info.isAway { return "Away (Online)" }
         if info.isHidden { return "Hidden (Online)" }
@@ -9885,6 +10006,8 @@ struct EditChannelView: View {
                     createdAt: currentConfig.createdAt,
                     lastOnlineAt: currentConfig.lastOnlineAt,
                     recordingHistory: currentConfig.recordingHistory,
+                    isInvalid: currentConfig.isInvalid,
+                    invalidReason: currentConfig.invalidReason,
                     aliases: currentConfig.aliases
                 )
                 

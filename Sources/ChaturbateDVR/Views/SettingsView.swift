@@ -478,7 +478,9 @@ struct SettingsView: View {
                                             .buttonStyle(.bordered)
 
                                             Button("Sign Out", role: .destructive) {
-                                                manager.signOutInAppSession()
+                                                Task {
+                                                    await manager.signOutInAppSession()
+                                                }
                                             }
                                             .buttonStyle(.bordered)
                                         }

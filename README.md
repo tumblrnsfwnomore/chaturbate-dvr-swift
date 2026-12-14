@@ -69,9 +69,19 @@ Completed recordings can also be edited from their detail view. `Trim` keeps the
 
 Paused channels are checked in paced sweeps, including when recording is globally paused. A sweep schedules at most two checks per second and respects the shared request limit, so 600 channels take at least about five minutes to check; slow requests or other activity can extend this. The configured check interval sets the minimum time between sweep starts.
 
+Channels classified as **Banned** or **Not Found** are excluded from automatic startup, paused-status, and recording scans. A manual refresh can recheck one explicitly and clear the classification if the channel returns.
+
+**Offline Mode** is separate from the global recording toggle. Enable it from the Activity sidebar's Network section to stop all Chaturbate network traffic, cancel channel monitoring and active stream recordings, and display every channel as offline. Channel configuration, recording history, local playback, editing, repair, and maintenance remain available. Disabling Offline Mode resumes normal checks without changing each channel's auto-record setting.
+
+When no account is configured, network access defaults to anonymous public streaming. Signing in is optional and enables account-only features such as followed-channel import and account-gated status; normal public recording, previews, and manually added channels continue anonymously.
+
+Sustained CDN 429/403 failures use an app-wide exponential backoff. After six consecutive failed recovery rounds (roughly five minutes of evidence), the app automatically enters Offline Mode and requires an explicit user resume. Individual `viewer_restricted` token failures do not trigger this global shutdown.
+
 ## Configuration
 
 Single-pass recording is enabled by default and requires ffmpeg. Turn it off in Settings to use segment-based recording. Existing saved preferences are preserved; changes apply to new recordings.
+
+MMCDN media requests use the bundled `ChaturbateDVRMediaTLSHelper`, a localhost-only Go helper with a browser-like TLS/HTTP2 profile. This is a fallback layer for CDN edges that reject standard Foundation URLSession traffic with `403 w3: Forbidden`; if the helper is unavailable, the app falls back to URLSession. The helper accepts only `*.live.mmcdn.com` HTTPS URLs and does not receive Chaturbate account cookies. Building a packaged app now requires Go 1.26 or newer; `scripts/package-app.sh` builds and ad-hoc signs the helper into the `.app` bundle.
 
 A 10 GB minimum-free-space reserve is enabled by default. Before opening a recording, rolling to another file, or continuing active writes, ChaturbateDVR checks the output volume and stops rather than consuming that reserve. Configure the reserve in **Settings → Output**. It never deletes recordings automatically.
 

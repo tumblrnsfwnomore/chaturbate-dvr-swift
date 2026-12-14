@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import WebKit
 import XCTest
 @testable import ChaturbateDVR
 
@@ -11,6 +12,7 @@ private final class RoomStatusServer: @unchecked Sendable {
     private var httpStatus = 200
     private var banned = false
     private var bannedOnlyForXHR = false
+    private var requestCookieHeaders: [String] = []
 
     init() throws {
         let parameters = NWParameters.tcp
@@ -47,6 +49,12 @@ private final class RoomStatusServer: @unchecked Sendable {
                     let bannedOnlyForXHR = self.bannedOnlyForXHR
                     self.lock.unlock()
                     let request = requestData.map { String(decoding: $0, as: UTF8.self) } ?? ""
+                    let cookieHeader = request
+                        .components(separatedBy: "\r\n")
+                        .first(where: { $0.localizedCaseInsensitiveContains("Cookie:") }) ?? ""
+                    self.lock.lock()
+                    self.requestCookieHeaders.append(cookieHeader)
+                    self.lock.unlock()
                     let isXHR = request.localizedCaseInsensitiveContains("X-Requested-With: XMLHttpRequest")
                     let dossier: String
                     if online {
@@ -102,6 +110,12 @@ private final class RoomStatusServer: @unchecked Sendable {
         lock.unlock()
     }
 
+    func cookieHeaders() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requestCookieHeaders
+    }
+
     func setBanned(_ value: Bool = true) {
         lock.lock()
         banned = value
@@ -120,6 +134,30 @@ private final class RoomStatusServer: @unchecked Sendable {
 }
 
 final class RecordingOfflineTests: XCTestCase {
+    func testDuplicateChaturbateCookiesDoNotCrashAndPreferCanonicalDomain() {
+        let hostOnly = HTTPCookie(properties: [
+            .domain: "chaturbate.com",
+            .path: "/",
+            .name: "sessionid",
+            .value: "host-only",
+        ])!
+        let canonical = HTTPCookie(properties: [
+            .domain: ".chaturbate.com",
+            .path: "/",
+            .name: "sessionid",
+            .value: "canonical",
+        ])!
+        let unrelated = HTTPCookie(properties: [
+            .domain: ".notchaturbate.com",
+            .path: "/",
+            .name: "sessionid",
+            .value: "unrelated",
+        ])!
+
+        let merged = mergeChaturbateCookies([hostOnly, canonical, unrelated])
+        XCTAssertEqual(merged["sessionid"], "canonical")
+    }
+
     func testAllNonPublicRoomStatusesAreClassified() async throws {
         let privateStatuses = ["private", "private_watching", "private_spying", "private_requesting"]
         for status in privateStatuses {
@@ -193,6 +231,32 @@ final class RecordingOfflineTests: XCTestCase {
         XCTAssertFalse(info.isInvalid)
         XCTAssertNil(info.liveStreamURL)
         await channel.shutdownForTermination()
+    }
+
+    func testPublicStreamProbeUsesAnonymousSessionEvenWhenConfiguredLoggedIn() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setOnline()
+
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:\(port)/"
+        config.inAppCookies = ["sessionid": "saved-session", "csrftoken": "saved-csrf"]
+
+        let sharedCookie = HTTPCookie(properties: [
+            .domain: "127.0.0.1",
+            .path: "/",
+            .name: "sessionid",
+            .value: "shared-jar-session",
+        ])!
+        HTTPCookieStorage.shared.setCookie(sharedCookie)
+        defer { HTTPCookieStorage.shared.deleteCookie(sharedCookie) }
+
+        let client = ChaturbateClient(config: config)
+
+        let stream = try await client.getStream(username: "public-room")
+        XCTAssertFalse(stream.hlsSource.isEmpty)
+        XCTAssertTrue(server.cookieHeaders().allSatisfy { $0.isEmpty })
     }
 
     func testAwayRoomIsKeptDistinctFromOffline() async throws {
@@ -310,6 +374,8 @@ final class RecordingOfflineTests: XCTestCase {
         await channel.refreshChannelStatus()
         let markedInvalid = await waitForChannel(channel) { $0.isInvalid }
         XCTAssertTrue(markedInvalid)
+        let info = await channel.getInfo()
+        XCTAssertEqual(info.invalidReason, .banned)
         await channel.shutdownForTermination()
     }
 
@@ -349,6 +415,44 @@ final class RecordingOfflineTests: XCTestCase {
         XCTAssertTrue(HTTPClient.isMediaURL(URL(string: "https://edge.example/live/playlist.m3u8")))
         XCTAssertTrue(HTTPClient.isMediaURL(URL(string: "https://edge.example/hls/segment.ts")))
         XCTAssertFalse(HTTPClient.isMediaURL(URL(string: "https://chaturbate.example/roomname")))
+        XCTAssertTrue(HTTPClient.isViewerRestricted("w3: viewer_restricted\n"))
+        XCTAssertFalse(HTTPClient.isViewerRestricted("w3: Forbidden"))
+        XCTAssertTrue(HTTPClient.shouldAttachSessionCookies(
+            to: URL(string: "https://chaturbate.com/room/")!,
+            appDomain: "https://chaturbate.com/"
+        ))
+        XCTAssertTrue(HTTPClient.shouldAttachSessionCookies(
+            to: URL(string: "https://api.chaturbate.com/room-list/")!,
+            appDomain: "https://chaturbate.com/"
+        ))
+        XCTAssertFalse(HTTPClient.shouldAttachSessionCookies(
+            to: URL(string: "https://edge1-lax.live.mmcdn.com/playlist.m3u8")!,
+            appDomain: "https://chaturbate.com/"
+        ))
+        XCTAssertTrue(HTTPClient.isMMCDNURL(
+            URL(string: "https://edge1-lax.live.mmcdn.com/playlist.m3u8")!
+        ))
+        XCTAssertTrue(HTTPClient.isMMCDNURL(
+            URL(string: "https://live.mmcdn.com/segment.m4s")!
+        ))
+        XCTAssertFalse(HTTPClient.isMMCDNURL(
+            URL(string: "https://live.mmcdn.com.evil.example/playlist.m3u8")!
+        ))
+        XCTAssertFalse(HTTPClient.isMMCDNURL(
+            URL(string: "http://edge.live.mmcdn.com/playlist.m3u8")!
+        ))
+        XCTAssertTrue(HTTPClient.isAuthenticationRedirect(
+            URL(string: "https://chaturbate.com/auth/login/?next=/followed-cams/")!
+        ))
+        XCTAssertFalse(HTTPClient.isAuthenticationRedirect(
+            URL(string: "https://chaturbate.com/followed-cams/")!
+        ))
+        XCTAssertTrue(HTTPClient.isPasswordRoomLoginRedirect(
+            URL(string: "https://chaturbate.com/auth/login/?next=/roomlogin/password-room/")!
+        ))
+        XCTAssertFalse(HTTPClient.isPasswordRoomLoginRedirect(
+            URL(string: "https://chaturbate.com/auth/login/?next=/followed-cams/")!
+        ))
     }
 
     func testOfflineConfirmationResetsAfterOnlineRecovery() {
@@ -441,6 +545,100 @@ final class RecordingOfflineTests: XCTestCase {
         let recovered = await channel.getInfo()
         XCTAssertTrue(recovered.isOnline)
         await channel.shutdownForTermination()
+    }
+
+    func testManualRecordingResumesAfterOfflineModeConfigIsPropagated() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setOnline()
+
+        var appConfig = AppConfig()
+        appConfig.domain = "http://127.0.0.1:\(port)/"
+        appConfig.offlineMode = true
+        let channel = Channel(
+            config: ChannelConfig(isAutoRecordEnabled: false, username: "testuser"),
+            appConfig: appConfig,
+            requestCoordinator: RequestCoordinator(maxConcurrent: 2),
+            recordingRequestCoordinator: RequestCoordinator(maxConcurrent: 2),
+            recordingCoordinator: RecordingCoordinator(maxConcurrent: 1),
+            manualRecordingSlotManager: ManualRecordingSlotManager(),
+            recordingLedger: RecordingLedger(
+                appFolder: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+        )
+
+        await channel.requestManualRecording()
+        let blocked = await waitForChannel(channel) { info in
+            info.logs.contains { $0.contains("Manual recording unavailable in Offline Mode") }
+        }
+        XCTAssertTrue(blocked)
+
+        appConfig.offlineMode = false
+        await channel.updateAppConfig(appConfig)
+        await channel.requestManualRecording()
+        let requested = await waitForChannel(channel) { info in
+            info.logs.contains { $0.contains("Manual recording requested") }
+        }
+        XCTAssertTrue(requested)
+        await channel.shutdownForTermination()
+    }
+
+    func testInvalidChannelIsSkippedByAutomaticRecordingAndManualRequest() async {
+        var config = AppConfig()
+        config.offlineMode = false
+        let channel = Channel(
+            config: ChannelConfig(
+                isAutoRecordEnabled: true,
+                username: "banned-room",
+                isInvalid: true
+            ),
+            appConfig: config,
+            requestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingRequestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingCoordinator: RecordingCoordinator(maxConcurrent: 1),
+            manualRecordingSlotManager: ManualRecordingSlotManager(),
+            recordingLedger: RecordingLedger(
+                appFolder: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            )
+        )
+
+        await channel.resume()
+        await channel.requestManualRecording()
+        let info = await channel.getInfo()
+        XCTAssertTrue(info.logs.contains {
+            $0.contains("Auto-record start skipped for invalid/banned channel")
+        })
+        XCTAssertTrue(info.logs.contains {
+            $0.contains("Manual recording unavailable for invalid/banned channel")
+        })
+        XCTAssertTrue(info.isInvalid)
+        await channel.shutdownForTermination()
+    }
+
+    func testBannedAndNotFoundReasonsRoundTripSeparately() throws {
+        let banned = ChannelConfig(
+            isAutoRecordEnabled: true,
+            username: "banned-room",
+            isInvalid: true,
+            invalidReason: .banned
+        )
+        let notFound = ChannelConfig(
+            isAutoRecordEnabled: true,
+            username: "missing-room",
+            isInvalid: true
+        )
+
+        let decodedBanned = try JSONDecoder().decode(
+            ChannelConfig.self,
+            from: JSONEncoder().encode(banned)
+        )
+        let decodedNotFound = try JSONDecoder().decode(
+            ChannelConfig.self,
+            from: JSONEncoder().encode(notFound)
+        )
+        XCTAssertEqual(decodedBanned.invalidReason, .banned)
+        XCTAssertEqual(decodedNotFound.invalidReason, .notFound)
     }
 
     private func assertRoomStatus(_ status: String, classifiedAs expected: ChaturbateError) async throws {
