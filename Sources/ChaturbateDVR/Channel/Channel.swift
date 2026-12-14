@@ -6227,12 +6227,14 @@ actor Channel {
         liveStreamURL = nil
     }
 
-    private func markChannelInvalid() {
+    private func markChannelInvalid(reason: ChannelInvalidReason) {
         isPrivate = false
         isAway = false
         isHidden = false
         isInvalid = true
+        invalidReason = reason
         config.isInvalid = true
+        config.invalidReason = reason
         liveStreamURL = nil
     }
 
@@ -6241,7 +6243,9 @@ actor Channel {
             addLog("Channel recovered from invalid state")
         }
         isInvalid = false
+        invalidReason = nil
         config.isInvalid = false
+        config.invalidReason = nil
     }
 
     private func recordingsDirectoryPath() -> String {
@@ -6586,9 +6590,11 @@ actor Channel {
         let started = ProcessInfo.processInfo.systemUptime
         let cpuStart = OCRDiagnostics.cpuSnapshot()
         let username = config.username
+        let circuitFailures = max(1, min(20, appConfig.breakScreenOCRCircuitFailures))
+        let circuitCooldownSeconds = max(1, min(180, appConfig.breakScreenOCRCircuitCooldownMinutes)) * 60
         persistOCRDiagnostic("preflight-ocr queued request=\(requestID.uuidString)")
         do {
-            let work = try await withTimeoutInterval(timeout) {
+            let result = try await withAsyncDeadline(seconds: timeout, cancelOperation: {}) {
                 guard let work = await OCRDiagnostics.enqueue(
                     key: self.ocrWorkID,
                     requestID: requestID,
@@ -6601,14 +6607,18 @@ actor Channel {
                 ) else {
                     throw CancellationError()
                 }
-                return work
+                let contentionMilliseconds = OCRDiagnostics.milliseconds(
+                    ProcessInfo.processInfo.systemUptime - started
+                )
+                await self.persistOCRDiagnostic(
+                    "preflight-ocr started request=\(requestID.uuidString) timeout_ms=\(Int(timeout * 1_000)) "
+                        + "contention_ms=\(contentionMilliseconds) "
+                        + "circuit_failures=\(circuitFailures) "
+                        + "circuit_cooldown_s=\(circuitCooldownSeconds) "
+                        + "build=\(AppBuildInfo.diagnosticLabel)"
+                )
+                return await work.value
             }
-            let elapsedMilliseconds = OCRDiagnostics.milliseconds(
-                ProcessInfo.processInfo.systemUptime - started
-            )
-            let remainingTimeout = max(0.1, timeout - Double(elapsedMilliseconds) / 1_000)
-            persistOCRDiagnostic("preflight-ocr started request=\(requestID.uuidString) timeout_ms=\(Int(timeout * 1_000)) contention_ms=\(elapsedMilliseconds) circuit_failures=\(max(1, min(20, appConfig.breakScreenOCRCircuitFailures))) circuit_cooldown_s=\(max(1, min(180, appConfig.breakScreenOCRCircuitCooldownMinutes)) * 60) build=\(AppBuildInfo.diagnosticLabel)")
-            let result = try await withTimeoutInterval(remainingTimeout) { await work.value }
             persistOCRDiagnostic(
                 "preflight-ocr completed request=\(requestID.uuidString) matched=\(result.matched) observations=\(result.observationCount) "
                     + "max_confidence=\(String(format: "%.3f", result.maximumConfidence)) "
@@ -6678,7 +6688,7 @@ actor Channel {
         generator.maximumSize = CGSize(width: 960, height: 540)
         generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
         generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
-        let image = try await withTimeoutInterval(4) {
+        let image = try await withAsyncDeadline(seconds: 4, cancelOperation: {}) {
             try await generator.image(at: .zero).image
         }
         return await inspect(image)
@@ -6894,7 +6904,9 @@ actor Channel {
         }
         let startedAt = Date()
         do {
-            return try await withTimeoutInterval(8.0) { await work.value }
+            return try await withAsyncDeadline(seconds: 8.0, cancelOperation: {}) {
+                await work.value
+            }
         } catch {
             visionBackoffUntil = Date().addingTimeInterval(30)
             let elapsed = Int(Date().timeIntervalSince(startedAt))
@@ -6930,17 +6942,18 @@ actor Channel {
         let circuitFailures = max(1, min(20, appConfig.breakScreenOCRCircuitFailures))
         let circuitCooldownSeconds = max(1, min(180, appConfig.breakScreenOCRCircuitCooldownMinutes)) * 60
         let generation = breakScreenOCRGeneration
+        let ocrWorkID = ocrWorkID
         persistOCRDiagnostic(
             "queued request=\(requestID.uuidString) source=live urgent=\(urgently) "
                 + "effective_interval_s=\(Int(effectiveInterval.rounded()))"
         )
         breakScreenOCRTask?.cancel()
-        breakScreenOCRTask = Task { [weak self] in
+        breakScreenOCRTask = Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             do {
-                let work = try await self.withTimeoutInterval(timeout) {
+                let result = try await withAsyncDeadline(seconds: timeout, cancelOperation: {}) {
                     guard let work = await OCRDiagnostics.enqueue(
-                        key: self.ocrWorkID,
+                        key: ocrWorkID,
                         requestID: requestID,
                         channel: username,
                         source: "live",
@@ -6951,24 +6964,19 @@ actor Channel {
                     ) else {
                         throw CancellationError()
                     }
-                    return work
+                    let contentionMilliseconds = OCRDiagnostics.milliseconds(
+                        ProcessInfo.processInfo.systemUptime - startedUptime
+                    )
+                    await self.persistOCRDiagnostic(
+                        "started request=\(requestID.uuidString) source=live timeout_ms=\(Int(timeout * 1_000)) "
+                            + "interval_s=\(intervalSeconds) "
+                            + "required_matches=\(requiredMatches) "
+                            + "circuit_failures=\(circuitFailures) "
+                            + "circuit_cooldown_s=\(circuitCooldownSeconds) "
+                            + "contention_ms=\(contentionMilliseconds) build=\(AppBuildInfo.diagnosticLabel)"
+                    )
+                    return await work.value
                 }
-                let contentionMilliseconds = OCRDiagnostics.milliseconds(
-                    ProcessInfo.processInfo.systemUptime - startedUptime
-                )
-                await self.persistOCRDiagnostic(
-                    "started request=\(requestID.uuidString) source=live timeout_ms=\(Int(timeout * 1_000)) "
-                        + "interval_s=\(intervalSeconds) "
-                        + "required_matches=\(requiredMatches) "
-                        + "circuit_failures=\(circuitFailures) "
-                        + "circuit_cooldown_s=\(circuitCooldownSeconds) "
-                        + "contention_ms=\(contentionMilliseconds) build=\(AppBuildInfo.diagnosticLabel)"
-                )
-                let remainingTimeout = max(
-                    0.1,
-                    timeout - Double(contentionMilliseconds) / 1_000
-                )
-                let result = try await self.withTimeoutInterval(remainingTimeout) { await work.value }
                 let elapsedMilliseconds = OCRDiagnostics.milliseconds(ProcessInfo.processInfo.systemUptime - startedUptime)
                 await self.applyBreakScreenOCRResult(
                     result,
@@ -7468,7 +7476,7 @@ actor Channel {
 
         let duration: CMTime
         do {
-            duration = try await withTimeoutInterval(4.0) {
+            duration = try await withAsyncDeadline(seconds: 4.0, cancelOperation: {}) {
                 try await asset.load(.duration)
             }
         } catch {
@@ -7538,7 +7546,7 @@ actor Channel {
             
             let duration: CMTime
             do {
-                duration = try await withTimeoutInterval(10.0) {
+                duration = try await withAsyncDeadline(seconds: 10.0, cancelOperation: {}) {
                     try await durationTask.value
                 }
             } catch {
@@ -7590,29 +7598,6 @@ actor Channel {
             return ThumbnailGenerationResult(success: false, breakDetected: false)
         }
     }
-    
-    // Races the operation against a timer without waiting for a non-cancellable
-    // operation (e.g. a detached Vision request) to finish after the timeout.
-    private func withTimeoutInterval<T>(_ seconds: TimeInterval, _ operation: @escaping () async throws -> T) async throws -> T {
-        let state = TimeoutRaceState()
-        return try await withCheckedThrowingContinuation { continuation in
-            let work = Task {
-                do {
-                    let value = try await operation()
-                    if state.claim() { continuation.resume(returning: value) }
-                } catch {
-                    if state.claim() { continuation.resume(throwing: error) }
-                }
-            }
-            Task {
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                if state.claim() {
-                    work.cancel()
-                    continuation.resume(throwing: TimeoutError())
-                }
-            }
-        }
-    }
 }
 
 struct BreakScreenOCRMatchTracker {
@@ -7637,17 +7622,3 @@ struct BreakScreenOCRMatchTracker {
         previousSignature = nil
     }
 }
-
-private final class TimeoutRaceState: @unchecked Sendable {
-    private let lock = NSLock()
-    private var done = false
-    func claim() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if done { return false }
-        done = true
-        return true
-    }
-}
-
-private struct TimeoutError: Error {}
