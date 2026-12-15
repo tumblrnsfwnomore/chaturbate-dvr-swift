@@ -289,6 +289,12 @@ actor HTTPClient {
             throw ChaturbateError.authenticationRequired
         }
 
+        if httpResponse.statusCode == 404,
+           Self.isMediaURL(httpResponse.url),
+           Self.isStreamMissed(bodyString) {
+            throw ChaturbateError.sessionMissed
+        }
+
         if httpResponse.statusCode == 403 {
             if Self.isMediaURL(httpResponse.url) {
                 if Self.isViewerRestricted(bodyString) {
@@ -528,6 +534,10 @@ actor HTTPClient {
 
     nonisolated static func isSessionMissed(_ body: String) -> Bool {
         body.trimmingCharacters(in: .whitespacesAndNewlines) == "w3: session_missed"
+    }
+
+    nonisolated static func isStreamMissed(_ body: String) -> Bool {
+        body.trimmingCharacters(in: .whitespacesAndNewlines) == "w3: stream_missed"
     }
 
     nonisolated static func isMMCDNURL(_ url: URL) -> Bool {

@@ -228,6 +228,11 @@ final class RecordingOfflineTests: XCTestCase {
         } catch {
             XCTFail("Expected media network error, got \(error)")
         }
+
+        func testMediaStreamMissedIsRecognizedAsEndedSession() {
+            XCTAssertTrue(HTTPClient.isStreamMissed("w3: stream_missed\n"))
+            XCTAssertFalse(HTTPClient.isStreamMissed("w3: cache_expired"))
+        }
     }
 
     func testPrivateRoomIsKeptDistinctFromOffline() async throws {

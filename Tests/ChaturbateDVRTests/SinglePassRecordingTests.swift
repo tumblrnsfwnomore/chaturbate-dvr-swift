@@ -48,6 +48,8 @@ private final class RelayFixtureServer: @unchecked Sendable {
                     let response: String
                     if request.contains("GET /missed.m3u8") {
                         response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 18\r\nConnection: close\r\n\r\nw3: session_missed"
+                    } else if request.contains("GET /stream-missed.m3u8") {
+                        response = "HTTP/1.1 404 Not Found\r\nContent-Length: 17\r\nConnection: close\r\n\r\nw3: stream_missed"
                     } else if request.contains("GET /restricted.m3u8") {
                         response = "HTTP/1.1 403 Forbidden\r\nContent-Length: 21\r\nConnection: close\r\n\r\nw3: viewer_restricted"
                     } else if request.contains("GET /expired.m3u8") {
@@ -307,7 +309,7 @@ final class SinglePassRecordingTests: XCTestCase {
     }
 
     func testRecordingRelayStopsForwardingAfterTerminalPlaylistFailure() async throws {
-        for path in ["missed.m3u8", "restricted.m3u8", "expired.m3u8"] {
+        for path in ["missed.m3u8", "stream-missed.m3u8", "restricted.m3u8", "expired.m3u8"] {
             let server = try RelayFixtureServer()
             let port = try await server.start()
             defer { server.stop() }
@@ -326,6 +328,7 @@ final class SinglePassRecordingTests: XCTestCase {
             XCTAssertEqual(server.requestCount, 1, path)
             switch (path, relay.recordingFailure) {
             case ("missed.m3u8", .sessionMissed),
+                 ("stream-missed.m3u8", .sessionMissed),
                  ("restricted.m3u8", .streamAccessExpired),
                  ("expired.m3u8", .networkError):
                 break
