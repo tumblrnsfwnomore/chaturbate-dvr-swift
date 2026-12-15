@@ -68,6 +68,7 @@ struct RecordingLedgerEntry: Sendable {
     let modifiedAt: Date
     let fileExists: Bool
     let status: String
+    let isFavorite: Bool
 
     var isActive: Bool {
         status == "active"
@@ -124,6 +125,7 @@ struct RecordingLedgerDetail: Sendable {
     let isRemuxed: Bool
     let isBackfilled: Bool
     let events: [RecordingEventEntry]
+    let isFavorite: Bool
 
     var isActive: Bool {
         status == "active"
@@ -997,7 +999,8 @@ actor RecordingLedger {
             r.ended_at,
             COALESCE(r.file_last_modified_at, r.ended_at, r.updated_at, r.created_at, 0),
             COALESCE(r.file_exists, 0),
-            r.status
+            r.status,
+            COALESCE(r.is_favorite, 0)
         FROM recordings r
         JOIN channels c ON c.id = r.channel_id
         """
@@ -1032,6 +1035,7 @@ actor RecordingLedger {
             let modifiedUnix = sqlite3_column_int64(statement, 10)
             let fileExists = sqlite3_column_int(statement, 11) != 0
             let status = columnText(statement: statement, index: 12) ?? "unknown"
+            let isFavorite = sqlite3_column_int(statement, 13) != 0
 
             let ext = container.isEmpty ? URL(fileURLWithPath: path).pathExtension.lowercased() : container.lowercased()
             let modifiedAt = Date(timeIntervalSince1970: TimeInterval(modifiedUnix))
@@ -1050,7 +1054,8 @@ actor RecordingLedger {
                     endedAt: endedAt,
                     modifiedAt: modifiedAt,
                     fileExists: fileExists,
-                    status: status
+                    status: status,
+                    isFavorite: isFavorite
                 )
             )
         }
@@ -1084,6 +1089,21 @@ actor RecordingLedger {
             }
         }
         return timestamps
+    }
+
+    func setRecordingFavorite(filePath: String, isFavorite: Bool) async -> Bool {
+        guard let database = openIfNeeded(databaseURL: databaseURL) else { return false }
+        let sql = """
+        UPDATE recordings
+        SET is_favorite = ?, updated_at = ?
+        WHERE file_path = ?
+        """
+        guard let statement = prepare(database: database, sql: sql) else { return false }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int(statement, 1, isFavorite ? 1 : 0)
+        sqlite3_bind_int64(statement, 2, nowUnix())
+        bindText(statement: statement, index: 3, value: normalizePath(filePath))
+        return sqlite3_step(statement) == SQLITE_DONE && sqlite3_changes(database) > 0
     }
 
     func fetchSplitGroupMembership() async -> [SplitGroupMembershipRow] {
@@ -1151,7 +1171,8 @@ actor RecordingLedger {
             r.ended_at,
             COALESCE(r.file_last_modified_at, r.ended_at, r.updated_at, r.created_at, 0),
             COALESCE(r.file_exists, 0),
-            r.status
+            r.status,
+            COALESCE(r.is_favorite, 0)
         FROM recordings r
         JOIN channels c ON c.id = r.channel_id
         WHERE c.username = ?
@@ -1187,6 +1208,7 @@ actor RecordingLedger {
             let modifiedUnix = sqlite3_column_int64(statement, 10)
             let fileExists = sqlite3_column_int(statement, 11) != 0
             let status = columnText(statement: statement, index: 12) ?? "unknown"
+            let isFavorite = sqlite3_column_int(statement, 13) != 0
 
             let ext = container.isEmpty ? URL(fileURLWithPath: path).pathExtension.lowercased() : container.lowercased()
             let modifiedAt = Date(timeIntervalSince1970: TimeInterval(modifiedUnix))
@@ -1205,7 +1227,8 @@ actor RecordingLedger {
                     endedAt: endedAt,
                     modifiedAt: modifiedAt,
                     fileExists: fileExists,
-                    status: status
+                    status: status,
+                    isFavorite: isFavorite
                 )
             )
         }
@@ -1247,7 +1270,8 @@ actor RecordingLedger {
             r.file_last_seen_at,
             r.file_last_modified_at,
             COALESCE(r.is_remuxed, 0),
-            COALESCE(r.is_backfilled, 0)
+            COALESCE(r.is_backfilled, 0),
+            COALESCE(r.is_favorite, 0)
         FROM recordings r
         JOIN channels c ON c.id = r.channel_id
         WHERE r.file_path = ?
@@ -1307,7 +1331,8 @@ actor RecordingLedger {
             fileLastModifiedAt: optionalDate(statement: statement, index: 24),
             isRemuxed: sqlite3_column_int(statement, 25) != 0,
             isBackfilled: sqlite3_column_int(statement, 26) != 0,
-            events: fetchRecordingEvents(recordingID: recordingID, database: database)
+            events: fetchRecordingEvents(recordingID: recordingID, database: database),
+            isFavorite: sqlite3_column_int(statement, 27) != 0
         )
     }
 
@@ -2006,6 +2031,7 @@ actor RecordingLedger {
             file_last_modified_at INTEGER,
             file_exists INTEGER NOT NULL DEFAULT 1,
             is_backfilled INTEGER NOT NULL DEFAULT 0,
+            is_favorite INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
             FOREIGN KEY(channel_id) REFERENCES channels(id)
@@ -2049,6 +2075,9 @@ actor RecordingLedger {
         }
         if !columnExists(table: "recordings", column: "split_group_id", database: database) {
             _ = sqlite3_exec(database, "ALTER TABLE recordings ADD COLUMN split_group_id INTEGER;", nil, nil, nil)
+        }
+        if !columnExists(table: "recordings", column: "is_favorite", database: database) {
+            _ = sqlite3_exec(database, "ALTER TABLE recordings ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0;", nil, nil, nil)
         }
     }
 

@@ -2134,6 +2134,7 @@ actor Channel {
         config.bioMetadata = newConfig.bioMetadata
         config.aliases = newConfig.aliases
         config.breakScreenTemplate = newConfig.breakScreenTemplate
+        config.isFavorite = newConfig.isFavorite
         
         // Metadata refreshes call this with unchanged values; only log real changes while recording.
         let changed = previous.outputDirectory != config.outputDirectory
@@ -2147,6 +2148,7 @@ actor Channel {
             || previous.bioMetadata != config.bioMetadata
             || previous.aliases != config.aliases
             || previous.breakScreenTemplate != config.breakScreenTemplate
+            || previous.isFavorite != config.isFavorite
         if wasRecording && changed {
             addLog("Settings updated - changes will apply to next recording session")
         }
@@ -2232,6 +2234,7 @@ actor Channel {
             isAway: isAway,
             isHidden: isHidden,
             isAutoRecordEnabled: config.isAutoRecordEnabled,
+            isFavorite: config.isFavorite,
             isRecordingSessionBlocked: shouldBlockRecordingThisSession,
             isPausedBySessionLimit: isPausedBySessionLimit,
             isActivelyRecording: currentFile != nil || activeRecordingID != nil,

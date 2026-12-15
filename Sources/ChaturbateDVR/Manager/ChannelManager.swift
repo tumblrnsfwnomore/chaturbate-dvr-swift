@@ -646,6 +646,7 @@ class ChannelManager: ObservableObject {
     
     private let configURL: URL
     private let appConfigURL: URL
+    private let applicationFolder: URL
     private let appConfigSaveQueue = DispatchQueue(label: "ChaturbateDVR.appConfigSave", qos: .utility)
     private let repairIndexURL: URL
     private let auditCacheURL: URL
@@ -657,6 +658,7 @@ class ChannelManager: ObservableObject {
     private var offlineThumbnailBackfillTask: Task<Void, Never>?
     private var recordingLedgerMaintenanceTask: Task<Void, Never>?
     private var scheduledFollowedImportTask: Task<Void, Never>?
+    private var retentionSweepTask: Task<Void, Never>?
     private var authenticationValidationTask: Task<Void, Never>?
     private var mp4RepairTask: Task<Void, Never>?
     private var recordingRepairRunTask: Task<Void, Never>?
@@ -707,6 +709,7 @@ class ChannelManager: ObservableObject {
     private init(isolatedAppFolder: URL?) {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let appFolder = isolatedAppFolder ?? appSupport.appendingPathComponent("ChaturbateDVR")
+        applicationFolder = appFolder
         try? FileManager.default.createDirectory(at: appFolder, withIntermediateDirectories: true)
         configURL = appFolder.appendingPathComponent("channels.json")
         appConfigURL = appFolder.appendingPathComponent("appconfig.json")
@@ -817,6 +820,7 @@ class ChannelManager: ObservableObject {
 
         startRecordingLedgerMaintenance()
         startBackgroundWorkerWatchdog()
+        startRetentionSweep(performImmediately: false)
         startSleepModeMonitor()
         startAuthenticationValidation()
         ensureRecordingRepairMaintenanceRunning()
@@ -839,6 +843,7 @@ class ChannelManager: ObservableObject {
         redirectCheckTask?.cancel()
         recordingLedgerMaintenanceTask?.cancel()
         scheduledFollowedImportTask?.cancel()
+        retentionSweepTask?.cancel()
         authenticationValidationTask?.cancel()
         mp4RepairTask?.cancel()
         recordingRepairRunTask?.cancel()
@@ -876,6 +881,8 @@ class ChannelManager: ObservableObject {
         recordingLedgerMaintenanceTask = nil
         scheduledFollowedImportTask?.cancel()
         scheduledFollowedImportTask = nil
+        retentionSweepTask?.cancel()
+        retentionSweepTask = nil
         authenticationValidationTask?.cancel()
         authenticationValidationTask = nil
         sleepTimerTask?.cancel()
@@ -2083,7 +2090,8 @@ class ChannelManager: ObservableObject {
             invalidReason: config.invalidReason,
             bioMetadata: config.bioMetadata,
             aliases: config.aliases,
-            breakScreenTemplate: config.breakScreenTemplate
+            breakScreenTemplate: config.breakScreenTemplate,
+            isFavorite: config.isFavorite
         )
 
         // Validate channel existence (404 means it was deleted/never existed).
@@ -2151,6 +2159,28 @@ class ChannelManager: ObservableObject {
         await channel.toggleAutoRecord()
         await saveConfig()
         await FileLogger.shared.log("[manager] auto-record toggled", channel: username)
+    }
+
+    func toggleChannelFavorite(username: String) async {
+        guard let channel = channels[username] else { return }
+        var config = await channel.config
+        config.isFavorite.toggle()
+        await channel.updateConfig(config)
+        await saveConfig()
+        await FileLogger.shared.log(
+            "[manager] channel retention favorite \(config.isFavorite ? "enabled" : "disabled")",
+            channel: username
+        )
+    }
+
+    func retentionProtectedChannelNames() async -> [String] {
+        var names: [String] = []
+        for (username, channel) in channels {
+            if await channel.config.isFavorite {
+                names.append(username)
+            }
+        }
+        return names
     }
     
     func refreshChannelStatus(username: String) async {
@@ -2278,7 +2308,8 @@ class ChannelManager: ObservableObject {
             invalidReason: newConfig.invalidReason,
             bioMetadata: newConfig.bioMetadata,
             aliases: newConfig.aliases + currentAliases + (shouldRename ? [username] : []),
-            breakScreenTemplate: newConfig.breakScreenTemplate
+            breakScreenTemplate: newConfig.breakScreenTemplate,
+            isFavorite: newConfig.isFavorite
         )
         
         await channel.updateConfig(updatedConfig)
@@ -3411,6 +3442,114 @@ class ChannelManager: ObservableObject {
         updateRecordingRepairSummary()
         saveRepairIndex()
         saveAuditCache()
+    }
+
+    func setRecordingFavorite(path: String, isFavorite: Bool) async -> Bool {
+        let normalizedPath = Self.canonicalRecordingPath(path)
+        let updated = await recordingLedger.setRecordingFavorite(
+            filePath: normalizedPath,
+            isFavorite: isFavorite
+        )
+        if updated {
+            await FileLogger.shared.log(
+                "[manager] recording retention favorite \(isFavorite ? "enabled" : "disabled")",
+                channel: URL(fileURLWithPath: normalizedPath).deletingLastPathComponent().lastPathComponent
+            )
+        }
+        return updated
+    }
+
+    func retentionOptionsFromSettings() async -> RetentionAnalysisOptions {
+        return RetentionAnalysisOptions(
+            appFolder: applicationFolder.path,
+            maximumAgeDays: appConfig.retentionUseMaximumAge
+                ? max(1, appConfig.retentionMaximumAgeDays)
+                : nil,
+            maximumBytesPerChannel: appConfig.retentionMaximumBytesPerChannel,
+            maximumDurationSecondsPerChannel: appConfig.retentionMaximumDurationSecondsPerChannel,
+            protectedChannels: await retentionProtectedChannelNames()
+        )
+    }
+
+    func updateRetentionPolicy(
+        enabled: Bool,
+        ageDays: Int?,
+        maximumBytes: Int64?,
+        maximumDurationSeconds: Double?,
+        runImmediately: Bool = false
+    ) async -> RetentionSweepResult? {
+        appConfig.retentionEnabled = enabled
+        appConfig.retentionUseMaximumAge = ageDays != nil
+        if let ageDays {
+            appConfig.retentionMaximumAgeDays = max(1, ageDays)
+        }
+        appConfig.retentionMaximumBytesPerChannel = maximumBytes
+        appConfig.retentionMaximumDurationSecondsPerChannel = maximumDurationSeconds
+        saveAppConfig()
+        guard runImmediately, enabled else {
+            startRetentionSweep()
+            return nil
+        }
+        retentionSweepTask?.cancel()
+        retentionSweepTask = nil
+        let result = await performRetentionSweep()
+        startRetentionSweep(performImmediately: false)
+        return result
+    }
+
+    func performRetentionSweep() async -> RetentionSweepResult {
+        let options = await retentionOptionsFromSettings()
+        let entries = await recordingLedger.fetchLibraryEntries()
+        let analysis = RetentionAnalysis.analyze(entries: entries, options: options)
+        let protectedChannels = Set(options.protectedChannels.map { $0.lowercased() })
+        var eligiblePaths: [String] = []
+        var skippedFavorites: [String] = []
+
+        for candidate in analysis.candidates {
+            if protectedChannels.contains(candidate.channel.lowercased()) {
+                skippedFavorites.append(candidate.path)
+                continue
+            }
+            let detail = await recordingLedger.fetchRecordingDetail(filePath: candidate.path)
+            if detail?.isFavorite == true {
+                skippedFavorites.append(candidate.path)
+                continue
+            }
+            eligiblePaths.append(candidate.path)
+        }
+
+        let bulk = await moveRecordingsToTrash(paths: eligiblePaths)
+        appConfig.retentionLastSweepAt = Int64(Date().timeIntervalSince1970)
+        saveAppConfig()
+        await FileLogger.shared.log(
+            "[retention] sweep complete candidates=\(analysis.candidateCount) moved=\(bulk.movedPaths.count) failed=\(bulk.failures.count) skipped_favorites=\(skippedFavorites.count)",
+            level: bulk.failures.isEmpty ? "INFO" : "WARN"
+        )
+        return RetentionSweepResult(
+            analysis: analysis,
+            movedPaths: bulk.movedPaths,
+            failures: bulk.failures
+        )
+    }
+
+    func startRetentionSweep(performImmediately: Bool = true) {
+        retentionSweepTask?.cancel()
+        retentionSweepTask = nil
+        guard appConfig.retentionEnabled,
+              appConfig.retentionUseMaximumAge
+                || appConfig.retentionMaximumBytesPerChannel != nil
+                || appConfig.retentionMaximumDurationSecondsPerChannel != nil else {
+            return
+        }
+        retentionSweepTask = Task { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                if performImmediately || Date().timeIntervalSince1970 - Double(self.appConfig.retentionLastSweepAt ?? 0) >= 24 * 60 * 60 {
+                    _ = await self.performRetentionSweep()
+                }
+                try? await Task.sleep(nanoseconds: 24 * 60 * 60 * 1_000_000_000)
+            }
+        }
     }
 
     func moveRecordingsToTrash(paths: [String]) async -> RecordingBulkTrashResult {

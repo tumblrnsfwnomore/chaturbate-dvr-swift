@@ -12,6 +12,7 @@ final class RetentionAnalysisModel: ObservableObject {
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var result: RetentionAnalysisResult?
+    @Published private(set) var lastOptions: RetentionAnalysisOptions?
     private var task: Task<Void, Never>?
     var isRunning: Bool { phase == .running }
 
@@ -32,6 +33,7 @@ final class RetentionAnalysisModel: ObservableObject {
             return
         }
         Self.activeModel = self
+        lastOptions = options
         result = nil
         phase = .running
         task = Task {

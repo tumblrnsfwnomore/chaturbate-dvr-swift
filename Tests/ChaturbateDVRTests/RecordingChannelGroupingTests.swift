@@ -102,7 +102,8 @@ final class RecordingChannelGroupingTests: XCTestCase {
             endedAt: nil,
             modifiedAt: Date(timeIntervalSince1970: 10),
             fileExists: true,
-            status: "final"
+            status: "final",
+            isFavorite: false
         )
     }
 }

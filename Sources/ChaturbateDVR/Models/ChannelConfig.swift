@@ -64,6 +64,7 @@ struct ChannelConfig: Codable, Identifiable {
     var bioMetadata: BioMetadata?
     var aliases: [String] // former or alternate usernames that redirect to this channel
     var breakScreenTemplate: BreakScreenTemplate?
+    var isFavorite: Bool = false
     
     init(
         isAutoRecordEnabled: Bool = true,
@@ -83,7 +84,8 @@ struct ChannelConfig: Codable, Identifiable {
         invalidReason: ChannelInvalidReason? = nil,
         bioMetadata: BioMetadata? = nil,
         aliases: [String] = [],
-        breakScreenTemplate: BreakScreenTemplate? = nil
+        breakScreenTemplate: BreakScreenTemplate? = nil,
+        isFavorite: Bool = false
     ) {
         self.isAutoRecordEnabled = isAutoRecordEnabled
         self.username = Self.sanitizeUsername(username)
@@ -103,6 +105,7 @@ struct ChannelConfig: Codable, Identifiable {
         self.bioMetadata = bioMetadata
         self.aliases = Self.normalizeAliases(aliases, excluding: self.username)
         self.breakScreenTemplate = breakScreenTemplate
+        self.isFavorite = isFavorite
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -125,6 +128,7 @@ struct ChannelConfig: Codable, Identifiable {
         case bioMetadata
         case aliases
         case breakScreenTemplate
+        case isFavorite
     }
 
     init(from decoder: Decoder) throws {
@@ -157,6 +161,7 @@ struct ChannelConfig: Codable, Identifiable {
         bioMetadata = try container.decodeIfPresent(BioMetadata.self, forKey: .bioMetadata)
         aliases = Self.normalizeAliases(try container.decodeIfPresent([String].self, forKey: .aliases) ?? [], excluding: username)
         breakScreenTemplate = try container.decodeIfPresent(BreakScreenTemplate.self, forKey: .breakScreenTemplate)
+        isFavorite = try container.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
     }
     
     func encode(to encoder: Encoder) throws {
@@ -179,6 +184,7 @@ struct ChannelConfig: Codable, Identifiable {
         try container.encodeIfPresent(bioMetadata, forKey: .bioMetadata)
         try container.encode(aliases, forKey: .aliases)
         try container.encodeIfPresent(breakScreenTemplate, forKey: .breakScreenTemplate)
+        try container.encode(isFavorite, forKey: .isFavorite)
     }
     
     private static func sanitizeUsername(_ username: String) -> String {
@@ -207,6 +213,7 @@ struct ChannelInfo: Identifiable {
     var isAway: Bool
     var isHidden: Bool
     var isAutoRecordEnabled: Bool
+    var isFavorite: Bool
     var isRecordingSessionBlocked: Bool
     var isPausedBySessionLimit: Bool
     var isActivelyRecording: Bool
@@ -375,6 +382,12 @@ struct AppConfig: Codable {
     var streamSessionDiagnosticMode: StreamSessionDiagnosticMode = .off
     // Record with one ffmpeg process instead of segment-by-segment writes.
     var singlePassRecordingEnabled: Bool = true
+    var retentionEnabled: Bool = false
+    var retentionUseMaximumAge: Bool = true
+    var retentionMaximumAgeDays: Int = 90
+    var retentionMaximumBytesPerChannel: Int64? = nil
+    var retentionMaximumDurationSecondsPerChannel: Double? = nil
+    var retentionLastSweepAt: Int64? = nil
     
     // Custom decoding to handle missing selectedBrowser from old configs
     init(from decoder: Decoder) throws {
@@ -422,6 +435,12 @@ struct AppConfig: Codable {
         logRetentionDays = try container.decodeIfPresent(Int.self, forKey: .logRetentionDays) ?? 30
         streamSessionDiagnosticMode = try container.decodeIfPresent(StreamSessionDiagnosticMode.self, forKey: .streamSessionDiagnosticMode) ?? .off
         singlePassRecordingEnabled = try container.decodeIfPresent(Bool.self, forKey: .singlePassRecordingEnabled) ?? true
+        retentionEnabled = try container.decodeIfPresent(Bool.self, forKey: .retentionEnabled) ?? false
+        retentionUseMaximumAge = try container.decodeIfPresent(Bool.self, forKey: .retentionUseMaximumAge) ?? true
+        retentionMaximumAgeDays = try container.decodeIfPresent(Int.self, forKey: .retentionMaximumAgeDays) ?? 90
+        retentionMaximumBytesPerChannel = try container.decodeIfPresent(Int64.self, forKey: .retentionMaximumBytesPerChannel)
+        retentionMaximumDurationSecondsPerChannel = try container.decodeIfPresent(Double.self, forKey: .retentionMaximumDurationSecondsPerChannel)
+        retentionLastSweepAt = try container.decodeIfPresent(Int64.self, forKey: .retentionLastSweepAt)
     }
     
     init() {
@@ -457,6 +476,12 @@ struct AppConfig: Codable {
         case logRetentionDays
         case streamSessionDiagnosticMode
         case singlePassRecordingEnabled
+        case retentionEnabled
+        case retentionUseMaximumAge
+        case retentionMaximumAgeDays
+        case retentionMaximumBytesPerChannel
+        case retentionMaximumDurationSecondsPerChannel
+        case retentionLastSweepAt
     }
     
     func getOutputPath() -> String {

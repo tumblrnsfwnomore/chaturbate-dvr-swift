@@ -17,6 +17,8 @@ struct SettingsView: View {
     @State private var showingLoginSheet = false
     @State private var breakOCRKeywordsText: String = ""
     @State private var availableRecordingStorage: String = "Checking…"
+    @State private var showingRetentionSweepConfirmation = false
+    @State private var retentionSweepStatus: String?
     
     var body: some View {
         VStack(spacing: 0) {
@@ -121,6 +123,137 @@ struct SettingsView: View {
                                             ? .orange
                                             : .secondary
                                     )
+                            }
+                        }
+                        .padding(16)
+                        .background(Color(NSColor.controlBackgroundColor))
+                        .cornerRadius(10)
+                    }
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Retention")
+                            .font(.headline)
+                            .foregroundColor(.secondary)
+
+                        VStack(alignment: .leading, spacing: 14) {
+                            Toggle(isOn: Binding(
+                                get: { manager.appConfig.retentionEnabled },
+                                set: { enabled in
+                                    manager.appConfig.retentionEnabled = enabled
+                                    manager.saveAppConfig()
+                                    manager.startRetentionSweep()
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Automatic Recording Retention")
+                                        .font(.subheadline)
+                                        .fontWeight(.medium)
+                                    Text("Disabled by default. When enabled, the app sweeps immediately and then daily.")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+
+                            Divider()
+
+                            retentionRule(
+                                title: "Maximum Recording Age",
+                                enabled: Binding(
+                                    get: { manager.appConfig.retentionUseMaximumAge },
+                                    set: {
+                                        manager.appConfig.retentionUseMaximumAge = $0
+                                        manager.saveAppConfig()
+                                    }
+                                ),
+                                value: Binding(
+                                    get: { manager.appConfig.retentionMaximumAgeDays },
+                                    set: {
+                                        manager.appConfig.retentionMaximumAgeDays = $0
+                                        manager.saveAppConfig()
+                                    }
+                                ),
+                                range: 1...3650,
+                                step: 30,
+                                suffix: "days"
+                            )
+
+                            retentionRule(
+                                title: "Maximum Storage Per Channel",
+                                enabled: Binding(
+                                    get: { manager.appConfig.retentionMaximumBytesPerChannel != nil },
+                                    set: {
+                                        manager.appConfig.retentionMaximumBytesPerChannel =
+                                            $0 ? 100 * 1_000_000_000 : nil
+                                        manager.saveAppConfig()
+                                    }
+                                ),
+                                value: Binding(
+                                    get: {
+                                        Int((manager.appConfig.retentionMaximumBytesPerChannel
+                                             ?? 100 * 1_000_000_000) / 1_000_000_000)
+                                    },
+                                    set: {
+                                        manager.appConfig.retentionMaximumBytesPerChannel =
+                                            Int64($0) * 1_000_000_000
+                                        manager.saveAppConfig()
+                                    }
+                                ),
+                                range: 1...5000,
+                                step: 25,
+                                suffix: "GB"
+                            )
+
+                            retentionRule(
+                                title: "Maximum Recorded Time Per Channel",
+                                enabled: Binding(
+                                    get: { manager.appConfig.retentionMaximumDurationSecondsPerChannel != nil },
+                                    set: {
+                                        manager.appConfig.retentionMaximumDurationSecondsPerChannel =
+                                            $0 ? 100 * 3600 : nil
+                                        manager.saveAppConfig()
+                                    }
+                                ),
+                                value: Binding(
+                                    get: {
+                                        Int((manager.appConfig.retentionMaximumDurationSecondsPerChannel
+                                             ?? 100 * 3600) / 3600)
+                                    },
+                                    set: {
+                                        manager.appConfig.retentionMaximumDurationSecondsPerChannel =
+                                            Double($0) * 3600
+                                        manager.saveAppConfig()
+                                    }
+                                ),
+                                range: 1...5000,
+                                step: 24,
+                                suffix: "hours"
+                            )
+
+                            if let timestamp = manager.appConfig.retentionLastSweepAt {
+                                Text("Last sweep: \(Date(timeIntervalSince1970: TimeInterval(timestamp)).formatted())")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            if let retentionSweepStatus {
+                                Text(retentionSweepStatus)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            HStack(alignment: .top) {
+                                Text("Favorite channels and favorite recordings are always excluded. Files are moved to Trash, never permanently deleted.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Button("Run Sweep Now") {
+                                    showingRetentionSweepConfirmation = true
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(
+                                    !manager.appConfig.retentionUseMaximumAge
+                                        && manager.appConfig.retentionMaximumBytesPerChannel == nil
+                                        && manager.appConfig.retentionMaximumDurationSecondsPerChannel == nil
+                                )
                             }
                         }
                         .padding(16)
@@ -744,7 +877,43 @@ struct SettingsView: View {
         .sheet(isPresented: $showingLoginSheet) {
             ChaturbateLoginSheet(manager: manager, isPresented: $showingLoginSheet)
         }
+        .alert("Run retention sweep now?", isPresented: $showingRetentionSweepConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Move To Trash", role: .destructive) {
+                Task {
+                    let result = await manager.performRetentionSweep()
+                    await MainActor.run {
+                        retentionSweepStatus =
+                            "Moved \(result.movedPaths.count); \(result.failures.count) failed."
+                    }
+                }
+            }
+        } message: {
+            Text("Matching recordings will be moved to Trash. Favorites and in-progress recordings are protected.")
+        }
         .frame(width: 620, height: 640)
+    }
+
+    private func retentionRule(
+        title: String,
+        enabled: Binding<Bool>,
+        value: Binding<Int>,
+        range: ClosedRange<Int>,
+        step: Int,
+        suffix: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle(title, isOn: enabled)
+                .font(.subheadline)
+                .fontWeight(.medium)
+            Stepper(
+                "\(value.wrappedValue) \(suffix)",
+                value: value,
+                in: range,
+                step: step
+            )
+            .disabled(!enabled.wrappedValue)
+        }
     }
 
     private var recommendedRequestRange: String {

@@ -5,6 +5,7 @@ struct RetentionAnalysisOptions: Codable {
     let maximumAgeDays: Int?
     let maximumBytesPerChannel: Int64?
     let maximumDurationSecondsPerChannel: Double?
+    let protectedChannels: [String]
 }
 
 struct RetentionAnalysisResult: Codable {
@@ -44,6 +45,12 @@ struct RetentionAnalysisResult: Codable {
     let report: String
 }
 
+struct RetentionSweepResult: Sendable {
+    let analysis: RetentionAnalysisResult
+    let movedPaths: [String]
+    let failures: [String: String]
+}
+
 enum RetentionAnalysis {
     static func analyze(options: RetentionAnalysisOptions, now: Date = Date()) async throws -> RetentionAnalysisResult {
         try validate(options)
@@ -60,8 +67,10 @@ enum RetentionAnalysis {
         options: RetentionAnalysisOptions,
         now: Date = Date()
     ) -> RetentionAnalysisResult {
+        let protectedChannels = Set(options.protectedChannels.map { $0.lowercased() })
         let eligible = entries.filter {
             $0.fileExists && !$0.isActive && !$0.isFinalizing && !$0.isDiscarded
+                && !protectedChannels.contains($0.channelUsername.lowercased())
         }
         let cutoff = options.maximumAgeDays.map {
             Calendar.current.date(byAdding: .day, value: -$0, to: now) ?? .distantPast
@@ -81,6 +90,9 @@ enum RetentionAnalysis {
                 return lhsDate == rhsDate ? $0.path < $1.path : lhsDate < rhsDate
             }
             for entry in sorted {
+                if entry.isFavorite {
+                    continue
+                }
                 let ageExpired = cutoff.map { recordingDate(entry) < $0 } == true
                 let bytesWouldExceed = options.maximumBytesPerChannel.map { retainedBytes > $0 } == true
                 let durationWouldExceed = options.maximumDurationSecondsPerChannel.map {

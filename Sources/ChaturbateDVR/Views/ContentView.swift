@@ -5807,6 +5807,20 @@ struct ChannelDetailView: View {
                     Label("Auto-Record", systemImage: "record.circle")
                 }
                 .toggleStyle(.switch)
+
+                Button {
+                    Task {
+                        await manager.toggleChannelFavorite(username: username)
+                        updateInfo()
+                    }
+                } label: {
+                    Label(
+                        info.isFavorite ? "Favorite — Protected From Retention" : "Protect From Retention",
+                        systemImage: info.isFavorite ? "star.fill" : "star"
+                    )
+                }
+                .buttonStyle(.bordered)
+                .tint(info.isFavorite ? .yellow : .accentColor)
             }
             .padding(.horizontal, sidebarHorizontalInset)
         }
@@ -6840,6 +6854,24 @@ struct RecordingDetailView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(!shouldAllowPlayback(detail))
+
+                Button {
+                    Task {
+                        guard await manager.setRecordingFavorite(
+                            path: detail.path,
+                            isFavorite: !detail.isFavorite
+                        ) else { return }
+                        await loadRecordingDetail()
+                    }
+                } label: {
+                    Label(
+                        detail.isFavorite ? "Favorited" : "Favorite",
+                        systemImage: detail.isFavorite ? "star.fill" : "star"
+                    )
+                }
+                .buttonStyle(.bordered)
+                .tint(detail.isFavorite ? .yellow : .accentColor)
+                .help("Protect this recording from automatic retention")
 
                 Button(role: .destructive) {
                     moveRecordingToTrash(detail)
@@ -10164,7 +10196,8 @@ struct EditChannelView: View {
                     invalidReason: currentConfig.invalidReason,
                     bioMetadata: currentConfig.bioMetadata,
                     aliases: currentConfig.aliases,
-                    breakScreenTemplate: currentConfig.breakScreenTemplate
+                    breakScreenTemplate: currentConfig.breakScreenTemplate,
+                    isFavorite: currentConfig.isFavorite
                 )
                 
                 let resultingUsername = try await manager.updateChannel(username: username, newConfig: updatedConfig)

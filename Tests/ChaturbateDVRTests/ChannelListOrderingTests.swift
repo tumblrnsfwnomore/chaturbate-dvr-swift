@@ -132,6 +132,7 @@ final class ChannelListOrderingTests: XCTestCase {
             isAway: isAway,
             isHidden: isHidden,
             isAutoRecordEnabled: true,
+            isFavorite: false,
             isRecordingSessionBlocked: false,
             isPausedBySessionLimit: false,
             isActivelyRecording: isActivelyRecording,

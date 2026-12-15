@@ -46,6 +46,8 @@ struct ToolsView: View {
     @State private var retentionDurationHours = 100
     @State private var showRetentionChannels = true
     @State private var showRetentionCandidates = true
+    @State private var showingRetentionApplyConfirmation = false
+    @State private var retentionApplyStatus: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -75,6 +77,14 @@ struct ToolsView: View {
             Button("OK") { saveError = nil }
         } message: {
             Text(saveError ?? "")
+        }
+        .alert("Enable this retention policy?", isPresented: $showingRetentionApplyConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Enable and Sweep", role: .destructive) {
+                applyRetentionPolicy()
+            }
+        } message: {
+            Text("The policy will be saved and immediately evaluated. Matching recordings will be moved to the macOS Trash; favorites, active/finalizing recordings, missing files, and discarded items are excluded.")
         }
     }
 
@@ -128,6 +138,9 @@ struct ToolsView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Simulate retention using the recording ledger. Candidates are selected oldest first per channel; this tool never deletes or modifies recordings.")
                 .foregroundStyle(.secondary)
+            if let retentionApplyStatus {
+                banner(icon: "checkmark.circle", tint: .green, title: retentionApplyStatus)
+            }
             HStack(alignment: .top, spacing: 18) {
                 retentionControl(
                     "Age",
@@ -158,6 +171,9 @@ struct ToolsView: View {
                     Button("Copy Report") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(result.report, forType: .string)
+                    }
+                    Button("Apply Policy…") {
+                        showingRetentionApplyConfirmation = true
                     }
                 }
                 if retentionAnalysis.isRunning {
@@ -219,20 +235,42 @@ struct ToolsView: View {
     }
 
     private func startRetentionAnalysis() {
-        let appFolder = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        )[0].appendingPathComponent("ChaturbateDVR")
-        retentionAnalysis.start(options: RetentionAnalysisOptions(
-            appFolder: appFolder.path,
-            maximumAgeDays: retentionAgeEnabled ? retentionAgeDays : nil,
-            maximumBytesPerChannel: retentionStorageEnabled
-                ? Int64(retentionStorageGB) * 1_000_000_000
-                : nil,
-            maximumDurationSecondsPerChannel: retentionDurationEnabled
-                ? Double(retentionDurationHours) * 3600
-                : nil
-        ))
+        Task { @MainActor in
+            let appFolder = FileManager.default.urls(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask
+            )[0].appendingPathComponent("ChaturbateDVR")
+            let protectedChannels = await manager.retentionProtectedChannelNames()
+            retentionAnalysis.start(options: RetentionAnalysisOptions(
+                appFolder: appFolder.path,
+                maximumAgeDays: retentionAgeEnabled ? retentionAgeDays : nil,
+                maximumBytesPerChannel: retentionStorageEnabled
+                    ? Int64(retentionStorageGB) * 1_000_000_000
+                    : nil,
+                maximumDurationSecondsPerChannel: retentionDurationEnabled
+                    ? Double(retentionDurationHours) * 3600
+                    : nil,
+                protectedChannels: protectedChannels
+            ))
+        }
+    }
+
+    private func applyRetentionPolicy() {
+        Task { @MainActor in
+            guard let options = retentionAnalysis.lastOptions else { return }
+            let result = await manager.updateRetentionPolicy(
+                enabled: true,
+                ageDays: options.maximumAgeDays,
+                maximumBytes: options.maximumBytesPerChannel,
+                maximumDurationSeconds: options.maximumDurationSecondsPerChannel,
+                runImmediately: true
+            )
+            if let result {
+                retentionApplyStatus =
+                    "Moved \(result.movedPaths.count) recordings to Trash; \(result.failures.count) failed."
+                startRetentionAnalysis()
+            }
+        }
     }
 
     @ViewBuilder
