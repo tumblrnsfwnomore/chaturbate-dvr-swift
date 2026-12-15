@@ -9081,6 +9081,7 @@ struct ImportChannelsView: View {
     @State private var showingImportError = false
     @State private var followedImportPreview: FollowedImportPreview?
     @State private var diagnosticsStatus: String? = nil
+    @State private var canAccessFollowedChannels: Bool?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -9121,7 +9122,7 @@ struct ImportChannelsView: View {
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
-                            .disabled(isImporting)
+                            .disabled(isImporting || canAccessFollowedChannels != true)
 
                             if isImporting {
                                 ProgressView()
@@ -9135,12 +9136,21 @@ struct ImportChannelsView: View {
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.bordered)
-                            .disabled(isImporting)
+                            .disabled(isImporting || canAccessFollowedChannels != true)
                         }
 
-                        Text("Import from folders or directly from your followed cams list (online + offline).")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+                        Group {
+                            switch canAccessFollowedChannels {
+                            case nil:
+                                Text("Checking whether the current Chaturbate account is signed in…")
+                            case true:
+                                Text("Import from folders or directly from your followed cams list (online + offline).")
+                            case false:
+                                Text("Followed-cam import and diagnostics require a signed-in Chaturbate account. Folder import remains available in anonymous mode.")
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundColor(.secondary)
 
                         Text("Bio metadata refresh is available in Settings.")
                             .font(.caption)
@@ -9229,6 +9239,9 @@ struct ImportChannelsView: View {
             .background(Color(NSColor.controlBackgroundColor))
         }
         .frame(width: 700, height: 520)
+        .task {
+            canAccessFollowedChannels = await manager.canAccessFollowedChannels()
+        }
         .alert("Import Error", isPresented: $showingImportError) {
             Button("OK") { }
         } message: {

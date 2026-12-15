@@ -586,6 +586,21 @@ final class RecordingOfflineTests: XCTestCase {
         XCTAssertTrue(confirmation.shouldMarkOffline(wasOnline: false))
     }
 
+    func testFollowedImportRejectsAnonymousSessionBeforeNetworkRequest() async {
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:1/"
+        let client = ChaturbateClient(config: config)
+
+        do {
+            _ = try await client.getFollowedUsernames()
+            XCTFail("Expected anonymous followed import to be rejected")
+        } catch ChaturbateError.authenticationRequired {
+            // Expected: no request should be attempted without account cookies.
+        } catch {
+            XCTFail("Expected authenticationRequired, got \(error)")
+        }
+    }
+
     func testEndedManualMonitorDoesNotOverwriteLaterOnlineStatus() async throws {
         let server = try RoomStatusServer()
         let port = try await server.start()

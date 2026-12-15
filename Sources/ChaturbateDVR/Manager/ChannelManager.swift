@@ -1992,6 +1992,7 @@ class ChannelManager: ObservableObject {
         networkNotice = nil
         saveAppConfig()
         startAuthenticationValidation()
+        startScheduledFollowedImport()
     }
 
     func completeOnboardingWithoutLogin() {
@@ -2006,6 +2007,8 @@ class ChannelManager: ObservableObject {
         appConfig.authMode = .inAppWebView
         authenticationValidationTask?.cancel()
         authenticationValidationTask = nil
+        scheduledFollowedImportTask?.cancel()
+        scheduledFollowedImportTask = nil
         networkNotice = "Signed out. Anonymous public streaming remains available."
         await withCheckedContinuation { continuation in
             clearChaturbateCookies {
@@ -3706,9 +3709,13 @@ class ChannelManager: ObservableObject {
     }
 
     func prepareFollowedImport(progress: (@Sendable (String) -> Void)? = nil) async throws -> FollowedImportPreview {
+        guard await canAccessFollowedChannels() else {
+            throw ChaturbateError.authenticationRequired
+        }
+        let client = ChaturbateClient(config: appConfig)
+
         await FileLogger.shared.log("[manager] import followed cams preview started")
 
-        let client = ChaturbateClient(config: appConfig)
         let usernames: [String]
         do {
             usernames = try await client.getFollowedUsernames(progress: progress)
@@ -3731,6 +3738,24 @@ class ChannelManager: ObservableObject {
         let preview = FollowedImportPreview(found: usernames, existing: existing, toAdd: toAdd)
         await FileLogger.shared.log("[manager] import followed cams preview complete: found=\(preview.found.count), to_add=\(preview.toAdd.count), existing=\(preview.existing.count)")
         return preview
+    }
+
+    func canAccessFollowedChannels() async -> Bool {
+        guard appConfig.isAuthenticated() else { return false }
+        let client = ChaturbateClient(config: appConfig)
+        do {
+            let isValid = try await client.authenticatedSessionIsValid()
+            if !isValid, appConfig.authMode == .inAppWebView {
+                await signOutInAppSession()
+            }
+            return isValid
+        } catch {
+            await FileLogger.shared.log(
+                "[manager] followed-import session check failed: \(error.localizedDescription)",
+                level: "WARN"
+            )
+            return false
+        }
     }
 
     func importFollowedChannelsFromPreview(_ preview: FollowedImportPreview) async -> (imported: Int, skipped: Int) {
@@ -4300,7 +4325,7 @@ class ChannelManager: ObservableObject {
     }
 
     private func startScheduledFollowedImport() {
-        guard !appConfig.offlineMode else { return }
+        guard !appConfig.offlineMode, appConfig.isAuthenticated() else { return }
         scheduledFollowedImportTask?.cancel()
         scheduledFollowedImportTask = Task { [weak self] in
             guard let self else { return }
@@ -4321,8 +4346,8 @@ class ChannelManager: ObservableObject {
     }
 
     private func performScheduledFollowedImport() async {
-        guard isAuthenticated else {
-            await FileLogger.shared.log("[manager] skipping scheduled followed import (not authenticated)", level: "DEBUG")
+        guard await canAccessFollowedChannels() else {
+            await FileLogger.shared.log("[manager] skipping scheduled followed import (no valid account session)", level: "DEBUG")
             return
         }
 

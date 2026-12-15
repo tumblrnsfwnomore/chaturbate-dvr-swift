@@ -161,6 +161,14 @@ actor ChaturbateClient {
         debugLines.append("has_csrftoken_cookie=\(cookieNames.contains("csrftoken"))")
         progress?("Auth check: found \(cookieNames.count) cookies")
 
+        guard cookieNames.contains("sessionid"), cookieNames.contains("csrftoken") else {
+            await FileLogger.shared.log(
+                "Followed import blocked: account session cookies are unavailable",
+                level: "WARN"
+            )
+            throw ChaturbateError.authenticationRequired
+        }
+
         if cookieNames.isEmpty, config.authMode == .browserCookies {
             let extractor = BrowserCookieExtractor()
             let diagnostics = await extractor.diagnostics(for: config.selectedBrowser, domain: "chaturbate.com")
@@ -1387,6 +1395,16 @@ actor ChaturbateClient {
 
     /// Export raw followed import payloads (HTML and API JSON) for debugging, on demand.
     func exportFollowedImportDebugPayloads(progress: ((String) -> Void)? = nil) async {
+        let cookies = await config.getCookies()
+        let cookieNames = cookies
+            .split(separator: ";")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .compactMap { part in part.split(separator: "=", maxSplits: 1).first.map(String.init) }
+        guard cookieNames.contains("sessionid"), cookieNames.contains("csrftoken") else {
+            progress?("Cannot export followed-import diagnostics without a signed-in Chaturbate account.")
+            return
+        }
+
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let debugDir = appSupport.appendingPathComponent("ChaturbateDVR/FollowedImportDebug", isDirectory: true)
         try? FileManager.default.createDirectory(at: debugDir, withIntermediateDirectories: true)

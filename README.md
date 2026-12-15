@@ -75,7 +75,7 @@ Channels classified as **Banned** or **Not Found** are excluded from automatic s
 
 **Offline Mode** is separate from the global recording toggle. Enable it from the Activity sidebar's Network section to stop all Chaturbate network traffic, cancel channel monitoring and active stream recordings, and display every channel as offline. Channel configuration, recording history, local playback, editing, repair, and maintenance remain available. Disabling Offline Mode resumes normal checks without changing each channel's auto-record setting.
 
-When no account is configured, network access defaults to anonymous public streaming. Signing in is optional and enables account-only features such as followed-channel import and account-gated status; normal public recording, previews, and manually added channels continue anonymously.
+When no account is configured, network access defaults to anonymous public streaming. Signing in is optional and enables account-only features such as followed-channel import and account-gated status; normal public recording, previews, and manually added channels continue anonymously. Followed-cam import validates that the current session is still signed in before use and is disabled in the Import sheet while the app is anonymous.
 
 HTTP 429 responses use an app-wide exponential backoff that honors the server's `Retry-After` delay. After six consecutive failed recovery rounds (at least roughly five minutes of evidence), the app automatically enters Offline Mode and requires an explicit user resume. Individual CDN 403 responses, including expired stream access, do not trigger this global shutdown.
 
