@@ -296,6 +296,7 @@ struct ContentView: View {
     @StateObject private var breakScreenScanner = BreakScreenScanModel()
     @StateObject private var ocrAudit = OCRAuditModel()
     @StateObject private var errorReport = ErrorReportModel()
+    @StateObject private var retentionAnalysis = RetentionAnalysisModel()
     @State private var showingAddChannel = false
     @State private var showingImportChannels = false
     @State private var showingSettings = false
@@ -597,7 +598,9 @@ struct ContentView: View {
                 }
             )
         } else if selectedDetailTab == .tools {
-            ToolsView(manager: manager, scanner: breakScreenScanner, audit: ocrAudit, errorReport: errorReport, channelNames: channelInfos.map(\.username)) { path, channel in
+            ToolsView(manager: manager, scanner: breakScreenScanner, audit: ocrAudit,
+                      errorReport: errorReport, retentionAnalysis: retentionAnalysis,
+                      channelNames: channelInfos.map(\.username)) { path, channel in
                 selectedChannel = channel
                 selectedRecordingPath = path
                 recordingNavigationPaths = [path]

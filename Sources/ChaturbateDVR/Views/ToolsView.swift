@@ -7,6 +7,7 @@ struct ToolsView: View {
         case breakScreens = "Break screens"
         case ocrAudit = "OCR audit"
         case errorReport = "Error report"
+        case retention = "Retention analysis"
         var id: String { rawValue }
     }
 
@@ -14,6 +15,7 @@ struct ToolsView: View {
     @ObservedObject var scanner: BreakScreenScanModel
     @ObservedObject var audit: OCRAuditModel
     @ObservedObject var errorReport: ErrorReportModel
+    @ObservedObject var retentionAnalysis: RetentionAnalysisModel
     let channelNames: [String]
     let onOpenRecording: (String, String) -> Void
 
@@ -36,6 +38,14 @@ struct ToolsView: View {
     @State private var showIncidents = true
     @State private var showRecentErrors = true
     @State private var showErrorTimeline = false
+    @State private var retentionAgeEnabled = true
+    @State private var retentionAgeDays = 90
+    @State private var retentionStorageEnabled = false
+    @State private var retentionStorageGB = 100
+    @State private var retentionDurationEnabled = false
+    @State private var retentionDurationHours = 100
+    @State private var showRetentionChannels = true
+    @State private var showRetentionCandidates = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -53,6 +63,7 @@ struct ToolsView: View {
             case .breakScreens: breakScreenView
             case .ocrAudit: auditView
             case .errorReport: errorReportView
+            case .retention: retentionView
             }
         }
         .padding(16)
@@ -109,6 +120,193 @@ struct ToolsView: View {
         .padding(12)
         .frame(minWidth: 110, alignment: .leading)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: Retention analysis
+
+    private var retentionView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Simulate retention using the recording ledger. Candidates are selected oldest first per channel; this tool never deletes or modifies recordings.")
+                .foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: 18) {
+                retentionControl(
+                    "Age",
+                    enabled: $retentionAgeEnabled,
+                    value: $retentionAgeDays,
+                    range: 1...3650,
+                    step: 30,
+                    suffix: "days"
+                )
+                retentionControl(
+                    "Storage per channel",
+                    enabled: $retentionStorageEnabled,
+                    value: $retentionStorageGB,
+                    range: 1...5000,
+                    step: 25,
+                    suffix: "GB"
+                )
+                retentionControl(
+                    "Recorded time per channel",
+                    enabled: $retentionDurationEnabled,
+                    value: $retentionDurationHours,
+                    range: 1...5000,
+                    step: 24,
+                    suffix: "hours"
+                )
+                Spacer()
+                if let result = retentionAnalysis.result, retentionAnalysis.phase == .finished {
+                    Button("Copy Report") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(result.report, forType: .string)
+                    }
+                }
+                if retentionAnalysis.isRunning {
+                    ProgressView().controlSize(.small)
+                    Button("Cancel") { retentionAnalysis.cancel() }
+                } else {
+                    Button("Analyze") { startRetentionAnalysis() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!retentionAgeEnabled && !retentionStorageEnabled && !retentionDurationEnabled)
+                }
+            }
+            switch retentionAnalysis.phase {
+            case .idle:
+                ContentUnavailableView(
+                    "No retention analysis yet",
+                    systemImage: "chart.bar.xaxis",
+                    description: Text("Choose one or more limits to preview the resulting deletion set.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .running:
+                banner(icon: "hourglass", tint: .blue, title: "Analyzing recording ledger…")
+                Spacer()
+            case .cancelled:
+                banner(icon: "xmark.circle", tint: .orange, title: "Analysis cancelled")
+                Spacer()
+            case .failed(let message):
+                banner(icon: "exclamationmark.triangle.fill", tint: .red,
+                       title: "Analysis failed", detail: message, copyText: message)
+                Spacer()
+            case .finished:
+                if let result = retentionAnalysis.result {
+                    retentionResultView(result)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func retentionControl(
+        _ title: String,
+        enabled: Binding<Bool>,
+        value: Binding<Int>,
+        range: ClosedRange<Int>,
+        step: Int,
+        suffix: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle(title, isOn: enabled)
+                .disabled(retentionAnalysis.isRunning)
+            Stepper(
+                "\(value.wrappedValue) \(suffix)",
+                value: value,
+                in: range,
+                step: step
+            )
+            .disabled(!enabled.wrappedValue || retentionAnalysis.isRunning)
+        }
+        .fixedSize()
+    }
+
+    private func startRetentionAnalysis() {
+        let appFolder = FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask
+        )[0].appendingPathComponent("ChaturbateDVR")
+        retentionAnalysis.start(options: RetentionAnalysisOptions(
+            appFolder: appFolder.path,
+            maximumAgeDays: retentionAgeEnabled ? retentionAgeDays : nil,
+            maximumBytesPerChannel: retentionStorageEnabled
+                ? Int64(retentionStorageGB) * 1_000_000_000
+                : nil,
+            maximumDurationSecondsPerChannel: retentionDurationEnabled
+                ? Double(retentionDurationHours) * 3600
+                : nil
+        ))
+    }
+
+    @ViewBuilder
+    private func retentionResultView(_ result: RetentionAnalysisResult) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("\(result.policyDescription) · Dry run · \(result.generatedAt)")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    statCard("Recordings", "\(result.recordingCount)")
+                    statCard(
+                        "Would delete",
+                        "\(result.candidateCount)",
+                        tint: result.candidateCount > 0 ? .orange : .primary
+                    )
+                    statCard("Would free", formatBytes(result.deleteBytes), tint: .orange)
+                    statCard(
+                        "Time removed",
+                        formatDuration(result.deleteDurationSeconds),
+                        tint: .orange
+                    )
+                }
+                Text("Policies are combined. Age removes expired recordings first, then the oldest remaining recordings are selected until every enabled per-channel cap is satisfied.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                DisclosureGroup("Per-channel impact", isExpanded: $showRetentionChannels) {
+                    Table(result.channels) {
+                        TableColumn("Channel", value: \.name)
+                        TableColumn("Recordings") { Text("\($0.deleteCount) / \($0.recordingCount)") }
+                        TableColumn("Would free") { Text(formatBytes($0.deleteBytes)) }
+                        TableColumn("Retained") { Text(formatBytes($0.retainedBytes)) }
+                        TableColumn("Time freed") { Text(formatDuration($0.deleteDurationSeconds)) }
+                        TableColumn("Time retained") { Text(formatDuration($0.retainedDurationSeconds)) }
+                    }
+                    .frame(height: min(360, CGFloat(result.channels.count) * 24 + 36))
+                }
+                DisclosureGroup(
+                    "Deletion candidates (\(result.candidates.count), oldest first)",
+                    isExpanded: $showRetentionCandidates
+                ) {
+                    Table(result.candidates) {
+                        TableColumn("Date", value: \.recordedAt).width(min: 165, ideal: 175)
+                        TableColumn("Channel", value: \.channel).width(min: 90, ideal: 120)
+                        TableColumn("File") { candidate in
+                            Text(URL(fileURLWithPath: candidate.path).lastPathComponent)
+                                .textSelection(.enabled)
+                                .help(candidate.path)
+                        }
+                        TableColumn("Size") { Text(formatBytes($0.sizeBytes)) }
+                        TableColumn("Duration") { Text(formatDuration($0.durationSeconds)) }
+                        TableColumn("Reason") { Text($0.reasons.joined(separator: ", ")) }
+                    }
+                    .frame(height: min(420, CGFloat(result.candidates.count) * 24 + 36))
+                }
+                if result.candidateCount == 0 {
+                    Label("No recordings match this simulated policy.", systemImage: "checkmark.circle")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func formatBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private func formatDuration(_ seconds: Double) -> String {
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = seconds >= 3600 ? [.hour, .minute] : [.minute, .second]
+        formatter.unitsStyle = .abbreviated
+        formatter.maximumUnitCount = 2
+        return formatter.string(from: seconds) ?? "0m"
     }
 
     // MARK: Error report

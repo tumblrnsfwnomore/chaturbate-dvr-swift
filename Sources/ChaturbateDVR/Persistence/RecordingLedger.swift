@@ -185,9 +185,11 @@ actor RecordingLedger {
 
     private var database: OpaquePointer?
     private let databaseURL: URL
+    private let readOnly: Bool
 
-    init(appFolder: URL) {
+    init(appFolder: URL, readOnly: Bool = false) {
         databaseURL = appFolder.appendingPathComponent("recordings.sqlite")
+        self.readOnly = readOnly
     }
 
     func initialize() async {
@@ -1937,11 +1939,15 @@ actor RecordingLedger {
             return existing
         }
 
-        let directory = databaseURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if !readOnly {
+            let directory = databaseURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
 
         var db: OpaquePointer?
-        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        let flags = readOnly
+            ? SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+            : SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
         guard sqlite3_open_v2(databaseURL.path, &db, flags, nil) == SQLITE_OK, let db else {
             if let db {
                 sqlite3_close(db)
@@ -1950,8 +1956,10 @@ actor RecordingLedger {
         }
 
         self.database = db
-        configureDatabase(database: db)
-        createSchema(database: db)
+        if !readOnly {
+            configureDatabase(database: db)
+            createSchema(database: db)
+        }
         return db
     }
 

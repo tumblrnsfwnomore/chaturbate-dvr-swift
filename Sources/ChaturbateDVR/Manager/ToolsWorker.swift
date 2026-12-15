@@ -15,11 +15,12 @@ struct ToolsScanRequest: Codable {
     let keywords: [String]
     var audit: ToolsAuditOptions? = nil
     var errorReport: ErrorReportOptions? = nil
+    var retention: RetentionAnalysisOptions? = nil
 }
 
 struct ToolsScanEvent: Codable {
     enum Kind: String, Codable {
-        case started, result, failure, fatal, audit, errorReport
+        case started, result, failure, fatal, audit, errorReport, retention
     }
 
     let kind: Kind
@@ -30,6 +31,7 @@ struct ToolsScanEvent: Codable {
     var report: String?
     var auditResult: OCRAuditResult?
     var errorReportResult: ErrorReportResult?
+    var retentionResult: RetentionAnalysisResult?
 }
 
 enum ToolsWorker {
@@ -47,8 +49,10 @@ enum ToolsWorker {
             let request = try JSONDecoder().decode(ToolsScanRequest.self, from: data)
             guard request.version == 1, request.jobs.count <= 500,
                   (120...1800).contains(request.tail), (5...60).contains(request.interval),
-                  !(request.audit != nil && request.errorReport != nil),
-                  (request.audit == nil && request.errorReport == nil) || request.jobs.isEmpty else {
+                  [request.audit != nil, request.errorReport != nil, request.retention != nil]
+                    .filter({ $0 }).count <= 1,
+                  (request.audit == nil && request.errorReport == nil && request.retention == nil)
+                    || request.jobs.isEmpty else {
                 throw ToolProcessError.invalidRequest
             }
             try emit(ToolsScanEvent(kind: .started, processID: getpid()))
@@ -60,6 +64,11 @@ enum ToolsWorker {
             if let options = request.errorReport {
                 let result = try ErrorReport.analyze(options: options)
                 try emit(ToolsScanEvent(kind: .errorReport, errorReportResult: result))
+                return
+            }
+            if let options = request.retention {
+                let result = try await RetentionAnalysis.analyze(options: options)
+                try emit(ToolsScanEvent(kind: .retention, retentionResult: result))
                 return
             }
             for job in request.jobs {

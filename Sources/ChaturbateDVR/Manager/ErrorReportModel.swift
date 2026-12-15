@@ -56,7 +56,7 @@ final class ErrorReportModel: ObservableObject {
                         result = report
                     case .fatal:
                         throw ToolProcessError.failed(event.message ?? "unknown error report failure")
-                    case .audit, .result, .failure:
+                    case .audit, .result, .failure, .retention:
                         throw ToolProcessError.failed("unexpected Tools response")
                     }
                 }

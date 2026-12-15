@@ -406,7 +406,7 @@ final class BreakScreenScanModel: ObservableObject {
                             activity = "Scanning \(jobs.count) recordings in the Tools worker."
                         case .fatal:
                             throw ToolProcessError.failed(event.message ?? "unknown error")
-                        case .audit, .errorReport:
+                        case .audit, .errorReport, .retention:
                             throw ToolProcessError.failed("unexpected audit response")
                         case .result, .failure:
                             guard let index = event.index, pending.remove(index) != nil,
