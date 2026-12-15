@@ -67,6 +67,8 @@ swift run
 
 Completed recordings can also be edited from their detail view. `Trim` keeps the selected range, while `Split` partitions the full recording at one or more cut points into separate numbered files and preserves the original.
 
+The **Add Channel** sheet includes Auto-Record (off by default), quality, split and session limits, output directory, and filename pattern. It initializes recording defaults from Settings. Auto-Record is also available while editing a channel, alongside the identity, alias, merge, quality, limit, and output settings.
+
 Paused channels are checked in paced sweeps, including when recording is globally paused. Recently online channels are checked first. A sweep schedules at most two checks per second and respects the shared request limit, so 600 channels take at least about five minutes to check; slow requests or other activity can extend this. The configured check interval sets the minimum time between sweep starts.
 
 Channels classified as **Banned** or **Not Found** are excluded from automatic startup, paused-status, and recording scans. A manual refresh can recheck one explicitly and clear the classification if the channel returns.

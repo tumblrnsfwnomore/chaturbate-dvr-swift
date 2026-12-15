@@ -2079,7 +2079,8 @@ class ChannelManager: ObservableObject {
             isInvalid: config.isInvalid,
             invalidReason: config.invalidReason,
             bioMetadata: config.bioMetadata,
-            aliases: config.aliases
+            aliases: config.aliases,
+            breakScreenTemplate: config.breakScreenTemplate
         )
 
         // Validate channel existence (404 means it was deleted/never existed).
@@ -2272,7 +2273,9 @@ class ChannelManager: ObservableObject {
             recordingHistory: newConfig.recordingHistory,
             isInvalid: newConfig.isInvalid,
             invalidReason: newConfig.invalidReason,
-            aliases: newConfig.aliases + currentAliases + (shouldRename ? [username] : [])
+            bioMetadata: newConfig.bioMetadata,
+            aliases: newConfig.aliases + currentAliases + (shouldRename ? [username] : []),
+            breakScreenTemplate: newConfig.breakScreenTemplate
         )
         
         await channel.updateConfig(updatedConfig)

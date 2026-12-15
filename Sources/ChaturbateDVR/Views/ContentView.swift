@@ -9322,6 +9322,7 @@ struct AddChannelView: View {
     var onChannelCreated: ((String) -> Void)? = nil
     
     @State private var username = ""
+    @State private var isAutoRecordEnabled = false
     @State private var resolution = 1080
     @State private var framerate = 30
     @State private var maxDuration = 0
@@ -9368,6 +9369,20 @@ struct AddChannelView: View {
                                 .textFieldStyle(.roundedBorder)
                                 .textContentType(.username)
                                 .autocorrectionDisabled()
+
+                            Divider()
+                                .padding(.vertical, 4)
+
+                            Toggle(isOn: $isAutoRecordEnabled) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Auto-Record")
+                                        .font(.subheadline)
+                                        .fontWeight(.medium)
+                                    Text("Start recording automatically when this channel is online.")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
                         }
                         .padding(16)
                         .background(Color(NSColor.controlBackgroundColor))
@@ -9609,6 +9624,13 @@ struct AddChannelView: View {
             .background(Color(NSColor.controlBackgroundColor))
         }
         .frame(width: 600, height: 640)
+        .onAppear {
+            resolution = manager.appConfig.resolution
+            framerate = manager.appConfig.framerate
+            maxDuration = manager.appConfig.maxDuration
+            maxFilesize = manager.appConfig.maxFilesize
+            pattern = manager.appConfig.pattern
+        }
     }
     
     private func addChannel() {
@@ -9620,6 +9642,7 @@ struct AddChannelView: View {
         isSubmitting = true
         
         let config = ChannelConfig(
+            isAutoRecordEnabled: isAutoRecordEnabled,
             username: trimmedUsername,
             outputDirectory: outputDirectory,
             framerate: framerate,
@@ -9666,6 +9689,7 @@ struct EditChannelView: View {
     var onRenamed: ((String) -> Void)? = nil
     
     @State private var editedUsername = ""
+    @State private var isAutoRecordEnabled = false
     @State private var resolution = 1080
     @State private var framerate = 30
     @State private var maxDuration = 0
@@ -9737,6 +9761,20 @@ struct EditChannelView: View {
                                     Text("Username can only be changed when the channel is not currently recording.")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
+                                }
+
+                                Divider()
+                                    .padding(.vertical, 4)
+
+                                Toggle(isOn: $isAutoRecordEnabled) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Auto-Record")
+                                            .font(.subheadline)
+                                            .fontWeight(.medium)
+                                        Text("Record automatically when this channel is online.")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
                                 }
                             }
                             .padding(16)
@@ -10055,6 +10093,7 @@ struct EditChannelView: View {
                 let channelInfo = await manager.getChannelInfo(username: username)
                 await MainActor.run {
                     editedUsername = config.username
+                    isAutoRecordEnabled = config.isAutoRecordEnabled
                     resolution = config.resolution
                     framerate = config.framerate
                     maxDuration = config.maxDuration
@@ -10092,7 +10131,7 @@ struct EditChannelView: View {
                 }
                 
                 let updatedConfig = ChannelConfig(
-                    isAutoRecordEnabled: currentConfig.isAutoRecordEnabled,
+                    isAutoRecordEnabled: isAutoRecordEnabled,
                     username: sanitizedEditedUsername,
                     outputDirectory: outputDirectory,
                     framerate: framerate,
@@ -10107,7 +10146,9 @@ struct EditChannelView: View {
                     recordingHistory: currentConfig.recordingHistory,
                     isInvalid: currentConfig.isInvalid,
                     invalidReason: currentConfig.invalidReason,
-                    aliases: currentConfig.aliases
+                    bioMetadata: currentConfig.bioMetadata,
+                    aliases: currentConfig.aliases,
+                    breakScreenTemplate: currentConfig.breakScreenTemplate
                 )
                 
                 let resultingUsername = try await manager.updateChannel(username: username, newConfig: updatedConfig)

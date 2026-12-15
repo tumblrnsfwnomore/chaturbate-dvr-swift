@@ -2133,6 +2133,7 @@ actor Channel {
         config.maxSessionFilesize = newConfig.maxSessionFilesize
         config.bioMetadata = newConfig.bioMetadata
         config.aliases = newConfig.aliases
+        config.breakScreenTemplate = newConfig.breakScreenTemplate
         
         // Metadata refreshes call this with unchanged values; only log real changes while recording.
         let changed = previous.outputDirectory != config.outputDirectory
@@ -2145,8 +2146,17 @@ actor Channel {
             || previous.maxSessionFilesize != config.maxSessionFilesize
             || previous.bioMetadata != config.bioMetadata
             || previous.aliases != config.aliases
+            || previous.breakScreenTemplate != config.breakScreenTemplate
         if wasRecording && changed {
             addLog("Settings updated - changes will apply to next recording session")
+        }
+
+        if previous.isAutoRecordEnabled != newConfig.isAutoRecordEnabled {
+            if newConfig.isAutoRecordEnabled {
+                resume()
+            } else {
+                pause()
+            }
         }
     }
 
