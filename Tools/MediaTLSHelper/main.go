@@ -33,6 +33,7 @@ const (
 func main() {
 	transportName := flag.String("profile", "chrome", "TLS ClientHello profile")
 	readyFile := flag.String("ready-file", "", "optional file to receive the loopback URL")
+	parentPID := flag.Int("parent-pid", 0, "optional parent process ID; exit if the parent terminates")
 	flag.Parse()
 	if *transportName != "chrome" {
 		log.Fatalf("unsupported TLS profile %q", *transportName)
@@ -64,11 +65,20 @@ func main() {
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	parentExited := make(chan struct{})
+	if *parentPID > 0 {
+		go monitorParent(*parentPID, parentExited)
+	}
 	go func() {
-		<-stop
+		select {
+		case <-stop:
+		case <-parentExited:
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = server.Shutdown(ctx)
+		if err := server.Shutdown(ctx); err != nil {
+			_ = server.Close()
+		}
 	}()
 
 	readyURL := fmt.Sprintf("http://%s", listener.Addr())
@@ -79,9 +89,25 @@ func main() {
 			log.Fatalf("write ready file: %v", err)
 		}
 	}
+
 	if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+}
+
+func monitorParent(expectedPID int, exited chan<- struct{}) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for range ticker.C {
+		if parentProcessExited(expectedPID, syscall.Getppid()) {
+			close(exited)
+			return
+		}
+	}
+}
+
+func parentProcessExited(expectedPID, currentPID int) bool {
+	return currentPID != expectedPID
 }
 
 type http3UnavailableError struct{ err error }

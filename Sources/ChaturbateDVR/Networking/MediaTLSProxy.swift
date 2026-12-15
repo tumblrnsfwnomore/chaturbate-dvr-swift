@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 actor MediaTLSProxy {
     static let shared = MediaTLSProxy()
@@ -68,11 +69,14 @@ actor MediaTLSProxy {
         return FetchResult(data: data, statusCode: httpResponse.statusCode, headers: headers)
     }
 
-    func stop() {
-        process?.terminate()
+    func stop() async {
+        let helper = process
         process = nil
         baseURL = nil
         loggedProtocols.removeAll()
+        if let helper {
+            await terminateAndWait(helper)
+        }
     }
 
     private func startIfNeeded() async throws -> URL {
@@ -98,7 +102,11 @@ actor MediaTLSProxy {
 
         let helper = Process()
         helper.executableURL = executableURL
-        helper.arguments = ["--profile", "chrome", "--ready-file", readyFileURL.path]
+        helper.arguments = [
+            "--profile", "chrome",
+            "--ready-file", readyFileURL.path,
+            "--parent-pid", String(ProcessInfo.processInfo.processIdentifier)
+        ]
         helper.standardOutput = Pipe()
         helper.standardError = Pipe()
 
@@ -127,10 +135,36 @@ actor MediaTLSProxy {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
 
-        helper.terminate()
+        await terminateAndWait(helper)
         process = nil
         try await logStartFailure("helper startup timed out")
         throw ProxyError.helperStartFailed
+    }
+
+    private func terminateAndWait(_ helper: Process) async {
+        guard helper.isRunning else { return }
+        helper.terminate()
+        let deadline = Date().addingTimeInterval(2)
+        while helper.isRunning, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        guard helper.isRunning else { return }
+
+        await FileLogger.shared.log(
+            "[media-tls] helper did not exit after SIGTERM; sending SIGKILL",
+            level: "WARN"
+        )
+        if Darwin.kill(helper.processIdentifier, SIGKILL) != 0 {
+            await FileLogger.shared.log(
+                "[media-tls] helper SIGKILL failed",
+                level: "WARN"
+            )
+            return
+        }
+        let killDeadline = Date().addingTimeInterval(1)
+        while helper.isRunning, Date() < killDeadline {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
     }
 
     private func helperExecutableURL() -> URL? {

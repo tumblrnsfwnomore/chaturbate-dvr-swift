@@ -182,6 +182,18 @@ func TestAllowedMMCDNURL(t *testing.T) {
 	}
 }
 
+func TestParentProcessExitDetection(t *testing.T) {
+	if parentProcessExited(1234, 1234) {
+		t.Fatal("expected matching parent PID to remain alive")
+	}
+	if !parentProcessExited(1234, 1) {
+		t.Fatal("expected reparented child to detect parent exit")
+	}
+	if !parentProcessExited(1234, 5678) {
+		t.Fatal("expected changed parent PID to be treated as exit")
+	}
+}
+
 func TestHandlerRejectsUnsupportedRequests(t *testing.T) {
 	handler := newHandler(http.DefaultClient)
 
