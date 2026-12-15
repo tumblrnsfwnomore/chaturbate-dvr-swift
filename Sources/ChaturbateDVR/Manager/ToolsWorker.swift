@@ -14,11 +14,12 @@ struct ToolsScanRequest: Codable {
     let interval: Int
     let keywords: [String]
     var audit: ToolsAuditOptions? = nil
+    var errorReport: ErrorReportOptions? = nil
 }
 
 struct ToolsScanEvent: Codable {
     enum Kind: String, Codable {
-        case started, result, failure, fatal, audit
+        case started, result, failure, fatal, audit, errorReport
     }
 
     let kind: Kind
@@ -28,6 +29,7 @@ struct ToolsScanEvent: Codable {
     var processID: Int32?
     var report: String?
     var auditResult: OCRAuditResult?
+    var errorReportResult: ErrorReportResult?
 }
 
 enum ToolsWorker {
@@ -44,13 +46,20 @@ enum ToolsWorker {
             let data = FileHandle.standardInput.readDataToEndOfFile()
             let request = try JSONDecoder().decode(ToolsScanRequest.self, from: data)
             guard request.version == 1, request.jobs.count <= 500,
-                  (120...1800).contains(request.tail), (5...60).contains(request.interval) else {
+                  (120...1800).contains(request.tail), (5...60).contains(request.interval),
+                  !(request.audit != nil && request.errorReport != nil),
+                  (request.audit == nil && request.errorReport == nil) || request.jobs.isEmpty else {
                 throw ToolProcessError.invalidRequest
             }
             try emit(ToolsScanEvent(kind: .started, processID: getpid()))
             if let audit = request.audit {
                 let result = try OCRLogAudit.analyze(options: audit)
                 try emit(ToolsScanEvent(kind: .audit, report: result.text, auditResult: result))
+                return
+            }
+            if let options = request.errorReport {
+                let result = try ErrorReport.analyze(options: options)
+                try emit(ToolsScanEvent(kind: .errorReport, errorReportResult: result))
                 return
             }
             for job in request.jobs {

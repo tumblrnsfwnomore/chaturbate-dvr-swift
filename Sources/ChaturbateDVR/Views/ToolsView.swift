@@ -5,12 +5,14 @@ struct ToolsView: View {
     enum Tool: String, CaseIterable, Identifiable {
         case breakScreens = "Break screens"
         case ocrAudit = "OCR audit"
+        case errorReport = "Error report"
         var id: String { rawValue }
     }
 
     @ObservedObject var manager: ChannelManager
     @ObservedObject var scanner: BreakScreenScanModel
     @ObservedObject var audit: OCRAuditModel
+    @ObservedObject var errorReport: ErrorReportModel
     let channelNames: [String]
     let onOpenRecording: (String, String) -> Void
 
@@ -26,6 +28,12 @@ struct ToolsView: View {
     @State private var auditDays = 1
     @State private var auditAllSessions = false
     @State private var showOutcomes = true
+    @State private var errorReportDays = 1
+    @State private var errorReportAllSessions = false
+    @State private var showErrorCategories = true
+    @State private var showErrorChannels = false
+    @State private var showRecentErrors = true
+    @State private var showErrorTimeline = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -42,6 +50,7 @@ struct ToolsView: View {
             switch selectedTool {
             case .breakScreens: breakScreenView
             case .ocrAudit: auditView
+            case .errorReport: errorReportView
             }
         }
         .padding(16)
@@ -98,6 +107,137 @@ struct ToolsView: View {
         .padding(12)
         .frame(minWidth: 110, alignment: .leading)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: Error report
+
+    private var errorReportView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Summarize recognized errors and related activity. Reports include channel names, but not raw URLs, tokens, cookies, or file paths.")
+                .foregroundStyle(.secondary)
+            HStack {
+                Stepper("Last \(errorReportDays) day\(errorReportDays == 1 ? "" : "s")", value: $errorReportDays, in: 1...31)
+                    .fixedSize()
+                    .disabled(errorReport.isRunning)
+                Toggle("All sessions", isOn: $errorReportAllSessions)
+                    .help("Include every session in the period instead of only the newest one.")
+                    .disabled(errorReport.isRunning)
+                Spacer()
+                if let result = errorReport.result, errorReport.phase == .finished {
+                    Button("Copy Report") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(result.text, forType: .string)
+                    }
+                }
+                if errorReport.isRunning {
+                    ProgressView().controlSize(.small)
+                    Button("Cancel") { errorReport.cancel() }
+                } else {
+                    Button("Run Report") {
+                        errorReport.start(days: errorReportDays, allSessions: errorReportAllSessions)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            switch errorReport.phase {
+            case .idle:
+                ContentUnavailableView("No report yet", systemImage: "doc.text.magnifyingglass",
+                                       description: Text("Choose a period and run the report."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .running:
+                banner(icon: "hourglass", tint: .blue, title: "Reading application logs…")
+                Spacer()
+            case .cancelled:
+                banner(icon: "xmark.circle", tint: .orange, title: "Report cancelled")
+                Spacer()
+            case .failed(let message):
+                banner(icon: "exclamationmark.triangle.fill", tint: .red, title: "Report failed",
+                       detail: message)
+                Spacer()
+            case .finished:
+                if let result = errorReport.result {
+                    errorReportResultView(result)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func errorReportResultView(_ result: ErrorReportResult) -> some View {
+        if let notice = result.notice {
+            ContentUnavailableView("Nothing to report", systemImage: "doc.text.magnifyingglass",
+                                   description: Text(notice))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("\(result.scope) · Generated \(result.generated)")
+                        .font(.callout).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        statCard("Events", "\(result.eventCount)")
+                        statCard("Warnings and errors", "\(result.errorCount)",
+                                 tint: result.errorCount > 0 ? .orange : .primary)
+                    }
+                    ForEach(result.coverageNotes, id: \.self) { note in
+                        banner(icon: "exclamationmark.triangle", tint: .orange, title: "Limited coverage", detail: note)
+                    }
+                    Text("Related HTTP, relay, and player events can describe the same incident.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if result.errorCount == 0 {
+                        Label("No warnings or errors in this scope", systemImage: "checkmark.circle")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        DisclosureGroup("Warnings and errors by category", isExpanded: $showErrorCategories) {
+                            errorCountTable(result.categories, name: "Category")
+                        }
+                        if !result.channels.isEmpty {
+                            DisclosureGroup("Warnings and errors by channel (up to 50)", isExpanded: $showErrorChannels) {
+                                errorCountTable(result.channels, name: "Channel")
+                            }
+                        }
+                        DisclosureGroup("Recent warnings and errors (\(result.errors.count) of \(result.errorCount))",
+                                        isExpanded: $showRecentErrors) {
+                            errorEventTable(result.errors)
+                        }
+                    }
+                    DisclosureGroup("Recent timeline (\(result.timeline.count) of \(result.eventCount))",
+                                    isExpanded: $showErrorTimeline) {
+                        if result.timeline.isEmpty {
+                            Text("No recognized events in this scope.").foregroundStyle(.secondary)
+                        } else {
+                            errorEventTable(result.timeline)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    private func errorCountTable(_ counts: [ErrorReportResult.Count], name: String) -> some View {
+        Table(counts) {
+            TableColumn(name, value: \.name)
+            TableColumn("Count") { Text("\($0.count)") }.width(min: 60, ideal: 80, max: 100)
+        }
+        .frame(height: min(250, CGFloat(counts.count) * 24 + 36))
+    }
+
+    private func errorEventTable(_ events: [ErrorReportResult.Entry]) -> some View {
+        Table(events) {
+            TableColumn("Time", value: \.timestamp).width(min: 165, ideal: 175)
+            TableColumn("Channel") { Text($0.channel ?? "—") }.width(min: 90, ideal: 120)
+            TableColumn("Event") { event in
+                HStack {
+                    if event.isError {
+                        Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                    }
+                    Text(event.description).textSelection(.enabled).help(event.description)
+                }
+            }
+        }
+        .frame(height: min(360, CGFloat(events.count) * 24 + 36))
     }
 
     // MARK: OCR audit

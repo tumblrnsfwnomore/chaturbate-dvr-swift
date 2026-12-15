@@ -57,7 +57,7 @@ final class OCRAuditModel: ObservableObject {
                         lastRunAt = Date()
                     case .fatal:
                         throw ToolProcessError.failed(event.message ?? "unknown audit error")
-                    case .result, .failure:
+                    case .result, .failure, .errorReport:
                         throw ToolProcessError.failed("unexpected scan response")
                     }
                 }

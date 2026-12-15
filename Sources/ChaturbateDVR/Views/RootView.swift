@@ -22,6 +22,7 @@ struct RootView: View {
             appDelegate.gracefulShutdownHandler = { [manager] in
                 await BreakScreenScanModel.cancelAndWaitForShutdown()
                 await OCRAuditModel.cancelAndWaitForShutdown()
+                await ErrorReportModel.cancelAndWaitForShutdown()
                 await manager.shutdownForTermination()
             }
             appDelegate.terminationStatusProvider = { [manager] in
@@ -30,6 +31,7 @@ struct RootView: View {
             appDelegate.terminationCancellationHandler = { [manager] in
                 await BreakScreenScanModel.cancelAndWaitForShutdown()
                 await OCRAuditModel.cancelAndWaitForShutdown()
+                await ErrorReportModel.cancelAndWaitForShutdown()
                 await manager.cancelPendingWorkForTermination()
             }
         }
