@@ -22,7 +22,20 @@ struct ErrorReportResult: Codable {
         let isError: Bool
     }
 
+    struct Incident: Codable, Identifiable {
+        let id: String
+        let timestamp: String
+        let channel: String?
+        let summary: String
+        let cause: String
+        let evidence: [String]
+        let outcome: String
+        let suspectedLayer: String
+        let nextStep: String
+    }
+
     let text: String
+    let agentHandoff: String
     let eventCount: Int
     let errorCount: Int
     let scope: String
@@ -31,6 +44,7 @@ struct ErrorReportResult: Codable {
     let coverageNotes: [String]
     let categories: [Count]
     let channels: [Count]
+    let incidents: [Incident]
     let errors: [Entry]
     let timeline: [Entry]
 }
@@ -59,8 +73,10 @@ enum ErrorReport {
         let directory = URL(fileURLWithPath: options.logDirectory, isDirectory: true)
         guard FileManager.default.fileExists(atPath: directory.path) else {
             let notice = "No application logs found for the selected period."
-            return ErrorReportResult(text: notice, eventCount: 0, errorCount: 0, scope: scope, generated: "",
-                                     notice: notice, coverageNotes: [], categories: [], channels: [], errors: [], timeline: [])
+            return ErrorReportResult(text: notice, agentHandoff: "# ChaturbateDVR troubleshooting handoff\n\n\(notice)",
+                                     eventCount: 0, errorCount: 0, scope: scope, generated: "",
+                                     notice: notice, coverageNotes: [], categories: [], channels: [],
+                                     incidents: [], errors: [], timeline: [])
         }
         let dateFormatter = DateFormatter()
         dateFormatter.locale = Locale(identifier: "en_US_POSIX")
@@ -155,6 +171,7 @@ enum ErrorReport {
             $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
         }.prefix(50).map { ErrorReportResult.Count(name: $0.key, count: $0.value) }
         let generated = timestampFormatter.string(from: now)
+        let incidents = buildIncidents(Array(selected))
         var coverageNotes: [String] = []
         if truncated {
             coverageNotes.append("Coverage limited to the newest \(byteLimit) bytes of selected logs; older events may be missing.")
@@ -171,6 +188,18 @@ enum ErrorReport {
         lines.append(contentsOf: coverageNotes)
         lines.append("Recognized events and other warnings are included; unrecognized warning details are omitted for privacy.")
         lines.append("Related relay and player failures are separate events, not additional HTTP responses.")
+        if !incidents.isEmpty {
+            lines.append("")
+            lines.append("Likely incidents (grouped from related events):")
+            for incident in incidents.suffix(20) {
+                let channel = incident.channel.map { " [\($0)]" } ?? ""
+                lines.append("- \(incident.timestamp)\(channel) \(incident.summary)")
+                for evidence in incident.evidence {
+                    lines.append("  Evidence: \(evidence)")
+                }
+                lines.append("  Outcome: \(incident.outcome)")
+            }
+        }
         if !counts.isEmpty {
             lines.append("")
             lines.append("Warning/error events by category:")
@@ -210,11 +239,240 @@ enum ErrorReport {
                                         category: event.category, description: event.description, isError: event.isError)
             }
         }
-        return ErrorReportResult(text: lines.joined(separator: "\n"), eventCount: selected.count, errorCount: errors.count,
+        let agentHandoff = buildAgentHandoff(
+            scope: scope,
+            generated: generated,
+            events: Array(selected),
+            errors: Array(errors),
+            categories: categories,
+            incidents: incidents,
+            coverageNotes: coverageNotes
+        )
+        return ErrorReportResult(text: lines.joined(separator: "\n"), agentHandoff: agentHandoff,
+                                 eventCount: selected.count, errorCount: errors.count,
                                  scope: scope, generated: generated, notice: nil, coverageNotes: coverageNotes,
-                                 categories: categories, channels: channels,
+                                 categories: categories, channels: channels, incidents: incidents,
                                  errors: entries(Array(errors.suffix(100))),
                                  timeline: entries(Array(selected.suffix(maximumTimelineEvents))))
+    }
+
+    private static func buildIncidents(_ events: [Event]) -> [ErrorReportResult.Incident] {
+        var incidents: [ErrorReportResult.Incident] = []
+        var consumed = Set<Int>()
+
+        for (index, event) in events.enumerated() {
+            guard !consumed.contains(index),
+                  let channel = event.channel,
+                  event.isError,
+                  event.category == "HTTP 403" || event.category == "HTTP 404",
+                  let reason = mediaFailureReason(in: event.description) else {
+                continue
+            }
+
+            var anchorIndexes = [index]
+            for candidateIndex in events.indices where candidateIndex > index {
+                let candidate = events[candidateIndex]
+                guard candidate.date.timeIntervalSince(event.date) <= 5 else { break }
+                if candidate.channel == channel,
+                   mediaFailureReason(in: candidate.description) == reason {
+                    anchorIndexes.append(candidateIndex)
+                }
+            }
+            consumed.formUnion(anchorIndexes)
+
+            let lastAnchorDate = events[anchorIndexes.last!].date
+            let nearbyEnd = lastAnchorDate.addingTimeInterval(10)
+            let nearby = events[index...].prefix {
+                $0.date <= nearbyEnd
+            }.filter { $0.channel == channel }
+            let responses = anchorIndexes.count
+            let duration = Int((lastAnchorDate.timeIntervalSince(event.date) * 1000).rounded())
+            let repeated = responses > 1 ? "\(responses) responses in \(duration)ms" : "one response"
+            var evidence = [
+                "HTTP \(event.category.dropFirst(5)) returned w3: \(reason) (\(repeated))"
+            ]
+            if let relay = nearby.first(where: {
+                $0.category == "Relay" && $0.description.contains("recording")
+            }) {
+                evidence.append(relay.description)
+            }
+            if let exit = nearby.first(where: {
+                $0.category == "Recording" && $0.description.contains("exited status=")
+            }) {
+                evidence.append(exit.description)
+            }
+            if nearby.contains(where: { $0.category == "Thumbnail" }) {
+                evidence.append("Thumbnail extraction failed for the same source")
+            }
+            if nearby.contains(where: { $0.description.contains("Discarding empty recording") }) {
+                evidence.append("The failed recording contained no media and was discarded")
+            }
+
+            let isRecordingIncident = nearby.contains {
+                $0.category == "Relay" && $0.description.contains("recording")
+                    || $0.category == "Recording"
+            }
+            let futureEnd = event.date.addingTimeInterval(5 * 60)
+            let future = events.dropFirst(index + 1).prefix {
+                $0.date <= futureEnd
+            }.filter { $0.channel == channel }
+            let outcome: String
+            if isRecordingIncident,
+               let restarted = future.first(where: { $0.description == "Recording started" }) {
+                outcome = "Recording restarted \(elapsedDescription(from: event.date, to: restarted.date)) later."
+            } else if let thumbnail = future.first(where: { $0.description == "Thumbnail updated" }) {
+                outcome = "Thumbnail generation recovered \(elapsedDescription(from: event.date, to: thumbnail.date)) later."
+            } else if future.contains(where: { $0.description == "Recording started" }) {
+                outcome = "Recording proceeded; the failed thumbnail did not stop recording."
+            } else if future.contains(where: { $0.description.contains("Recording finalized") }) {
+                outcome = "Existing recording data finalized; no persisted-media loss was reported."
+            } else {
+                outcome = isRecordingIncident
+                    ? "No successful recording restart was observed within five minutes."
+                    : "No recovery was observed within five minutes."
+            }
+
+            let summary = switch reason {
+            case "stream_missed":
+                "CDN reports that the video/audio stream no longer exists"
+            case "session_missed":
+                "CDN reports that the recording media session ended"
+            case "viewer_restricted":
+                "CDN rejected or expired access to the recording media session"
+            case "session_duplicated":
+                "CDN detected a competing media session for the same source"
+            case "cache_expired":
+                "CDN playlist cache expired"
+            default:
+                "CDN rejected media access"
+            }
+            let suspectedLayer: String
+            let nextStep: String
+            switch reason {
+            case "stream_missed":
+                suspectedLayer = "HLS relay and recording recovery"
+                nextStep = "Verify 404 w3: stream_missed immediately latches the recording relay and forces source refresh before another ffmpeg start."
+            case "session_missed":
+                suspectedLayer = "Media session lifecycle and signed-source refresh"
+                nextStep = "Compare the ended recording source ID with the next acquired source ID; verify a fresh source is used without reusing the same CDN stream identity."
+            case "viewer_restricted":
+                suspectedLayer = "Media authentication/session access"
+                nextStep = "Check whether the source was refreshed before the 403 and whether another player, thumbnail, or recording consumer was using the same source."
+            case "session_duplicated":
+                suspectedLayer = "Concurrent stream consumers"
+                nextStep = "Correlate source IDs for player, thumbnail, and recording activity; run the player-only diagnostic mode to isolate thumbnail duplication."
+            case "cache_expired":
+                suspectedLayer = "HLS playlist and cache refresh"
+                nextStep = "Verify the relay stops forwarding the expired playlist and recording refreshes the master/media playlist before retrying."
+            default:
+                suspectedLayer = "Media HTTP classification"
+                nextStep = "Confirm the app distinguishes terminal per-stream access failures from retryable transport and server errors."
+            }
+            incidents.append(ErrorReportResult.Incident(
+                id: "\(event.timestamp)-\(channel)-\(reason)",
+                timestamp: event.timestamp,
+                channel: channel,
+                summary: summary,
+                cause: reason,
+                evidence: Array(evidence.prefix(5)),
+                outcome: outcome,
+                suspectedLayer: suspectedLayer,
+                nextStep: nextStep
+            ))
+        }
+        return incidents
+    }
+
+    private static func buildAgentHandoff(
+        scope: String,
+        generated: String,
+        events: [Event],
+        errors: [Event],
+        categories: [ErrorReportResult.Count],
+        incidents: [ErrorReportResult.Incident],
+        coverageNotes: [String]
+    ) -> String {
+        var lines = [
+            "# ChaturbateDVR troubleshooting handoff",
+            "",
+            "Diagnose the failures below, identify the highest-confidence root cause, inspect the named subsystems in the repository, and propose or implement a focused fix. Do not infer private data from redactions.",
+            "",
+            "## Run context",
+            "- Scope: \(scope)",
+            "- Generated: \(generated) (local time)",
+            "- Recognized events: \(events.count)",
+            "- Warning/error events: \(errors.count)"
+        ]
+        if let launch = events.last(where: \.isLaunch) {
+            lines.append("- Build/session: \(launch.description)")
+        }
+        if !coverageNotes.isEmpty {
+            lines.append("- Coverage notes: \(coverageNotes.joined(separator: " "))")
+        }
+        lines.append("- Privacy: raw URLs, query strings, cookies, tokens, local paths, and unrecognized warning details are intentionally excluded.")
+        lines.append("")
+        lines.append("## Failure summary")
+        if categories.isEmpty {
+            lines.append("No warning/error categories were recognized.")
+        } else {
+            for item in categories {
+                lines.append("- \(item.name): \(item.count)")
+            }
+        }
+        lines.append("")
+        lines.append("## Grouped incidents")
+        if incidents.isEmpty {
+            lines.append("No recognized media incidents could be grouped. Use the sanitized event sequence below.")
+        } else {
+            for (index, incident) in incidents.enumerated() {
+                lines.append("")
+                lines.append("### Incident \(index + 1): \(incident.summary)")
+                lines.append("- Time: \(incident.timestamp)")
+                if let channel = incident.channel {
+                    lines.append("- Channel: \(channel)")
+                }
+                lines.append("- Upstream reason: `\(incident.cause)`")
+                lines.append("- Suspected layer: \(incident.suspectedLayer)")
+                lines.append("- Evidence:")
+                for evidence in incident.evidence {
+                    lines.append("  - \(evidence)")
+                }
+                lines.append("- Observed outcome: \(incident.outcome)")
+                lines.append("- Inspect next: \(incident.nextStep)")
+            }
+        }
+        lines.append("")
+        lines.append("## Sanitized recent warning/error sequence")
+        if errors.isEmpty {
+            lines.append("No warning/error events were recognized.")
+        } else {
+            for event in errors.suffix(100) {
+                let channel = event.channel.map { " [\($0)]" } ?? ""
+                lines.append("- \(event.timestamp)\(channel) \(event.category): \(event.description)")
+            }
+        }
+        lines.append("")
+        lines.append("## Troubleshooting guidance")
+        lines.append("- Separate initiating HTTP/transport failures from downstream relay, player, thumbnail, and ffmpeg symptoms.")
+        lines.append("- Prioritize repeated causes on one channel, process exits, discarded output, and missing recovery over isolated best-effort thumbnail failures.")
+        lines.append("- Verify cleanup/cancellation behavior and recording-file integrity when changing recovery logic.")
+        lines.append("- Add focused regression tests for the exact status/body combination and the observed recovery transition.")
+        lines.append("")
+        lines.append("## Requested answer")
+        lines.append("State the most likely root cause, confidence and missing evidence, the smallest safe fix, and which tests or log fields would validate it.")
+        return lines.joined(separator: "\n")
+    }
+
+    private static func mediaFailureReason(in description: String) -> String? {
+        [
+            "stream_missed", "session_missed", "viewer_restricted",
+            "session_duplicated", "cache_expired", "claims_denied"
+        ].first { description.contains("(\($0))") }
+    }
+
+    private static func elapsedDescription(from start: Date, to end: Date) -> String {
+        let seconds = max(0, Int(end.timeIntervalSince(start).rounded()))
+        return seconds >= 60 ? "\(seconds / 60)m \(seconds % 60)s" : "\(seconds)s"
     }
 
     private static func match(_ pattern: String, _ text: String) -> String? {
@@ -231,7 +489,8 @@ enum ErrorReport {
                 "Attempting to refresh thumbnail from live stream", "Live thumbnail: ✓ updated",
                 "Starting to record", "Recording slot acquired", "Recording file created", "Stopped recording",
                 "Single-pass ffmpeg started", "Single-pass ffmpeg exited", "unavailable from CDN",
-                "[recording] finalized", "Background check: channel is now online",
+                "Recording media session ended", "Discarding empty recording file",
+                "Stream setup returned", "[recording] finalized", "Background check: channel is now online",
                 "Channel is offline, trying again", "[media-tls] successful media request using HTTP/"
               ].contains(where: line.contains) else { return nil }
         let time = String(line.prefix(12))
@@ -276,7 +535,10 @@ enum ErrorReport {
         if line.contains("[http] status="),
            let code = match(#"status=([0-9]{3})"#, line),
            let status = Int(code), status >= 400 {
-            let reasons = ["session_duplicated", "session_missed", "claims_denied", "viewer_restricted"]
+            let reasons = [
+                "stream_missed", "session_duplicated", "session_missed",
+                "claims_denied", "viewer_restricted", "cache_expired"
+            ]
             let reason = reasons.first { line.contains("body=\"w3: \($0)\"") }
             let detail = reason.map { " (\($0))" } ?? ""
             return event("HTTP \(code)", "HTTP \(code)\(detail)", error: true)
@@ -287,7 +549,10 @@ enum ErrorReport {
         }
         if line.contains("[hls-relay] upstream") {
             let consumer = match(#"consumer=(player|recording|unspecified)"#, line).map { " \($0)" } ?? ""
-            return event("Relay", "HLS relay\(consumer) upstream failure", error: true)
+            if let status = match(#"upstream returned HTTP ([0-9]{3})"#, line) {
+                return event("Relay", "HLS relay\(consumer) received upstream HTTP \(status)", error: true)
+            }
+            return event("Relay", "HLS relay\(consumer) upstream request failed", error: true)
         }
         if line.contains("[stream] HTML fallback failed; keeping XHR classification") {
             return nil
@@ -333,6 +598,9 @@ enum ErrorReport {
             ("Recording file created", "Recording file created"),
             ("Stopped recording", "Recording stopped"),
             ("Single-pass ffmpeg started", "Recording started"),
+            ("Recording media session ended", "Recording media session ended"),
+            ("Discarding empty recording file", "Discarding empty recording"),
+            ("Stream setup returned offline/private, refreshing stream source and retrying once", "Recording source refreshed"),
             ("[recording] finalized", "Recording finalized"),
             ("Background check: channel is now online", "Channel reported online"),
             ("Channel is offline, trying again", "Channel reported offline")
@@ -360,6 +628,13 @@ enum ErrorReport {
                 transport = "unknown"
             }
             return event("Transport", "Media HTTP 403 transport: \(transport)")
+        }
+        if line.contains("watchdog: Offline thumbnail backfill appears stale"),
+           let seconds = match(#"last heartbeat ([0-9]+)s ago"#, line) {
+            return event("Worker", "Offline thumbnail backfill heartbeat stale for \(seconds)s", error: true)
+        }
+        if line.contains("watchdog: restarting Offline thumbnail backfill") {
+            return event("Worker", "Offline thumbnail backfill restarted")
         }
         if line.contains("[WARN]") || line.contains("[ERROR]") {
             let subsystem = ["recording", "manager", "webserver", "media-tls", "http", "preview"]

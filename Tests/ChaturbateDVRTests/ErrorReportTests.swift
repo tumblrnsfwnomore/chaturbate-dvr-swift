@@ -37,12 +37,16 @@ final class ErrorReportTests: XCTestCase {
         XCTAssertFalse(latest.text.contains("oldchannel"))
         XCTAssertTrue(latest.text.contains("[fixture] HTTP 403 (session_duplicated)"))
         XCTAssertTrue(latest.text.contains("[fixture] Media HTTP 403 transport: HTTP/3"))
-        XCTAssertTrue(latest.text.contains("HLS relay player upstream failure"))
+        XCTAssertTrue(latest.text.contains("HLS relay player upstream request failed"))
         XCTAssertTrue(latest.text.contains("Player failed code=-1008"))
         XCTAssertTrue(latest.text.contains("Player recovery received a URL"))
         XCTAssertTrue(latest.text.contains("Player ready"))
         XCTAssertTrue(latest.text.contains("source=12345678-1234-1234-1234-123456789ABC"))
         XCTAssertTrue(latest.text.contains("HTTP 429; global backoff delay=10s"))
+        XCTAssertEqual(latest.incidents.first?.cause, "session_duplicated")
+        XCTAssertTrue(latest.agentHandoff.contains("## Grouped incidents"))
+        XCTAssertTrue(latest.agentHandoff.contains("## Requested answer"))
+        XCTAssertTrue(latest.agentHandoff.contains("Suspected layer: Concurrent stream consumers"))
         XCTAssertFalse(latest.text.contains("HTML fallback failed"))
         XCTAssertTrue(latest.text.contains("HTML fallback request failed; initial classification retained"))
         XCTAssertEqual(latest.categories.first(where: { $0.name == "Status fallback" })?.count, 1)
@@ -65,6 +69,33 @@ final class ErrorReportTests: XCTestCase {
         )
         XCTAssertTrue(all.text.contains("oldchannel"))
         XCTAssertEqual(all.errorCount, 7)
+    }
+
+    func testAgentHandoffGroupsRepeatedStreamMissedAndRecovery() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try """
+        15:00:00.000 [INFO] [app] launched v1.0 · fixture-20261214-1500
+        15:01:00.000 [WARN] [http] status=404 path=edge.test/v1/origin.fixture.stream/chunklist.m3u8 body="w3: stream_missed"
+        15:01:00.050 [WARN] [http] status=404 path=edge.test/v1/origin.fixture.stream/chunklist.m3u8 body="w3: stream_missed"
+        15:01:00.060 [WARN] [fixture] [hls-relay] upstream returned HTTP 404 consumer=recording
+        15:01:01.000 [INFO] [fixture] Single-pass ffmpeg exited with status 0
+        15:01:02.000 [INFO] [fixture] Single-pass ffmpeg started; preview output sampling every 5s
+
+        """.write(to: directory.appendingPathComponent("chaturbate-dvr-2026-12-14.log"), atomically: true, encoding: .utf8)
+        let report = try ErrorReport.analyze(
+            options: ErrorReportOptions(logDirectory: directory.path, days: 1, allSessions: true),
+            now: date("2026-12-14 16:00:00.000")
+        )
+        let incident = try XCTUnwrap(report.incidents.first)
+        XCTAssertEqual(incident.cause, "stream_missed")
+        XCTAssertEqual(incident.channel, "fixture")
+        XCTAssertTrue(incident.evidence.contains(where: { $0.contains("2 responses in 50ms") }))
+        XCTAssertTrue(incident.evidence.contains("Recording process exited status=0"))
+        XCTAssertTrue(incident.outcome.contains("Recording restarted 2s later"))
+        XCTAssertTrue(report.agentHandoff.contains("Inspect next: Verify 404 w3: stream_missed"))
+        XCTAssertFalse(report.agentHandoff.contains("edge.test"))
     }
 
     func testRollingCutoffAndTruncatedCoverageAreExplicit() throws {

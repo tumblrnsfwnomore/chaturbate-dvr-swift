@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 struct ToolsView: View {
     enum Tool: String, CaseIterable, Identifiable {
@@ -32,6 +33,7 @@ struct ToolsView: View {
     @State private var errorReportAllSessions = false
     @State private var showErrorCategories = true
     @State private var showErrorChannels = false
+    @State private var showIncidents = true
     @State private var showRecentErrors = true
     @State private var showErrorTimeline = false
 
@@ -124,7 +126,12 @@ struct ToolsView: View {
                     .disabled(errorReport.isRunning)
                 Spacer()
                 if let result = errorReport.result, errorReport.phase == .finished {
-                    Button("Copy Report") {
+                    Button("Copy Agent Handoff") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(result.agentHandoff, forType: .string)
+                    }
+                    Button("Save Handoff…") { saveAgentHandoff(result.agentHandoff) }
+                    Button("Copy Plain Report") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(result.text, forType: .string)
                     }
@@ -184,6 +191,31 @@ struct ToolsView: View {
                     }
                     Text("Related HTTP, relay, and player events can describe the same incident.")
                         .font(.caption).foregroundStyle(.secondary)
+                    if !result.incidents.isEmpty {
+                        DisclosureGroup("Likely incidents", isExpanded: $showIncidents) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                ForEach(result.incidents.suffix(20)) { incident in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(incident.channel.map { "\($0) · " } ?? "" + incident.summary)
+                                            .fontWeight(.medium)
+                                        Text(incident.timestamp)
+                                            .font(.caption).foregroundStyle(.secondary)
+                                        ForEach(incident.evidence, id: \.self) { item in
+                                            Label(item, systemImage: "chevron.right")
+                                                .font(.caption)
+                                        }
+                                        Label(incident.outcome, systemImage: "arrow.uturn.right")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    if incident.id != result.incidents.suffix(20).last?.id {
+                                        Divider()
+                                    }
+                                }
+                            }
+                            .padding(.top, 6)
+                        }
+                    }
                     if result.errorCount == 0 {
                         Label("No warnings or errors in this scope", systemImage: "checkmark.circle")
                             .foregroundStyle(.secondary)
@@ -222,6 +254,27 @@ struct ToolsView: View {
             TableColumn("Count") { Text("\($0.count)") }.width(min: 60, ideal: 80, max: 100)
         }
         .frame(height: min(250, CGFloat(counts.count) * 24 + 36))
+    }
+
+    private func saveAgentHandoff(_ text: String) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "chaturbate-dvr-troubleshooting-handoff.md"
+        if let markdownType = UTType(filenameExtension: "md") {
+            panel.allowedContentTypes = [markdownType]
+        }
+        panel.canCreateDirectories = true
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try text.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "Could not save troubleshooting handoff"
+                alert.informativeText = error.localizedDescription
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+        }
     }
 
     private func errorEventTable(_ events: [ErrorReportResult.Entry]) -> some View {
