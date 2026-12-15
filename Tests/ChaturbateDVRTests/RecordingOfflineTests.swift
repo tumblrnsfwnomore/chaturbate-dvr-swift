@@ -192,6 +192,44 @@ final class RecordingOfflineTests: XCTestCase {
         }
     }
 
+    func testHTTP429IsReportedAsRateLimitAndStartsCooldown() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setHTTPStatus(429)
+        let backoff = HTTPRequestBackoff(baseDelay: 10, maximumDelay: 300)
+        let client = HTTPClient(config: AppConfig(), backoff: backoff)
+
+        do {
+            _ = try await client.getData("http://127.0.0.1:\(port)/room")
+            XCTFail("Expected a rate limit error")
+        } catch ChaturbateError.rateLimited {
+            let state = await backoff.state()
+            XCTAssertEqual(state.consecutiveFailureRounds, 1)
+        } catch {
+            XCTFail("Expected rateLimited, got \(error)")
+        }
+    }
+
+    func testMedia403IsNotReportedAsCloudflareBlock() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setHTTPStatus(403)
+        let backoff = HTTPRequestBackoff(baseDelay: 10, maximumDelay: 300)
+        let client = HTTPClient(config: AppConfig(), backoff: backoff)
+
+        do {
+            _ = try await client.getData("http://127.0.0.1:\(port)/playlist.m3u8")
+            XCTFail("Expected a media error")
+        } catch ChaturbateError.mediaForbidden {
+            let state = await backoff.state()
+            XCTAssertEqual(state.consecutiveFailureRounds, 0)
+        } catch {
+            XCTFail("Expected media network error, got \(error)")
+        }
+    }
+
     func testPrivateRoomIsKeptDistinctFromOffline() async throws {
         let server = try RoomStatusServer()
         let port = try await server.start()
@@ -257,6 +295,82 @@ final class RecordingOfflineTests: XCTestCase {
         let stream = try await client.getStream(username: "public-room")
         XCTAssertFalse(stream.hlsSource.isEmpty)
         XCTAssertTrue(server.cookieHeaders().allSatisfy { $0.isEmpty })
+    }
+
+    func testPausedStatusProbeDoesNotRequestHTMLFallback() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setOnline(false)
+
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:\(port)/"
+        let client = ChaturbateClient(config: config)
+
+        do {
+            _ = try await client.getStream(
+                username: "offline-room",
+                allowHTMLFallback: false
+            )
+            XCTFail("Expected an offline channel")
+        } catch ChaturbateError.channelOffline {
+            XCTAssertEqual(server.cookieHeaders().count, 1)
+        } catch {
+            XCTFail("Expected channelOffline, got \(error)")
+        }
+    }
+
+    func testPlaybackRefreshDoesNotReuseCachedSourceAfterOfflineProbe() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setOnline()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:\(port)/"
+        let channel = Channel(
+            config: ChannelConfig(isAutoRecordEnabled: false, username: "fixture"),
+            appConfig: config,
+            requestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingRequestCoordinator: RequestCoordinator(maxConcurrent: 1),
+            recordingCoordinator: RecordingCoordinator(maxConcurrent: 1),
+            manualRecordingSlotManager: ManualRecordingSlotManager(),
+            recordingLedger: RecordingLedger(appFolder: folder)
+        )
+        await channel.refreshPausedOnlineStatus(bypassRateLimit: true)
+        let initial = await channel.getInfo()
+        XCTAssertTrue(initial.isOnline)
+        XCTAssertNotNil(initial.liveStreamURL)
+
+        server.setOnline(false)
+        let failedRefresh = await channel.refreshLiveStreamURLForPlayback()
+        XCTAssertNil(failedRefresh)
+        let afterFailure = await channel.getInfo()
+        XCTAssertTrue(afterFailure.isOnline)
+        XCTAssertEqual(afterFailure.liveStreamURL, initial.liveStreamURL)
+
+        server.setOnline()
+        let fresh = await channel.refreshLiveStreamURLForPlayback()
+        XCTAssertNotNil(fresh)
+        await channel.shutdownForTermination()
+    }
+
+    func testPausedStatusProbeConfirmsBannedXHRWithHTML() async throws {
+        let server = try RoomStatusServer()
+        let port = try await server.start()
+        defer { server.stop() }
+        server.setOnline()
+        server.setBanned()
+        server.setBannedOnlyForXHR()
+        var config = AppConfig()
+        config.domain = "http://127.0.0.1:\(port)/"
+        let client = ChaturbateClient(config: config)
+
+        let stream = try await client.getStream(username: "room", allowHTMLFallback: false)
+        XCTAssertFalse(stream.hlsSource.isEmpty)
+        XCTAssertEqual(server.cookieHeaders().count, 2)
     }
 
     func testAwayRoomIsKeptDistinctFromOffline() async throws {
@@ -417,6 +531,8 @@ final class RecordingOfflineTests: XCTestCase {
         XCTAssertFalse(HTTPClient.isMediaURL(URL(string: "https://chaturbate.example/roomname")))
         XCTAssertTrue(HTTPClient.isViewerRestricted("w3: viewer_restricted\n"))
         XCTAssertFalse(HTTPClient.isViewerRestricted("w3: Forbidden"))
+        XCTAssertTrue(HTTPClient.isSessionMissed("w3: session_missed\n"))
+        XCTAssertFalse(HTTPClient.isSessionMissed("w3: session_duplicated"))
         XCTAssertTrue(HTTPClient.shouldAttachSessionCookies(
             to: URL(string: "https://chaturbate.com/room/")!,
             appDomain: "https://chaturbate.com/"
@@ -469,6 +585,8 @@ final class RecordingOfflineTests: XCTestCase {
         let server = try RoomStatusServer()
         let port = try await server.start()
         defer { server.stop() }
+        let appFolder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: appFolder) }
 
         var appConfig = AppConfig()
         appConfig.domain = "http://127.0.0.1:\(port)/"
@@ -480,7 +598,7 @@ final class RecordingOfflineTests: XCTestCase {
             recordingRequestCoordinator: RequestCoordinator(maxConcurrent: 2),
             recordingCoordinator: RecordingCoordinator(maxConcurrent: 1),
             manualRecordingSlotManager: ManualRecordingSlotManager(),
-            recordingLedger: RecordingLedger(appFolder: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+            recordingLedger: RecordingLedger(appFolder: appFolder)
         )
 
         server.setOnline()
@@ -495,9 +613,10 @@ final class RecordingOfflineTests: XCTestCase {
         XCTAssertTrue(offline)
         let offlineInfo = await channel.getInfo()
         XCTAssertFalse(offlineInfo.isOnline)
+        XCTAssertFalse(offlineInfo.isChecking)
 
         server.setOnline()
-        await channel.refreshChannelStatus()
+        await channel.refreshPausedOnlineStatus(bypassRateLimit: true)
         let online = await waitForChannel(channel) { $0.isOnline }
         XCTAssertTrue(online)
         try await Task.sleep(nanoseconds: 300_000_000)

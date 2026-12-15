@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,9 +14,12 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
 )
@@ -34,7 +38,13 @@ func main() {
 		log.Fatalf("unsupported TLS profile %q", *transportName)
 	}
 
-	transport := newBrowserTransport()
+	http3Transport := newHTTP3Transport()
+	defer http3Transport.Close()
+	transport := &mediaTransport{
+		http3:            http3Transport,
+		http2:            newBrowserTransport(),
+		unavailableUntil: make(map[string]time.Time),
+	}
 	upstream := &http.Client{
 		Transport: transport,
 		Timeout:   30 * time.Second,
@@ -72,6 +82,67 @@ func main() {
 	if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+}
+
+type http3UnavailableError struct{ err error }
+
+func (e *http3UnavailableError) Error() string { return e.err.Error() }
+func (e *http3UnavailableError) Unwrap() error { return e.err }
+
+func newHTTP3Transport() *http3.Transport {
+	return &http3.Transport{
+		QUICConfig: &quic.Config{HandshakeIdleTimeout: 3 * time.Second},
+		Dial: func(ctx context.Context, addr string, tlsConfig *tls.Config, config *quic.Config) (*quic.Conn, error) {
+			conn, err := quic.DialAddr(ctx, addr, tlsConfig, config)
+			if err == nil || ctx.Err() != nil {
+				return conn, err
+			}
+			var timeout *quic.HandshakeTimeoutError
+			var networkError *net.OpError
+			var versionError *quic.VersionNegotiationError
+			var transportError *quic.TransportError
+			if errors.As(err, &timeout) || errors.As(err, &networkError) ||
+				errors.As(err, &versionError) ||
+				(errors.As(err, &transportError) && transportError.ErrorCode == quic.ConnectionRefused) {
+				return nil, &http3UnavailableError{err: err}
+			}
+			return nil, err
+		},
+	}
+}
+
+type mediaTransport struct {
+	http3            http.RoundTripper
+	http2            http.RoundTripper
+	mu               sync.Mutex
+	unavailableUntil map[string]time.Time
+}
+
+func (t *mediaTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	host := request.URL.Host
+	t.mu.Lock()
+	until := t.unavailableUntil[host]
+	if !until.After(time.Now()) {
+		delete(t.unavailableUntil, host)
+	}
+	t.mu.Unlock()
+	if until.After(time.Now()) {
+		return t.http2.RoundTrip(request)
+	}
+
+	response, err := t.http3.RoundTrip(request)
+	if err == nil {
+		return response, nil
+	}
+	var unavailable *http3UnavailableError
+	if request.Context().Err() != nil || !errors.As(err, &unavailable) {
+		return nil, err
+	}
+
+	t.mu.Lock()
+	t.unavailableUntil[host] = time.Now().Add(5 * time.Minute)
+	t.mu.Unlock()
+	return t.http2.RoundTrip(request)
 }
 
 func newBrowserTransport() *http2.Transport {
@@ -127,6 +198,7 @@ func newHandler(upstream *http.Client) http.Handler {
 		request.Header.Set("User-Agent", chromeUserAgent)
 		request.Header.Set("Origin", originURL)
 		request.Header.Set("Referer", originURL+"/")
+		request.Header.Set("X-Requested-With", "XMLHttpRequest")
 		request.Header.Set("Accept", "application/vnd.apple.mpegurl, application/x-mpegURL, video/mp2t, video/mp4, */*")
 		request.Header.Set("Cache-Control", "no-cache")
 		request.Header.Set("Pragma", "no-cache")
@@ -144,6 +216,8 @@ func newHandler(upstream *http.Client) http.Handler {
 		copyHeader(w.Header(), "Content-Type", response.Header)
 		copyHeader(w.Header(), "Content-Length", response.Header)
 		copyHeader(w.Header(), "Content-Range", response.Header)
+		copyHeader(w.Header(), "Retry-After", response.Header)
+		w.Header().Set("X-Media-Upstream-Protocol", response.Proto)
 		w.WriteHeader(response.StatusCode)
 		_, _ = io.Copy(w, response.Body)
 	})

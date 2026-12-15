@@ -24,9 +24,17 @@ actor ChaturbateClient {
     }
     
     func getStream(username: String) async throws -> Stream {
+        try await getStream(username: username, allowHTMLFallback: true)
+    }
+
+    func getStream(username: String, allowHTMLFallback: Bool) async throws -> Stream {
+        let stream: Stream
         do {
-            let stream = try await fetchStream(username: username, client: anonymousHTTPClient)
-            return stream
+            stream = try await fetchStream(
+                username: username,
+                client: anonymousHTTPClient,
+                allowHTMLFallback: allowHTMLFallback
+            )
         } catch {
             guard config.isAuthenticated(),
                   let cbError = error as? ChaturbateError,
@@ -37,11 +45,23 @@ actor ChaturbateClient {
                 "[stream] Anonymous probe requires account access; retrying with authenticated session",
                 channel: username
             )
-            return try await fetchStream(username: username, client: httpClient)
+            stream = try await fetchStream(
+                username: username,
+                client: httpClient,
+                allowHTMLFallback: allowHTMLFallback
+            )
         }
+        if StreamSessionDiagnostics.enabled {
+            await StreamSessionDiagnostics.shared.event("source_acquired", channel: username, source: stream.hlsSource)
+        }
+        return stream
     }
 
-    private func fetchStream(username: String, client: HTTPClient) async throws -> Stream {
+    private func fetchStream(
+        username: String,
+        client: HTTPClient,
+        allowHTMLFallback: Bool
+    ) async throws -> Stream {
         let url = "\(config.domain)\(username)"
         let (data, statusCode) = try await client.getDataWithStatus(url)
 
@@ -53,14 +73,26 @@ actor ChaturbateClient {
         do {
             return try parseStream(body)
         } catch let cbError as ChaturbateError {
+            if !allowHTMLFallback {
+                guard case .channelBanned = cbError else { throw cbError }
+            }
             guard shouldTryHTMLFallback(for: cbError) else {
                 throw cbError
             }
 
             await FileLogger.shared.log("[stream] XHR probe classified as \(cbError.localizedDescription); retrying with HTML", channel: username)
 
+            let htmlBody: String
             do {
-                let htmlBody = try await client.getHTML(url)
+                htmlBody = try await client.getHTML(url)
+            } catch ChaturbateError.rateLimited {
+                throw ChaturbateError.rateLimited
+            } catch {
+                await FileLogger.shared.log("[stream] HTML fallback request failed; keeping XHR classification", channel: username, level: "WARN")
+                throw cbError
+            }
+
+            do {
                 let stream = try parseStream(htmlBody)
                 await FileLogger.shared.log("[stream] HTML fallback succeeded", channel: username)
                 return stream

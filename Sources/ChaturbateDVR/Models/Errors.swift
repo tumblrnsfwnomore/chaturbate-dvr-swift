@@ -7,6 +7,9 @@ enum ChaturbateError: LocalizedError {
     case channelOffline
     case authenticationRequired
     case streamAccessExpired
+    case mediaForbidden
+    case sessionMissed
+    case rateLimited
     case cloudflareBlocked
     case ageVerification
     case privateStream
@@ -34,6 +37,12 @@ enum ChaturbateError: LocalizedError {
             return "Authentication required (session expired)"
         case .streamAccessExpired:
             return "Stream access expired"
+        case .mediaForbidden:
+            return "Media server returned HTTP 403"
+        case .sessionMissed:
+            return "Media server reported the stream session ended (session_missed)"
+        case .rateLimited:
+            return "Server rate limit reached (HTTP 429)"
         case .cloudflareBlocked:
             return "Channel was blocked by Cloudflare"
         case .ageVerification:

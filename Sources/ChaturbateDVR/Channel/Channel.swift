@@ -4,6 +4,30 @@ import AppKit
 import Vision
 import Darwin
 
+actor PausedPreviewBackoff {
+    private var inFlight = false
+    private var blockedUntil = Date.distantPast
+    private var failures = 0
+
+    func begin(at now: Date = Date()) -> Bool {
+        guard !inFlight, now >= blockedUntil else { return false }
+        inFlight = true
+        return true
+    }
+
+    func finish(forbidden: Bool, succeeded: Bool, at now: Date = Date()) {
+        inFlight = false
+        if forbidden {
+            failures += 1
+            let delay = min(30 * 60, 5 * 60 * pow(2, Double(min(failures - 1, 3))))
+            blockedUntil = now.addingTimeInterval(delay)
+        } else if succeeded {
+            failures = 0
+            blockedUntil = .distantPast
+        }
+    }
+}
+
 struct RecordingOfflineConfirmation {
     private var failures = 0
 
@@ -1531,7 +1555,8 @@ actor Channel {
         case generationFailed
     }
 
-    private static let pausedPreviewMinInterval: TimeInterval = 90
+    private static let pausedPreviewMinInterval: TimeInterval = 300
+    private static let pausedPreviewBackoff = PausedPreviewBackoff()
     private static let pausedOnlineStickyDuration: TimeInterval = 60
     private static let degradedRecoveryWindowSeconds: TimeInterval = 60
     private static let pausedPreviewMaxSegmentBytes = 6 * 1024 * 1024
@@ -2278,7 +2303,10 @@ actor Channel {
         }
 
         do {
-            let stream = try await client.getStream(username: config.username)
+            let stream = try await client.getStream(
+                username: config.username,
+                allowHTMLFallback: false
+            )
             liveStreamURL = stream.hlsSource
             isChecking = false
             if !bypassRateLimit {
@@ -2316,6 +2344,9 @@ actor Channel {
                     addLog("Background check: \(cbError.localizedDescription) (marked invalid)")
                 case .authenticationRequired:
                     addLog("Background check: authentication required (session expired)")
+                case .rateLimited, .networkError, .cloudflareBlocked:
+                    addLog("Background check failed: \(cbError.localizedDescription)")
+                    return
                 case .privateStream:
                     markChannelValid()
                     markPrivateAndClearDegradedState()
@@ -2372,6 +2403,12 @@ actor Channel {
             markChannelValid()
             return stream.hlsSource
         } catch {
+            guard !Task.isCancelled else { return nil }
+            let failure = error as NSError
+            await FileLogger.shared.log(
+                "[live-player] source refresh failed domain=\(failure.domain) code=\(failure.code); cached URL not reused",
+                channel: config.username, level: "WARN"
+            )
             if let cbError = error as? ChaturbateError {
                 switch cbError {
                 case .channelOffline, .authenticationRequired:
@@ -2384,7 +2421,7 @@ actor Channel {
                         markOfflineAndClearDegradedState()
                         return nil
                     }
-                    return liveStreamURL
+                    return nil
                 case .privateStream:
                     markChannelValid()
                     playbackOfflineProbeFailures += 1
@@ -2393,7 +2430,7 @@ actor Channel {
                         markPrivateAndClearDegradedState()
                         return nil
                     }
-                    return liveStreamURL
+                    return nil
                 case .channelAway:
                     markChannelValid()
                     playbackOfflineProbeFailures += 1
@@ -2402,7 +2439,7 @@ actor Channel {
                         markAwayAndClearDegradedState()
                         return nil
                     }
-                    return liveStreamURL
+                    return nil
                 case .channelHidden:
                     markChannelValid()
                     playbackOfflineProbeFailures += 1
@@ -2411,7 +2448,7 @@ actor Channel {
                         markHiddenAndClearDegradedState()
                         return nil
                     }
-                    return liveStreamURL
+                    return nil
                 case .invalidChannel:
                     markChannelInvalid(reason: .notFound)
                     liveStreamURL = nil
@@ -2424,7 +2461,7 @@ actor Channel {
                     break
                 }
             }
-            return liveStreamURL
+            return nil
         }
     }
 
@@ -2500,13 +2537,15 @@ actor Channel {
     }
 
     private func schedulePausedPreviewRefresh(hlsSource: String) {
+        let sourceReceivedAt = Date()
         Task(priority: .background) { [weak self] in
             guard let self else { return }
-            await self.updatePausedChannelThumbnailIfNeeded(hlsSource: hlsSource)
+            await self.updatePausedChannelThumbnailIfNeeded(hlsSource: hlsSource, sourceReceivedAt: sourceReceivedAt)
         }
     }
 
-    private func updatePausedChannelThumbnailIfNeeded(hlsSource: String) async {
+    private func updatePausedChannelThumbnailIfNeeded(hlsSource: String, sourceReceivedAt: Date = Date()) async {
+        guard !StreamSessionDiagnostics.pausedThumbnailsDisabled else { return }
         let now = Date()
         guard now.timeIntervalSince(lastPausedPreviewTime) >= Self.pausedPreviewMinInterval else {
             return
@@ -2515,104 +2554,138 @@ actor Channel {
         guard !isRefreshingPausedPreview else {
             return
         }
+        guard await Self.pausedPreviewBackoff.begin() else { return }
         isRefreshingPausedPreview = true
         // Throttle on attempts (not only successes) to avoid retry storms.
         lastPausedPreviewTime = now
         defer { isRefreshingPausedPreview = false }
 
         do {
-            let playlist = try await client.getPlaylist(
-                hlsSource: hlsSource,
-                resolution: config.resolution,
-                framerate: config.framerate
-            )
-
-            let httpClient = mediaHTTPClient
-            let mediaPlaylistContent = try await withRequestSlot(priority: .low) {
-                try await httpClient.get(playlist.playlistURL)
-            }
-            let segments = try M3U8Parser.parseMediaPlaylist(mediaPlaylistContent)
-            let recentSegments = Array(segments.suffix(4)).reversed()
-            guard !recentSegments.isEmpty else { return }
-
-            var selectedSegmentData: Data?
-            var selectedSegmentSize = 0
-            var selectedOversizedFallback = false
-            var smallestOversizedData: Data?
-            var smallestOversizedSize = Int.max
-
-            for segment in recentSegments {
-                let segmentURL = resolveSegmentURL(segment.uri, playlistURL: playlist.playlistURL)
-                let segmentData = try await downloadSegmentWithRetry(
-                    httpClient: httpClient,
-                    url: segmentURL,
-                    maxRetries: 2,
-                    allowPaused: true,
-                    updateStreamHealth: false
-                )
-                let segmentSize = segmentData.count
-
-                if segmentSize <= Self.pausedPreviewMaxSegmentBytes {
-                    selectedSegmentData = segmentData
-                    selectedSegmentSize = segmentSize
-                    selectedOversizedFallback = false
-                    break
-                }
-
-                if segmentSize <= Self.pausedPreviewFallbackMaxSegmentBytes,
-                   segmentSize < smallestOversizedSize {
-                    smallestOversizedData = segmentData
-                    smallestOversizedSize = segmentSize
-                }
-            }
-
-            if selectedSegmentData == nil, let fallback = smallestOversizedData {
-                selectedSegmentData = fallback
-                selectedSegmentSize = smallestOversizedSize
-                selectedOversizedFallback = true
-            }
-
-            guard let segmentData = selectedSegmentData else {
-                addLog("Live preview segment too large to thumbnail (all recent segments exceeded \(formatFilesize(Self.pausedPreviewFallbackMaxSegmentBytes)))")
-                return
-            }
-
-            if selectedOversizedFallback {
-                addLog("Using larger live preview segment for thumbnail fallback (\(formatFilesize(selectedSegmentSize)))")
-            }
-
-            let tempDir = NSTemporaryDirectory()
-            let initData = try await loadInitSegmentDataIfPresent(
-                mediaPlaylistContent: mediaPlaylistContent,
-                playlistURL: playlist.playlistURL,
-                httpClient: httpClient
-            )
-            let tempExtension = initData == nil ? "ts" : "mp4"
-            let tempSegmentPath = (tempDir as NSString).appendingPathComponent("\(config.username)_paused_preview.\(tempExtension)")
-            let tempSegmentURL = URL(fileURLWithPath: tempSegmentPath)
-
-            var previewData = Data()
-            if let initData {
-                previewData.append(initData)
-            }
-            previewData.append(segmentData)
-
-            try previewData.write(to: tempSegmentURL, options: .atomic)
-            defer { try? FileManager.default.removeItem(at: tempSegmentURL) }
-
-            addLog("Attempting to refresh thumbnail from live stream")
-            let success = await generateThumbnail(from: tempSegmentPath)
-            if success {
-                await FileLogger.shared.logLiveThumbnailSuccess(channel: config.username)
-            }
+            try await fetchPausedChannelThumbnail(hlsSource: hlsSource)
+            await Self.pausedPreviewBackoff.finish(forbidden: false, succeeded: true)
         } catch {
-            // Silently fail - paused previews are best-effort.
+            let forbidden: Bool
+            if case ChaturbateError.mediaForbidden = error {
+                forbidden = true
+            } else if case ChaturbateError.sessionMissed = error {
+                forbidden = true
+            } else {
+                forbidden = false
+            }
+            await Self.pausedPreviewBackoff.finish(forbidden: forbidden, succeeded: false)
+            if forbidden {
+                let age = Int(max(0, Date().timeIntervalSince(sourceReceivedAt)))
+                await FileLogger.shared.log(
+                    "[preview] media access rejected source_age_s=\(age); paused previews backing off",
+                    channel: config.username,
+                    level: "WARN"
+                )
+            }
             guard !shouldSuppressBestEffortThumbnailFailure(error) else {
                 return
             }
             await FileLogger.shared.logLiveThumbnailFailure(channel: config.username, error: error.localizedDescription)
         }
     }
+
+    private func fetchPausedChannelThumbnail(hlsSource: String) async throws {
+        if StreamSessionDiagnostics.enabled {
+            await StreamSessionDiagnostics.shared.event("paused_thumbnail_start", channel: config.username, source: hlsSource)
+        }
+        defer {
+            if StreamSessionDiagnostics.enabled {
+                let username = config.username
+                Task { await StreamSessionDiagnostics.shared.event("paused_thumbnail_end", channel: username, source: hlsSource) }
+            }
+        }
+        let playlist = try await withRequestSlot(priority: .low) {
+            try await client.getPlaylist(
+                hlsSource: hlsSource,
+                resolution: config.resolution,
+                framerate: config.framerate
+            )
+        }
+
+        let httpClient = mediaHTTPClient
+        let mediaPlaylistContent = try await withRequestSlot(priority: .low) {
+            try await httpClient.get(playlist.playlistURL)
+        }
+        let segments = try M3U8Parser.parseMediaPlaylist(mediaPlaylistContent)
+        let recentSegments = Array(segments.suffix(4)).reversed()
+        guard !recentSegments.isEmpty else { return }
+
+        var selectedSegmentData: Data?
+        var selectedSegmentSize = 0
+        var selectedOversizedFallback = false
+        var smallestOversizedData: Data?
+        var smallestOversizedSize = Int.max
+
+        for segment in recentSegments {
+            let segmentURL = resolveSegmentURL(segment.uri, playlistURL: playlist.playlistURL)
+            let segmentData = try await downloadSegmentWithRetry(
+                httpClient: httpClient,
+                url: segmentURL,
+                maxRetries: 1,
+                allowPaused: true,
+                updateStreamHealth: false,
+                priority: .low
+            )
+            let segmentSize = segmentData.count
+
+            if segmentSize <= Self.pausedPreviewMaxSegmentBytes {
+                selectedSegmentData = segmentData
+                selectedSegmentSize = segmentSize
+                selectedOversizedFallback = false
+                break
+            }
+
+            if segmentSize <= Self.pausedPreviewFallbackMaxSegmentBytes,
+               segmentSize < smallestOversizedSize {
+                smallestOversizedData = segmentData
+                smallestOversizedSize = segmentSize
+            }
+        }
+
+        if selectedSegmentData == nil, let fallback = smallestOversizedData {
+            selectedSegmentData = fallback
+            selectedSegmentSize = smallestOversizedSize
+            selectedOversizedFallback = true
+        }
+
+        guard let segmentData = selectedSegmentData else {
+            addLog("Live preview segment too large to thumbnail (all recent segments exceeded \(formatFilesize(Self.pausedPreviewFallbackMaxSegmentBytes)))")
+            return
+        }
+
+        if selectedOversizedFallback {
+            addLog("Using larger live preview segment for thumbnail fallback (\(formatFilesize(selectedSegmentSize)))")
+        }
+
+        let tempDir = NSTemporaryDirectory()
+        let initData = try await loadInitSegmentDataIfPresent(
+            mediaPlaylistContent: mediaPlaylistContent,
+            playlistURL: playlist.playlistURL,
+            httpClient: httpClient
+        )
+        let tempExtension = initData == nil ? "ts" : "mp4"
+        let tempSegmentPath = (tempDir as NSString).appendingPathComponent("\(config.username)_paused_preview.\(tempExtension)")
+        let tempSegmentURL = URL(fileURLWithPath: tempSegmentPath)
+
+        var previewData = Data()
+        if let initData {
+            previewData.append(initData)
+        }
+        previewData.append(segmentData)
+
+        try previewData.write(to: tempSegmentURL, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: tempSegmentURL) }
+
+        addLog("Attempting to refresh thumbnail from live stream")
+        let success = await generateThumbnail(from: tempSegmentPath)
+        if success {
+            await FileLogger.shared.logLiveThumbnailSuccess(channel: config.username)
+        }
+}
     
     func addLogFromManager(_ message: String) {
         addLog(message)
@@ -2735,12 +2808,12 @@ actor Channel {
                 // Clear manual recording flag after successful session
                 isManualRecordingRequest = false
             } catch {
+                isChecking = false
                 // NOTE: DO NOT clear isManualRecordingRequest here!
                 // Manual recording should persist across retries until explicitly stopped
                 // or the channel goes offline. Only clear it on success or offline transition.
                 
                 if shouldBlockRecordingThisSession {
-                    isChecking = false
                     if config.isAutoRecordEnabled {
                         continue
                     }
@@ -2911,8 +2984,6 @@ actor Channel {
                 
                 isFirstCheck = false
                 
-                // Channel is not actively probing during retry sleep.
-                isChecking = false
                 let jitter = Double.random(in: 0.9...1.1)
                 let adjustedWait = UInt64(Double(waitTime) * jitter * 1_000_000_000)
                 
@@ -3084,6 +3155,18 @@ actor Channel {
                     }
                     activeHlsSource = refreshedStream.hlsSource
                     liveStreamURL = refreshedStream.hlsSource
+                    let recordingSource = refreshedStream.hlsSource
+                    let diagnosticUsername = config.username
+                    if StreamSessionDiagnostics.enabled {
+                        await StreamSessionDiagnostics.shared.event("recording_start", channel: diagnosticUsername, source: recordingSource)
+                    }
+                    defer {
+                        if StreamSessionDiagnostics.enabled {
+                            Task {
+                                await StreamSessionDiagnostics.shared.event("recording_end", channel: diagnosticUsername, source: recordingSource)
+                            }
+                        }
+                    }
 
                     let playlist = try await withRequestSlot(priority: .high) {
                         try await client.getPlaylist(
@@ -3138,6 +3221,9 @@ actor Channel {
                             let refreshedStream = try await withRequestSlot(priority: .high) {
                                 try await client.getStream(username: config.username)
                             }
+                            if StreamSessionDiagnostics.enabled {
+                                await StreamSessionDiagnostics.shared.event("recording_source_changed", channel: config.username, source: refreshedStream.hlsSource)
+                            }
                             let fallbackPlaylist = try await withRequestSlot(priority: .high) {
                                 try await client.getPlaylist(
                                     hlsSource: refreshedStream.hlsSource,
@@ -3166,7 +3252,7 @@ actor Channel {
             } catch let cbError as ChaturbateError {
                 let isRetryableSetupError: Bool
                 switch cbError {
-                case .privateStream, .channelAway, .channelHidden, .channelOffline, .streamAccessExpired:
+                case .privateStream, .channelAway, .channelHidden, .channelOffline, .streamAccessExpired, .sessionMissed:
                     isRetryableSetupError = true
                 default:
                     isRetryableSetupError = false
@@ -3386,13 +3472,24 @@ actor Channel {
         // Throttle on attempts (not only successes) to avoid retry storms.
         lastWaitingPreviewTime = now
         defer { isRefreshingWaitingPreview = false }
+        if StreamSessionDiagnostics.enabled {
+            await StreamSessionDiagnostics.shared.event("waiting_thumbnail_start", channel: config.username, source: hlsSource)
+        }
+        defer {
+            if StreamSessionDiagnostics.enabled {
+                let username = config.username
+                Task { await StreamSessionDiagnostics.shared.event("waiting_thumbnail_end", channel: username, source: hlsSource) }
+            }
+        }
 
         do {
-            let playlist = try await client.getPlaylist(
-                hlsSource: hlsSource,
-                resolution: config.resolution,
-                framerate: config.framerate
-            )
+            let playlist = try await withRequestSlot(priority: .low) {
+                try await client.getPlaylist(
+                    hlsSource: hlsSource,
+                    resolution: config.resolution,
+                    framerate: config.framerate
+                )
+            }
 
             let httpClient = mediaHTTPClient
             let mediaPlaylistContent = try await withRequestSlot(priority: .low) {
@@ -3415,7 +3512,8 @@ actor Channel {
                     url: segmentURL,
                     maxRetries: 2,
                     allowPaused: true,
-                    updateStreamHealth: false
+                    updateStreamHealth: false,
+                    priority: .low
                 )
                 let segmentSize = segmentData.count
 
@@ -3692,7 +3790,7 @@ actor Channel {
             .appendingPathComponent("ctbdvr-preview-\(UUID().uuidString).jpg").path
         singlePassPreviewPath = previewPath
 
-        let relay = LocalHLSRelay(httpClient: mediaHTTPClient)
+        let relay = LocalHLSRelay(httpClient: mediaHTTPClient, channel: config.username, consumer: .recording)
         _ = try await relay.start()
         singlePassRelay = relay
         let relayPlaylist = Playlist(
@@ -3766,6 +3864,10 @@ actor Channel {
                     pendingBreakOfflineReason ?? "Break detection: automatic recording remains held"
                 )
             }
+            if let failure = singlePassRelay?.recordingFailure {
+                addLog("Recording media session ended: \(failure.localizedDescription)")
+                throw failure
+            }
             try ensureRecordingStorageAvailable(force: false)
 
             let attributes = try? FileManager.default.attributesOfItem(atPath: workingPath)
@@ -3794,6 +3896,10 @@ actor Channel {
             if !recordProcess.isRunning {
                 let status = recordProcess.terminationStatus
                 addLog("Single-pass ffmpeg exited with status \(status)")
+                if let failure = singlePassRelay?.recordingFailure {
+                    addLog("Recording media session ended: \(failure.localizedDescription)")
+                    throw failure
+                }
                 let errorLines = singlePassErrorTail()
                 for line in errorLines {
                     addLog("ffmpeg: \(line)")
@@ -3965,6 +4071,24 @@ actor Channel {
                     addLog("Stream access token expired; refreshing signed playlist after \(delayNanoseconds / 1_000_000_000)s (attempt \(streamAccessRefreshes)/3)")
                     try await Task.sleep(nanoseconds: delayNanoseconds)
                     playlist = try await refreshExpiredStreamAccess()
+                    continue
+                case .sessionMissed:
+                    // The session is gone; probe status once instead of repeating 403s.
+                    streamAccessRefreshes += 1
+                    guard streamAccessRefreshes <= 3 else {
+                        throw error
+                    }
+                    addLog("Media server reported session_missed; checking channel status")
+                    do {
+                        playlist = try await refreshExpiredStreamAccess()
+                    } catch let statusError as ChaturbateError {
+                        switch statusError {
+                        case .privateStream, .channelAway, .channelHidden, .channelOffline:
+                            playlist = try await awaitReturnFromPrivateOrOffline(after: statusError)
+                        default:
+                            throw statusError
+                        }
+                    }
                     continue
                 default:
                     addLog("Playlist fetch failed (\(error.localizedDescription)); retrying in place")

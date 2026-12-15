@@ -671,6 +671,31 @@ struct SettingsView: View {
                             }
                         }
 
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Stream Session Diagnostics")
+                                .font(.subheadline)
+                                .fontWeight(.medium)
+                            Picker("", selection: Binding(
+                                get: { manager.streamSessionDiagnosticMode },
+                                set: { manager.setStreamSessionDiagnosticMode($0) }
+                            )) {
+                                ForEach(StreamSessionDiagnosticMode.allCases) { mode in
+                                    Text(mode.rawValue).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            Text("Compare playback with or without new paused-channel thumbnails. Playback stops after a failure while diagnostics are enabled. The selected mode is saved across restarts; turn it off when finished.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            if manager.streamSessionDiagnosticMode != .off {
+                                Text("Close and reopen the channel for each comparison. Allow any in-progress thumbnail to finish, and keep recording and other viewers off.")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+
                         Button(action: openLogsFolder) {
                             HStack {
                                 Image(systemName: "folder.fill")

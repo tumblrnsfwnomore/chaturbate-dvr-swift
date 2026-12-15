@@ -4581,7 +4581,7 @@ struct ActivitySidebarView: View {
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Text("Global requests are paused after repeated CDN 403/429 responses; backoff round \(manager.runtimeDiagnostics.globalBackoffFailureRounds).")
+                    Text("Global requests are paused after HTTP 429 responses; backoff round \(manager.runtimeDiagnostics.globalBackoffFailureRounds).")
                         .font(.caption)
                         .foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -5826,13 +5826,7 @@ struct ChannelDetailView: View {
                     isDetailProbeInFlight = true
                     lastDetailProbeAt = Date()
 
-                    let shouldRefreshPausedThumbnail = refreshed.isOnline
-                        && (!refreshed.isAutoRecordEnabled || !refreshed.globalRecordingEnabled)
-
-                    if let probed = await manager.refreshChannelStatusForDetail(
-                        username: username,
-                        refreshPausedThumbnail: shouldRefreshPausedThumbnail
-                    ) {
+                    if let probed = await manager.refreshChannelStatusForDetail(username: username) {
                         info = probed
                     }
 
@@ -6091,30 +6085,33 @@ struct ChannelDetailView: View {
         ChannelLivePreviewView(
             manager: manager,
             username: username,
-            streamURL: info.liveStreamURL,
             thumbnailPath: info.thumbnailPath,
             isOnline: info.isOnline,
             capture: previewCapture
         )
+        .id(username)
     }
 }
 
 private struct ChannelLivePreviewView: View {
     let manager: ChannelManager
     let username: String
-    let streamURL: String?
     let thumbnailPath: String?
     let isOnline: Bool
     @ObservedObject var capture: ChannelPreviewCapture
 
     @State private var player: AVPlayer?
+    @State private var playbackRelay: LocalHLSRelay?
+    @State private var relayGeneration = UUID()
+    @State private var isStartingRelay = false
+    @State private var previewActive = false
+    @State private var diagnosticPlaybackStopped = false
     @State private var currentStreamURL: String?
     @State private var failedToPlayObserver: NSObjectProtocol?
     @State private var playbackStalledObserver: NSObjectProtocol?
     @State private var playerItemStatusObserver: NSKeyValueObservation?
     @State private var recoveryTask: Task<Void, Never>?
     @State private var isRecovering = false
-    @State private var lastRecoveryAt = Date.distantPast
     @State private var recoveryAttempts = 0
     @State private var streamUnavailable = false
     @State private var videoAspectRatio: CGFloat = 16 / 9
@@ -6158,6 +6155,17 @@ private struct ChannelLivePreviewView: View {
                                 }
                             }
                         )
+                    if isOnline {
+                        VStack(spacing: 6) {
+                            if !streamUnavailable {
+                                ProgressView().controlSize(.small)
+                            }
+                            Text(streamUnavailable ? "Live stream unavailable" : "Connecting to live stream...")
+                                .font(.caption)
+                        }
+                        .padding(10)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                    }
                 }
             } else if isOnline {
                 ZStack {
@@ -6171,7 +6179,7 @@ private struct ChannelLivePreviewView: View {
                             Text("Live stream unavailable")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
-                            Text("Channel may be offline. Status will update shortly.")
+                            Text("Close and reopen the channel to try again.")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         } else {
@@ -6197,6 +6205,10 @@ private struct ChannelLivePreviewView: View {
         .aspectRatio(videoAspectRatio, contentMode: .fit)
         .clipped()
         .cornerRadius(10)
+        .onAppear {
+            previewActive = true
+            diagnosticPlaybackStopped = false
+        }
         .task(id: thumbnailPath) {
             if let thumbnailPath,
                FileManager.default.fileExists(atPath: thumbnailPath),
@@ -6219,48 +6231,47 @@ private struct ChannelLivePreviewView: View {
                 return
             }
 
-            if streamURL != nil {
-                streamUnavailable = false
+            guard !diagnosticPlaybackStopped else { return }
+            recoveryAttempts = 0
+            streamUnavailable = false
+            let freshURL = await manager.refreshLiveStreamURL(username: username)
+            guard !Task.isCancelled, previewActive else { return }
+            guard let freshURL else {
+                streamUnavailable = true
+                return
             }
-            await configurePlayerIfNeeded()
-        }
-        .onChange(of: streamURL) { _, newValue in
-            guard isOnline else { return }
-            if newValue != nil {
-                streamUnavailable = false
-            }
-
-            // Ignore routine URL churn while playback is healthy to avoid flashing.
-            guard player == nil || isRecovering || streamUnavailable else { return }
-            Task { @MainActor in
-                await configurePlayerIfNeeded()
-            }
+            await configurePlayerIfNeeded(using: freshURL)
         }
         .onChange(of: isOnline) { _, online in
             if !online {
                 resetPlayerState()
-            } else {
+            } else if !diagnosticPlaybackStopped {
                 streamUnavailable = false
             }
         }
         .onDisappear {
+            previewActive = false
             resetPlayerState()
         }
     }
 
     @MainActor
-    private func configurePlayerIfNeeded(using overrideStreamURL: String? = nil, forceReplace: Bool = false) async {
-        guard isOnline,
-              let candidateURLString = overrideStreamURL ?? streamURL,
-              let url = URL(string: candidateURLString) else {
+    private func configurePlayerIfNeeded(using candidateURLString: String, forceReplace: Bool = false) async {
+        guard !diagnosticPlaybackStopped else { return }
+        guard previewActive, isOnline else {
             resetPlayerState()
+            return
+        }
+        guard let candidateURL = URL(string: candidateURLString),
+              ["http", "https"].contains(candidateURL.scheme?.lowercased() ?? ""),
+              candidateURL.host != nil else {
+            scheduleRecovery(reason: "invalid stream URL")
             return
         }
 
         if !forceReplace,
            let player,
            player.timeControlStatus == .playing || player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
-            currentStreamURL = candidateURLString
             return
         }
 
@@ -6271,17 +6282,66 @@ private struct ChannelLivePreviewView: View {
             return
         }
 
-        // Rebuild player item on URL refresh/failure to recover from stale HLS manifests.
-        let asset = AVURLAsset(url: url, options: [
-            "AVURLAssetHTTPUserAgentKey": manager.appConfig.getUserAgent()
-        ])
+        let relay: LocalHLSRelay
+        guard !isStartingRelay else { return }
+        if let existingRelay = playbackRelay {
+            relay = existingRelay
+        } else {
+            isStartingRelay = true
+            let generation = relayGeneration
+            let newRelay = LocalHLSRelay(httpClient: HTTPClient(config: manager.appConfig), channel: username, consumer: .player)
+            playbackRelay = newRelay
+            do {
+                _ = try await newRelay.start()
+                guard generation == relayGeneration, !Task.isCancelled else {
+                    newRelay.stop()
+                    if generation == relayGeneration {
+                        playbackRelay = nil
+                        isStartingRelay = false
+                    }
+                    return
+                }
+                isStartingRelay = false
+                relay = newRelay
+            } catch {
+                newRelay.stop()
+                guard generation == relayGeneration else { return }
+                playbackRelay = nil
+                isStartingRelay = false
+                guard !Task.isCancelled else { return }
+                let nsError = error as NSError
+                scheduleRecovery(reason: "relay startup failed domain=\(nsError.domain) code=\(nsError.code)")
+                return
+            }
+        }
+
+        let localURL: URL
+        do {
+            guard let url = URL(string: try relay.localURL(for: candidateURLString)) else {
+                throw URLError(.badURL)
+            }
+            localURL = url
+        } catch {
+            let nsError = error as NSError
+            scheduleRecovery(reason: "relay URL failed domain=\(nsError.domain) code=\(nsError.code)")
+            return
+        }
+        let asset = AVURLAsset(url: localURL)
         let item = AVPlayerItem(asset: asset)
 
         playerItemStatusObserver?.invalidate()
-        playerItemStatusObserver = item.observe(\ .status, options: [.initial, .new]) { _, _ in
-            if item.status == .failed {
-                Task { @MainActor in
-                    scheduleRecovery(reason: item.error?.localizedDescription ?? "player item failed")
+        playerItemStatusObserver = item.observe(\ .status, options: [.new]) { _, _ in
+            Task { @MainActor in
+                guard player?.currentItem === item else { return }
+                if item.status == .failed {
+                    let error = item.error as NSError?
+                    scheduleRecovery(reason: "player item failed domain=\(error?.domain ?? "unknown") code=\(error?.code ?? 0)")
+                } else if item.status == .readyToPlay {
+                    recoveryAttempts = 0
+                    await FileLogger.shared.log("[live-player] ready", channel: username)
+                    if StreamSessionDiagnostics.enabled {
+                        await StreamSessionDiagnostics.shared.event("player_ready", channel: username, source: candidateURLString)
+                    }
                 }
             }
         }
@@ -6295,8 +6355,9 @@ private struct ChannelLivePreviewView: View {
             queue: .main
         ) { note in
             let nsError = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
-            let reason = nsError?.localizedDescription ?? "failed to play to end"
+            let reason = "failed to play domain=\(nsError?.domain ?? "unknown") code=\(nsError?.code ?? 0)"
             Task { @MainActor in
+                guard player?.currentItem === item else { return }
                 scheduleRecovery(reason: reason)
             }
         }
@@ -6310,6 +6371,7 @@ private struct ChannelLivePreviewView: View {
             queue: .main
         ) { _ in
             Task { @MainActor in
+                guard player?.currentItem === item else { return }
                 scheduleRecovery(reason: "playback stalled")
             }
         }
@@ -6321,23 +6383,42 @@ private struct ChannelLivePreviewView: View {
         newPlayer.automaticallyWaitsToMinimizeStalling = true
         newPlayer.play()
 
+        let previousStreamURL = currentStreamURL
         player?.pause()
         player = newPlayer
         currentStreamURL = candidateURLString
         isRecovering = false
-        recoveryAttempts = 0
         streamUnavailable = false
+        Task { await FileLogger.shared.log("[live-player] started", channel: username) }
+        if StreamSessionDiagnostics.enabled {
+            Task {
+                if let previousStreamURL {
+                    await StreamSessionDiagnostics.shared.event("player_end", channel: username, source: previousStreamURL)
+                }
+                await StreamSessionDiagnostics.shared.event("player_start", channel: username, source: candidateURLString)
+            }
+        }
     }
 
     @MainActor
-    private func scheduleRecovery(reason _: String) {
-        guard isOnline else { return }
+    private func scheduleRecovery(reason: String) {
+        guard previewActive, isOnline else { return }
 
-        // Avoid retry storms when AVPlayer emits multiple back-to-back failures.
-        if Date().timeIntervalSince(lastRecoveryAt) < 1.2 {
+        let failureSource = currentStreamURL
+        Task {
+            await FileLogger.shared.log("[live-player] \(reason)", channel: username, level: "WARN")
+            if StreamSessionDiagnostics.enabled, let failureSource {
+                await StreamSessionDiagnostics.shared.event("player_failure", channel: username, source: failureSource)
+            }
+        }
+        guard !isRecovering else { return }
+        if StreamSessionDiagnostics.enabled {
+            Task { await FileLogger.shared.log("[live-player] recovery suppressed in diagnostics", channel: username) }
+            diagnosticPlaybackStopped = true
+            streamUnavailable = true
+            resetPlayerState()
             return
         }
-        lastRecoveryAt = Date()
         isRecovering = true
         recoveryAttempts += 1
 
@@ -6349,13 +6430,18 @@ private struct ChannelLivePreviewView: View {
 
         recoveryTask?.cancel()
         recoveryTask = Task {
+            await FileLogger.shared.log("[live-player] recovery requested", channel: username)
             try? await Task.sleep(nanoseconds: 900_000_000)
             if Task.isCancelled { return }
 
             let refreshed = await manager.refreshLiveStreamURL(username: username)
             if Task.isCancelled { return }
+            await FileLogger.shared.log(
+                refreshed == nil ? "[live-player] recovery URL unavailable" : "[live-player] recovery URL available",
+                channel: username
+            )
 
-            if refreshed == nil {
+            guard let refreshed else {
                 await MainActor.run {
                     streamUnavailable = true
                     resetPlayerState()
@@ -6363,6 +6449,7 @@ private struct ChannelLivePreviewView: View {
                 return
             }
 
+            isRecovering = false
             await configurePlayerIfNeeded(using: refreshed, forceReplace: true)
         }
     }
@@ -6383,8 +6470,19 @@ private struct ChannelLivePreviewView: View {
         playerItemStatusObserver?.invalidate()
         playerItemStatusObserver = nil
 
+        if StreamSessionDiagnostics.enabled, let currentStreamURL {
+            let username = username
+            Task { await StreamSessionDiagnostics.shared.event("player_end", channel: username, source: currentStreamURL) }
+        }
+        if player != nil {
+            Task { await FileLogger.shared.log("[live-player] stopped", channel: username) }
+        }
         player?.pause()
         player = nil
+        relayGeneration = UUID()
+        isStartingRelay = false
+        playbackRelay?.stop()
+        playbackRelay = nil
         capture.reset()
         currentStreamURL = nil
         isRecovering = false

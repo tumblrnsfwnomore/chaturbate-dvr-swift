@@ -278,6 +278,18 @@ func runPacedStatusChecks<Item: Sendable>(
     }
 }
 
+func pausedStatusCheckPrecedes(
+    _ lhs: (username: String, lastOnlineAt: Int64?),
+    _ rhs: (username: String, lastOnlineAt: Int64?)
+) -> Bool {
+    let lhsLastOnline = lhs.lastOnlineAt ?? 0
+    let rhsLastOnline = rhs.lastOnlineAt ?? 0
+    if lhsLastOnline != rhsLastOnline {
+        return lhsLastOnline > rhsLastOnline
+    }
+    return lhs.username.lowercased() < rhs.username.lowercased()
+}
+
 /// Manages recording slots exclusively for manual "Record Now" requests.
 /// Manual recordings ALWAYS get their own slot immediately with no waiting.
 /// The slot is automatically retired when the recording finishes.
@@ -618,6 +630,7 @@ class ChannelManager: ObservableObject {
     @Published private(set) var mergeSuggestions: [String: String] = [:]
     @Published var appConfig = AppConfig()
     @Published var runtimeDiagnostics: RuntimeDiagnostics = .empty
+    @Published private(set) var streamSessionDiagnosticMode: StreamSessionDiagnosticMode = .off
     @Published var networkNotice: String?
     @Published var isHydratingChannels: Bool = true
     @Published var recordingRepairStates: [String: RecordingRepairState] = [:]
@@ -633,6 +646,7 @@ class ChannelManager: ObservableObject {
     
     private let configURL: URL
     private let appConfigURL: URL
+    private let appConfigSaveQueue = DispatchQueue(label: "ChaturbateDVR.appConfigSave", qos: .utility)
     private let repairIndexURL: URL
     private let auditCacheURL: URL
     private let recordingLedgerBackfillMarkerURL: URL
@@ -710,7 +724,13 @@ class ChannelManager: ObservableObject {
         recordingLedger = isolatedAppFolder.map { RecordingLedger(appFolder: $0) } ?? RecordingLedger.shared
 
         if isolatedAppFolder != nil {
-            appConfig.outputDirectory = appFolder.appendingPathComponent("recordings").path
+            if FileManager.default.fileExists(atPath: appConfigURL.path) {
+                loadAppConfig()
+            }
+            if appConfig.outputDirectory.isEmpty {
+                appConfig.outputDirectory = appFolder.appendingPathComponent("recordings").path
+            }
+            restoreStreamSessionDiagnosticMode()
             isHydratingChannels = false
             return
         }
@@ -765,6 +785,7 @@ class ChannelManager: ObservableObject {
         }
         
         loadAppConfig()
+        restoreStreamSessionDiagnosticMode()
         HTTPClient.setOfflineMode(appConfig.offlineMode)
         HTTPClient.setAutomaticOfflineHandler { [weak self] failureRounds in
             Task { @MainActor [weak self] in
@@ -838,6 +859,7 @@ class ChannelManager: ObservableObject {
         await Channel.cancelPendingFinalizationsForTermination()
         await MediaTLSProxy.shared.stop()
         await saveConfig()
+        await waitForAppConfigSave()
     }
 
     func shutdownForTermination() async {
@@ -901,6 +923,7 @@ class ChannelManager: ObservableObject {
         }
 
         await saveConfig()
+        await waitForAppConfigSave()
         await FileLogger.shared.log("[manager] graceful shutdown complete")
     }
     
@@ -1771,16 +1794,44 @@ class ChannelManager: ObservableObject {
         return status
     }
     
+    func setStreamSessionDiagnosticMode(_ mode: StreamSessionDiagnosticMode) {
+        guard mode != streamSessionDiagnosticMode else { return }
+        StreamSessionDiagnostics.shared.setMode(mode)
+        streamSessionDiagnosticMode = mode
+        appConfig.streamSessionDiagnosticMode = mode
+        saveAppConfig()
+        Task {
+            await FileLogger.shared.log("[stream-diagnostic] mode=\(mode.rawValue) player_auto_retry=\(mode == .off)")
+        }
+    }
+
+    private func restoreStreamSessionDiagnosticMode() {
+        let mode = appConfig.streamSessionDiagnosticMode
+        StreamSessionDiagnostics.shared.setMode(mode)
+        streamSessionDiagnosticMode = mode
+        if mode != .off {
+            Task {
+                await FileLogger.shared.log("[stream-diagnostic] mode=\(mode.rawValue) player_auto_retry=false")
+            }
+        }
+    }
+
+    func waitForAppConfigSave() async {
+        await withCheckedContinuation { continuation in
+            appConfigSaveQueue.async { continuation.resume() }
+        }
+    }
+
     func saveAppConfig() {
         HTTPClient.setOfflineMode(appConfig.offlineMode)
         let appConfigSnapshot = appConfig
         let appConfigURL = self.appConfigURL
 
         // Perform disk I/O on a background queue to avoid blocking the web server
-        DispatchQueue.global(qos: .utility).async {
+        appConfigSaveQueue.async {
             do {
                 let data = try JSONEncoder().encode(appConfigSnapshot)
-                try data.write(to: appConfigURL)
+                try data.write(to: appConfigURL, options: .atomic)
                 Task {
                     await FileLogger.shared.log("[manager] saved app config")
                 }
@@ -3890,9 +3941,7 @@ class ChannelManager: ObservableObject {
         }
         
         Task {
-            // Separate unpaused and paused channels
             var unpausedChannels: [Channel] = []
-            var pausedChannels: [Channel] = []
 
             // Populate all channels first so UI list renders immediately.
             for config in configs {
@@ -3901,8 +3950,6 @@ class ChannelManager: ObservableObject {
                 
                 if config.isAutoRecordEnabled && !config.isInvalid {
                     unpausedChannels.append(channel)
-                } else if !config.isInvalid {
-                    pausedChannels.append(channel)
                 }
             }
 
@@ -3928,12 +3975,7 @@ class ChannelManager: ObservableObject {
                 networkNotice = "Anonymous Online Mode is active; account-only features are unavailable."
             }
 
-            // Priority 1: On launch, detect paused-online channels first.
-            // Use bounded concurrency and bypass normal rate limiting so the UI
-            // surfaces online paused channels quickly after startup.
-            await runStartupPausedSweep(pausedChannels)
-
-            // Priority 2: Start unpaused channels after paused-online detection pass.
+            // Paused channels are handled by the regular paced sweep.
             for (index, channel) in unpausedChannels.enumerated() {
                 if index > 0 {
                     try? await Task.sleep(nanoseconds: 100_000_000) // 100ms between channels
@@ -3943,32 +3985,6 @@ class ChannelManager: ObservableObject {
         }
     }
 
-    private func runStartupPausedSweep(_ pausedChannels: [Channel]) async {
-        guard !pausedChannels.isEmpty else { return }
-
-        // Bounded parallelism avoids request bursts while still prioritizing startup detection.
-        let batchSize = 12
-        await FileLogger.shared.log("[manager] startup paused sweep started: channels=\(pausedChannels.count), batch=\(batchSize)")
-
-        var index = 0
-        while index < pausedChannels.count {
-            let end = min(index + batchSize, pausedChannels.count)
-            let batch = Array(pausedChannels[index..<end])
-
-            await withTaskGroup(of: Void.self) { group in
-                for channel in batch {
-                    group.addTask {
-                        await channel.refreshPausedOnlineStatus(bypassRateLimit: true)
-                    }
-                }
-            }
-
-            index = end
-        }
-
-        await FileLogger.shared.log("[manager] startup paused sweep complete")
-    }
-    
     private func startSleepModeMonitor() {
         sleepTimerTask?.cancel()
         sleepTimerTask = Task { [weak self] in
@@ -4161,6 +4177,14 @@ class ChannelManager: ObservableObject {
             guard let self else { return }
 
             while !Task.isCancelled {
+                if self.isHydratingChannels {
+                    do {
+                        try await Task.sleep(nanoseconds: 250_000_000)
+                    } catch {
+                        return
+                    }
+                    continue
+                }
                 self.noteBackgroundWorkerHeartbeat(.pausedStatus)
                 let startedAt = Date()
                 await self.checkPausedChannelStatuses()
@@ -4520,27 +4544,30 @@ class ChannelManager: ObservableObject {
     }
 
     private func checkPausedChannelStatuses() async {
-        var pausedChannels: [(String, Channel)] = []
+        var pausedChannels: [(username: String, channel: Channel, lastOnlineAt: Int64?)] = []
 
         for (username, channel) in channels {
             let isAutoRecordEnabled = await channel.config.isAutoRecordEnabled
             let isInvalid = await channel.config.isInvalid
             if !isAutoRecordEnabled && !isInvalid {
-                pausedChannels.append((username, channel))
+                pausedChannels.append((username, channel, await channel.config.lastOnlineAt))
             }
         }
 
         guard !pausedChannels.isEmpty else { return }
 
         pausedChannels.sort { lhs, rhs in
-            lhs.0.lowercased() < rhs.0.lowercased()
+            pausedStatusCheckPrecedes(
+                (lhs.username, lhs.lastOnlineAt),
+                (rhs.username, rhs.lastOnlineAt)
+            )
         }
 
         let requestStats = await requestCoordinator.getStats()
-        let concurrency = max(1, min(3, requestStats.maxConcurrent - 1))
+        let concurrency = max(1, min(2, requestStats.maxConcurrent - 1))
         let startedAt = Date()
         await runPacedStatusChecks(
-            pausedChannels.map(\.1),
+            pausedChannels.map(\.channel),
             maxConcurrent: concurrency,
             spacingNanoseconds: 500_000_000
         ) { [weak self] channel in

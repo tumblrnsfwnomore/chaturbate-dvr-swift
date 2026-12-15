@@ -26,6 +26,14 @@ private actor ProbeTracker {
 }
 
 final class PausedStatusSchedulerTests: XCTestCase {
+    func testRecentlyOnlineChannelsAreCheckedFirst() {
+        let candidates: [(username: String, lastOnlineAt: Int64?)] = [
+            ("older", 10), ("zeta", nil), ("recent", 30), ("Alpha", nil), ("middle", 20)
+        ]
+        let sorted = candidates.sorted(by: pausedStatusCheckPrecedes)
+        XCTAssertEqual(sorted.map(\.username), ["recent", "middle", "older", "Alpha", "zeta"])
+    }
+
     func testLargeSweepIsBoundedAndDoesNotWaitForSlowestProbe() async {
         let tracker = ProbeTracker()
         await runPacedStatusChecks(Array(0..<600), maxConcurrent: 3, spacingNanoseconds: 0) { item in

@@ -372,6 +372,7 @@ struct AppConfig: Codable {
     var sleepTimerMinutes: Int = 60
     var sleepTimerEndsAt: Int64? = nil
     var logRetentionDays: Int = 30
+    var streamSessionDiagnosticMode: StreamSessionDiagnosticMode = .off
     // Record with one ffmpeg process instead of segment-by-segment writes.
     var singlePassRecordingEnabled: Bool = true
     
@@ -419,6 +420,7 @@ struct AppConfig: Codable {
         sleepTimerMinutes = try container.decodeIfPresent(Int.self, forKey: .sleepTimerMinutes) ?? 60
         sleepTimerEndsAt = try container.decodeIfPresent(Int64.self, forKey: .sleepTimerEndsAt)
         logRetentionDays = try container.decodeIfPresent(Int.self, forKey: .logRetentionDays) ?? 30
+        streamSessionDiagnosticMode = try container.decodeIfPresent(StreamSessionDiagnosticMode.self, forKey: .streamSessionDiagnosticMode) ?? .off
         singlePassRecordingEnabled = try container.decodeIfPresent(Bool.self, forKey: .singlePassRecordingEnabled) ?? true
     }
     
@@ -453,6 +455,7 @@ struct AppConfig: Codable {
         case sleepTimerMinutes
         case sleepTimerEndsAt
         case logRetentionDays
+        case streamSessionDiagnosticMode
         case singlePassRecordingEnabled
     }
     

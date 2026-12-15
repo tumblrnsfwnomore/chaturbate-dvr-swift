@@ -67,7 +67,7 @@ swift run
 
 Completed recordings can also be edited from their detail view. `Trim` keeps the selected range, while `Split` partitions the full recording at one or more cut points into separate numbered files and preserves the original.
 
-Paused channels are checked in paced sweeps, including when recording is globally paused. A sweep schedules at most two checks per second and respects the shared request limit, so 600 channels take at least about five minutes to check; slow requests or other activity can extend this. The configured check interval sets the minimum time between sweep starts.
+Paused channels are checked in paced sweeps, including when recording is globally paused. Recently online channels are checked first. A sweep schedules at most two checks per second and respects the shared request limit, so 600 channels take at least about five minutes to check; slow requests or other activity can extend this. The configured check interval sets the minimum time between sweep starts.
 
 Channels classified as **Banned** or **Not Found** are excluded from automatic startup, paused-status, and recording scans. A manual refresh can recheck one explicitly and clear the classification if the channel returns.
 
@@ -75,13 +75,25 @@ Channels classified as **Banned** or **Not Found** are excluded from automatic s
 
 When no account is configured, network access defaults to anonymous public streaming. Signing in is optional and enables account-only features such as followed-channel import and account-gated status; normal public recording, previews, and manually added channels continue anonymously.
 
-Sustained CDN 429/403 failures use an app-wide exponential backoff. After six consecutive failed recovery rounds (roughly five minutes of evidence), the app automatically enters Offline Mode and requires an explicit user resume. Individual `viewer_restricted` token failures do not trigger this global shutdown.
+HTTP 429 responses use an app-wide exponential backoff that honors the server's `Retry-After` delay. After six consecutive failed recovery rounds (at least roughly five minutes of evidence), the app automatically enters Offline Mode and requires an explicit user resume. Individual CDN 403 responses, including expired stream access, do not trigger this global shutdown.
+
+During single-pass recording, a media `session_missed` or `viewer_restricted` response stops further requests through that recording's relay and triggers a status check. A playlist `cache_expired` response also stops the relay and uses the normal recording retry delay; neither response alone proves the channel is offline. Requests already in flight can still complete.
+
+Paused-channel status checks are paced independently of thumbnails. Thumbnail attempts are at least five minutes apart per channel, run one at a time, and use lower-priority request slots than status checks. If the media server rejects one with HTTP 403, previews pause for five minutes and back off further on repeated rejections; recording and status checks remain independent.
+
+The channel detail live player fetches a fresh stream source on opening rather than reusing a cached thumbnail source, and uses a local HLS relay and the same media transport as recording. If playback cannot start, the thumbnail is labeled as unavailable rather than appearing to be live video. Playback and relay failures are recorded in the app log without signed stream URLs.
+
+For a duplicate-session investigation, use **Settings → Logs → Stream Session Diagnostics**. Compare **Player only**, which prevents new paused-channel live thumbnail fetches, with **Player and thumbnails**. Close and reopen the channel for each comparison, allow any in-progress thumbnail to finish, and keep recordings and other viewers of the test channel off. Space attempts out and stop if 403s recur. The selected mode persists across app launches; turn it off when finished. Player automatic recovery is disabled while diagnostics are enabled to avoid repeated requests after a failure. The player-only mode does not disable recording-slot monitoring or recording thumbnails.
+
+The diagnostic log correlates acquisitions and player, recording, and thumbnail activity using random per-run source IDs, not stream URLs or tokens. IDs match only identical full URLs within the same run; different IDs do not prove different server sessions.
+
+**Tools → Error report** summarizes recent application warnings and errors alongside playback, thumbnail, and recording activity. Choose a period and optionally include all sessions; by default the report uses the latest session. Browse category and channel counts, recent warnings, and the activity timeline in expandable sections, or copy the complete report. Routine status HTML fallback outcomes are omitted; separately identified fallback request failures remain visible. Older generic fallback warnings cannot distinguish request failures from routine outcomes and are omitted. The report is generated locally by the separate Tools worker, can be cancelled, and includes channel names but excludes raw URLs, tokens, cookies, file paths, and unrecognized warning details. It scans at most the newest 32 MiB of selected logs and states when coverage is limited. Related HTTP, relay, and player events are reported separately and do not necessarily represent separate failures. Stream-source correlation appears only while Stream Session Diagnostics is enabled.
 
 ## Configuration
 
 Single-pass recording is enabled by default and requires ffmpeg. Turn it off in Settings to use segment-based recording. Existing saved preferences are preserved; changes apply to new recordings.
 
-MMCDN media requests use the bundled `ChaturbateDVRMediaTLSHelper`, a localhost-only Go helper with a browser-like TLS/HTTP2 profile. This is a fallback layer for CDN edges that reject standard Foundation URLSession traffic with `403 w3: Forbidden`; if the helper is unavailable, the app falls back to URLSession. The helper accepts only `*.live.mmcdn.com` HTTPS URLs and does not receive Chaturbate account cookies. Building a packaged app now requires Go 1.26 or newer; `scripts/package-app.sh` builds and ad-hoc signs the helper into the `.app` bundle.
+MMCDN media requests use the bundled `ChaturbateDVRMediaTLSHelper`, a localhost-only Go helper that prefers HTTP/3 and falls back to its browser-like TLS/HTTP2 transport when QUIC connections cannot be established. HTTP rejections do not trigger protocol fallback. If the helper is unavailable, the app falls back to URLSession. The helper accepts only `*.live.mmcdn.com` HTTPS URLs and does not receive Chaturbate account cookies. Building a packaged app requires Go 1.26 or newer; `scripts/package-app.sh` builds and ad-hoc signs the helper into the `.app` bundle.
 
 A 10 GB minimum-free-space reserve is enabled by default. Before opening a recording, rolling to another file, or continuing active writes, ChaturbateDVR checks the output volume and stops rather than consuming that reserve. Configure the reserve in **Settings → Output**. It never deletes recordings automatically.
 

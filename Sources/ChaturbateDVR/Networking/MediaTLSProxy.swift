@@ -22,6 +22,7 @@ actor MediaTLSProxy {
     private var baseURL: URL?
     private var lastStartAttemptAt = Date.distantPast
     private var lastLoggedFailureAt = Date.distantPast
+    private var loggedProtocols: Set<String> = []
 
     private init() {
         let configuration = URLSessionConfiguration.ephemeral
@@ -56,6 +57,14 @@ actor MediaTLSProxy {
             guard let key = key as? String, let value = value as? String else { continue }
             headers[key] = value
         }
+        if (200..<300).contains(httpResponse.statusCode),
+           let protocolName = headers.first(where: {
+               $0.key.caseInsensitiveCompare("X-Media-Upstream-Protocol") == .orderedSame
+           })?.value,
+           ["HTTP/2.0", "HTTP/3.0"].contains(protocolName),
+           loggedProtocols.insert(protocolName).inserted {
+            await FileLogger.shared.log("[media-tls] successful media request using \(protocolName)")
+        }
         return FetchResult(data: data, statusCode: httpResponse.statusCode, headers: headers)
     }
 
@@ -63,6 +72,7 @@ actor MediaTLSProxy {
         process?.terminate()
         process = nil
         baseURL = nil
+        loggedProtocols.removeAll()
     }
 
     private func startIfNeeded() async throws -> URL {

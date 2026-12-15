@@ -3,6 +3,34 @@ import XCTest
 @testable import ChaturbateDVR
 
 final class HTTPRequestBackoffTests: XCTestCase {
+    func testPausedPreviewsSerializeAndBackOffAfterForbidden() async {
+        let backoff = PausedPreviewBackoff()
+        let start = Date()
+        let first = await backoff.begin(at: start)
+        let concurrent = await backoff.begin(at: start)
+        XCTAssertTrue(first)
+        XCTAssertFalse(concurrent)
+        await backoff.finish(forbidden: true, succeeded: false, at: start)
+        let beforeCooldown = await backoff.begin(at: start.addingTimeInterval(299))
+        let afterCooldown = await backoff.begin(at: start.addingTimeInterval(300))
+        XCTAssertFalse(beforeCooldown)
+        XCTAssertTrue(afterCooldown)
+        await backoff.finish(forbidden: true, succeeded: false, at: start.addingTimeInterval(300))
+        let beforeSecondCooldown = await backoff.begin(at: start.addingTimeInterval(899))
+        let afterSecondCooldown = await backoff.begin(at: start.addingTimeInterval(900))
+        XCTAssertFalse(beforeSecondCooldown)
+        XCTAssertTrue(afterSecondCooldown)
+        await backoff.finish(forbidden: false, succeeded: true, at: start.addingTimeInterval(900))
+        let afterSuccess = await backoff.begin(at: start.addingTimeInterval(900))
+        XCTAssertTrue(afterSuccess)
+    }
+
+    func testOnlyExplicit429ResponsesStartGlobalRateLimitBackoff() {
+        XCTAssertTrue(HTTPClient.isGlobalRateLimitStatus(429))
+        XCTAssertFalse(HTTPClient.isGlobalRateLimitStatus(403))
+        XCTAssertFalse(HTTPClient.isGlobalRateLimitStatus(200))
+    }
+
     func testOfflineGateRejectsHTTPWithoutOpeningNetworkRequest() async {
         HTTPClient.setOfflineMode(true)
         defer { HTTPClient.setOfflineMode(false) }
@@ -30,6 +58,31 @@ final class HTTPRequestBackoffTests: XCTestCase {
         let state = await backoff.state()
         XCTAssertEqual(state.blockedUntil, start.addingTimeInterval(10))
         XCTAssertEqual(state.consecutiveFailureRounds, 1)
+    }
+
+    func testCancelledRecoveryProbeAllowsAnotherProbeWithoutResettingBackoff() async throws {
+        let backoff = HTTPRequestBackoff(baseDelay: 0, maximumDelay: 1)
+        _ = await backoff.recordRejection()
+        let round = try await backoff.waitIfNeeded()
+        await backoff.cancelRecoveryProbe(after: round)
+        let released = await backoff.state()
+        XCTAssertFalse(released.recoveryProbeInFlight)
+        XCTAssertEqual(released.consecutiveFailureRounds, 1)
+        let nextRound = try await backoff.waitIfNeeded()
+        XCTAssertEqual(nextRound, round)
+    }
+
+    func testRetryAfterExtendsCooldown() async {
+        let backoff = HTTPRequestBackoff(baseDelay: 10, maximumDelay: 300)
+        let delay = await backoff.recordRejection(retryAfter: 600)
+        XCTAssertEqual(delay, 600)
+    }
+
+    func testRetryAfterAcceptsSecondsAndHTTPDate() {
+        let now = Date(timeIntervalSince1970: 0)
+        XCTAssertEqual(HTTPClient.retryAfterInterval(" 60 ", at: now), 60)
+        XCTAssertEqual(HTTPClient.retryAfterInterval("Thu, 01 Jan 1970 00:01:30 GMT", at: now), 90)
+        XCTAssertNil(HTTPClient.retryAfterInterval("invalid", at: now))
     }
 
     func testFailedRecoveryProbeEscalatesCooldown() async {

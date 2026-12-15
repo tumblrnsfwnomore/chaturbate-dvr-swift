@@ -88,7 +88,7 @@ actor HTTPRequestBackoff {
         consecutiveFailureRounds += 1
         let exponent = min(consecutiveFailureRounds - 1, 20)
         let exponentialDelay = baseDelay * pow(2, Double(exponent))
-        let delay = min(maximumDelay, max(exponentialDelay, retryAfter ?? 0))
+        let delay = max(min(maximumDelay, exponentialDelay), retryAfter ?? 0)
         blockedUntil = now.addingTimeInterval(delay)
         recoveryProbeInFlight = false
         return delay
@@ -105,6 +105,11 @@ actor HTTPRequestBackoff {
     func recordRecoveryFailure(after failureRound: Int, at now: Date = Date()) -> TimeInterval? {
         guard failureRound > 0, failureRound == consecutiveFailureRounds else { return nil }
         return recordRejection(after: failureRound, at: now)
+    }
+
+    func cancelRecoveryProbe(after failureRound: Int) {
+        guard failureRound > 0, failureRound == consecutiveFailureRounds else { return }
+        recoveryProbeInFlight = false
     }
 
     func automaticOfflineFailureCount() -> Int? {
@@ -150,6 +155,25 @@ actor HTTPClient {
         await sharedBackoff.state()
     }
 
+    nonisolated static func isGlobalRateLimitStatus(_ statusCode: Int) -> Bool {
+        statusCode == 429
+    }
+
+    nonisolated static func retryAfterInterval(_ value: String?, at now: Date = Date()) -> TimeInterval? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else {
+            return nil
+        }
+        if let seconds = TimeInterval(value), seconds.isFinite, seconds >= 0 {
+            return min(seconds, TimeInterval(Int.max / 1_000_000_000))
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE',' dd MMM yyyy HH':'mm':'ss 'GMT'"
+        guard let date = formatter.date(from: value) else { return nil }
+        return max(0, date.timeIntervalSince(now))
+    }
+
     nonisolated static func setAutomaticOfflineHandler(_ handler: (@Sendable (Int) -> Void)?) {
         HTTPBackoffEscalationHandler.shared.set(handler)
     }
@@ -157,11 +181,13 @@ actor HTTPClient {
     private let session: URLSession
     private let config: AppConfig
     private let includesSessionCookies: Bool
+    private let backoff: HTTPRequestBackoff
     
-    init(config: AppConfig, includeSessionCookies: Bool = true) {
+    init(config: AppConfig, includeSessionCookies: Bool = true, backoff: HTTPRequestBackoff? = nil) {
         self.session = includeSessionCookies ? Self.sharedSession : Self.anonymousSession
         self.config = config
         self.includesSessionCookies = includeSessionCookies
+        self.backoff = backoff ?? Self.sharedBackoff
     }
     
     func get(_ url: String) async throws -> String {
@@ -232,12 +258,20 @@ actor HTTPClient {
     }
 
     func getDataWithStatus(_ url: String) async throws -> (Data, Int) {
+        let (data, response) = try await getDataWithResponse(url)
+        return (data, response.statusCode)
+    }
+
+    func getDataWithResponse(_ url: String, range: String? = nil) async throws -> (Data, HTTPURLResponse) {
         guard let url = URL(string: url) else {
             throw ChaturbateError.networkError("Invalid URL: \(url)")
         }
-        let request = await buildRequest(url: url)
+        var request = await buildRequest(url: url)
+        if let range {
+            request.setValue(range, forHTTPHeaderField: "Range")
+        }
         let (data, httpResponse) = try await execute(request: request)
-        if httpResponse.statusCode != 200 {
+        if !(200..<300).contains(httpResponse.statusCode) {
             await Self.logNonOKResponse(httpResponse, body: data)
         }
         let bodyString = String(data: data, encoding: .utf8) ?? ""
@@ -260,7 +294,10 @@ actor HTTPClient {
                 if Self.isViewerRestricted(bodyString) {
                     throw ChaturbateError.streamAccessExpired
                 }
-                throw ChaturbateError.cloudflareBlocked
+                if Self.isSessionMissed(bodyString) {
+                    throw ChaturbateError.sessionMissed
+                }
+                throw ChaturbateError.mediaForbidden
             }
             // Active private and hidden rooms return a room dossier with their
             // explicit room_status. A bare room-page 403 is not evidence of an
@@ -276,7 +313,7 @@ actor HTTPClient {
             throw ChaturbateError.ageVerification
         }
 
-        return (data, httpResponse.statusCode)
+        return (data, httpResponse)
     }
 
     private func classifyLoginRedirect(url: URL, body: String) -> ChaturbateError? {
@@ -346,11 +383,20 @@ actor HTTPClient {
 
     private func execute(request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         try HTTPNetworkGate.shared.checkAccess()
-        let failureRound = try await Self.sharedBackoff.waitIfNeeded()
-        try HTTPNetworkGate.shared.checkAccess()
+        let failureRound = try await backoff.waitIfNeeded()
+        do {
+            try HTTPNetworkGate.shared.checkAccess()
+            return try await execute(request: request, failureRound: failureRound)
+        } catch {
+            await backoff.cancelRecoveryProbe(after: failureRound)
+            throw error
+        }
+    }
 
+    private func execute(request: URLRequest, failureRound: Int) async throws -> (Data, HTTPURLResponse) {
         let data: Data
         let response: URLResponse
+        let transport: String
         if let requestURL = request.url, Self.isMMCDNURL(requestURL) {
             do {
                 let result = try await MediaTLSProxy.shared.fetch(
@@ -367,26 +413,39 @@ actor HTTPClient {
                 }
                 data = result.data
                 response = httpResponse
+                let protocolName = result.headers.first {
+                    $0.key.caseInsensitiveCompare("X-Media-Upstream-Protocol") == .orderedSame
+                }?.value ?? "unknown"
+                transport = "media-helper-\(protocolName)"
             } catch {
+                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    throw error
+                }
+                if case MediaTLSProxy.ProxyError.upstreamUnavailable = error {
+                    throw ChaturbateError.networkError("Media helper could not fetch the stream")
+                }
                 (data, response) = try await fetchWithFallback(request: request, failureRound: failureRound)
+                transport = "urlsession-fallback"
             }
         } else {
             (data, response) = try await fetchWithFallback(request: request, failureRound: failureRound)
+            transport = "urlsession"
         }
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw ChaturbateError.networkError("Invalid response")
         }
 
-        let isPlaylist = httpResponse.url?.path.lowercased().hasSuffix(".m3u8") == true
-        let responseBody = String(data: data, encoding: .utf8) ?? ""
-        let isCDNForbidden = httpResponse.statusCode == 403
-            && isPlaylist
-            && !Self.isViewerRestricted(responseBody)
-        if isCDNForbidden || httpResponse.statusCode == 429 {
-            let retryAfter = httpResponse.value(forHTTPHeaderField: "Retry-After")
-                .flatMap(Double.init)
-            if let delay = await Self.sharedBackoff.recordRejection(
+        if httpResponse.statusCode == 403, Self.isMediaURL(httpResponse.url) {
+            await FileLogger.shared.log(
+                "[http] media 403 transport=\(transport) path=\(Self.loggablePath(httpResponse.url))",
+                level: "WARN"
+            )
+        }
+
+        if Self.isGlobalRateLimitStatus(httpResponse.statusCode) {
+            let retryAfter = Self.retryAfterInterval(httpResponse.value(forHTTPHeaderField: "Retry-After"))
+            if let delay = await backoff.recordRejection(
                 after: failureRound,
                 retryAfter: retryAfter
             ) {
@@ -398,9 +457,10 @@ actor HTTPClient {
                 )
                 await notifyAutomaticOfflineIfNeeded()
             }
+            throw ChaturbateError.rateLimited
         } else if httpResponse.statusCode < 500 {
-            await Self.sharedBackoff.recordSuccessfulResponse(after: failureRound)
-        } else if let delay = await Self.sharedBackoff.recordRecoveryFailure(after: failureRound) {
+            await backoff.recordSuccessfulResponse(after: failureRound)
+        } else if let delay = await backoff.recordRecoveryFailure(after: failureRound) {
             await FileLogger.shared.log(
                 "[http] recovery probe server failure; global backoff continues "
                     + "delay_s=\(Int(delay.rounded())) status=\(httpResponse.statusCode) "
@@ -421,7 +481,10 @@ actor HTTPClient {
             return try await session.data(for: request)
         } catch let error as URLError {
             await FileLogger.shared.log("[http] transport error code=\(error.code.rawValue) (\(error.localizedDescription)) path=\(Self.loggablePath(request.url))", level: "WARN")
-            if let delay = await Self.sharedBackoff.recordRecoveryFailure(after: failureRound) {
+            if error.code == .cancelled {
+                throw error
+            }
+            if let delay = await backoff.recordRecoveryFailure(after: failureRound) {
                 await FileLogger.shared.log(
                     "[http] recovery probe transport failure; global backoff continues "
                         + "delay_s=\(Int(delay.rounded())) path=\(Self.loggablePath(request.url))",
@@ -434,7 +497,7 @@ actor HTTPClient {
     }
 
     private func notifyAutomaticOfflineIfNeeded() async {
-        if let failureCount = await Self.sharedBackoff.automaticOfflineFailureCount() {
+        if let failureCount = await backoff.automaticOfflineFailureCount() {
             HTTPBackoffEscalationHandler.shared.notify(failureRounds: failureCount)
         }
     }
@@ -461,6 +524,10 @@ actor HTTPClient {
 
     nonisolated static func isViewerRestricted(_ body: String) -> Bool {
         body.trimmingCharacters(in: .whitespacesAndNewlines) == "w3: viewer_restricted"
+    }
+
+    nonisolated static func isSessionMissed(_ body: String) -> Bool {
+        body.trimmingCharacters(in: .whitespacesAndNewlines) == "w3: session_missed"
     }
 
     nonisolated static func isMMCDNURL(_ url: URL) -> Bool {
