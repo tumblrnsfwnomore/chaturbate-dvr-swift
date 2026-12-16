@@ -116,6 +116,27 @@ final class ChannelListOrderingTests: XCTestCase {
         XCTAssertFalse(ChannelListOrdering.matchesStatusFilter(hiddenInfo, filter: .offline))
     }
 
+    func testFavoritesOnlyFilterCanCombineWithOtherFilters() {
+        let channelInfos = [
+            makeInfo(username: "favorite-online", isOnline: true, isFavorite: true),
+            makeInfo(username: "favorite-offline", isFavorite: true),
+            makeInfo(username: "regular-online", isOnline: true)
+        ]
+
+        let result = ChannelListOrdering.filteredAndSorted(
+            channelInfos,
+            searchText: "",
+            statusFilter: .online,
+            genderFilter: nil,
+            tagFilters: [],
+            sortOption: .default,
+            lastRecordedAtByUsername: [:],
+            favoritesOnly: true
+        )
+
+        XCTAssertEqual(result.map(\.username), ["favorite-online"])
+    }
+
     private func makeInfo(
         username: String,
         isOnline: Bool = false,
@@ -124,7 +145,8 @@ final class ChannelListOrderingTests: XCTestCase {
         isHidden: Bool = false,
         isActivelyRecording: Bool = false,
         onlineSinceAtUnix: Int64? = nil,
-        tags: [String] = []
+        tags: [String] = [],
+        isFavorite: Bool = false
     ) -> ChannelInfo {
         ChannelInfo(
             isOnline: isOnline,
@@ -132,7 +154,7 @@ final class ChannelListOrderingTests: XCTestCase {
             isAway: isAway,
             isHidden: isHidden,
             isAutoRecordEnabled: true,
-            isFavorite: false,
+            isFavorite: isFavorite,
             isRecordingSessionBlocked: false,
             isPausedBySessionLimit: false,
             isActivelyRecording: isActivelyRecording,

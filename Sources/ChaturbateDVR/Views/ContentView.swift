@@ -101,7 +101,8 @@ enum ChannelListOrdering {
         genderFilter: String?,
         tagFilters: Set<String>,
         sortOption: ChannelSortOption,
-        lastRecordedAtByUsername: [String: Int64]
+        lastRecordedAtByUsername: [String: Int64],
+        favoritesOnly: Bool = false
     ) -> [ChannelInfo] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = channelInfos.filter { info in
@@ -109,7 +110,8 @@ enum ChannelListOrdering {
             let matchesStatus = matchesStatusFilter(info, filter: statusFilter)
             let matchesGender = matchesGenderFilter(info, filter: genderFilter)
             let matchesTags = matchesTagFilter(info, filters: tagFilters)
-            return matchesSearchText && matchesStatus && matchesGender && matchesTags
+            let matchesFavorite = !favoritesOnly || info.isFavorite
+            return matchesSearchText && matchesStatus && matchesGender && matchesTags && matchesFavorite
         }
 
         switch sortOption {
@@ -316,6 +318,7 @@ struct ContentView: View {
     @State private var statusFilter: ChannelStatusFilter = .all
     @State private var genderFilter: String? = nil
     @State private var selectedTagFilters: Set<String> = []
+    @State private var channelsFavoritesOnly = false
     @State private var channelSortOption: ChannelSortOption = .default
     @State private var lastRecordedAtByUsername: [String: Int64] = [:]
     @State private var lastRecordedSortDataRefreshAt = Date.distantPast
@@ -325,6 +328,7 @@ struct ContentView: View {
     @State private var recordingsSelectedDateFilter: Date = Date()
     @State private var recordingsRepairFilter: RecordingRepairFilter = .all
     @State private var recordingsSortOption: RecordingSortOption = .newest
+    @State private var recordingsFavoritesOnly = false
     @State private var recordingsCurrentPage: Int = 0
     @State private var recordingsLibraryCount: Int = 0
     @State private var recordingsIsGroupedByChannel: Bool = UserDefaults.standard.bool(forKey: "recordings.isGroupedByChannel")
@@ -589,6 +593,7 @@ struct ContentView: View {
                 statusFilter: $statusFilter,
                 genderFilter: $genderFilter,
                 selectedTagFilters: $selectedTagFilters,
+                favoritesOnly: $channelsFavoritesOnly,
                 sortOption: $channelSortOption,
                 lastRecordedAtByUsername: lastRecordedAtByUsername,
                 onOpenChannel: {
@@ -627,6 +632,7 @@ struct ContentView: View {
                 selectedDateFilter: $recordingsSelectedDateFilter,
                 repairFilter: $recordingsRepairFilter,
                 sortOption: $recordingsSortOption,
+                favoritesOnly: $recordingsFavoritesOnly,
                 currentPage: $recordingsCurrentPage,
                 libraryCount: $recordingsLibraryCount,
                 isGroupedByChannel: $recordingsIsGroupedByChannel,
@@ -748,7 +754,8 @@ struct ContentView: View {
             genderFilter: genderFilter,
             tagFilters: selectedTagFilters,
             sortOption: channelSortOption,
-            lastRecordedAtByUsername: lastRecordedAtByUsername
+            lastRecordedAtByUsername: lastRecordedAtByUsername,
+            favoritesOnly: channelsFavoritesOnly
         )
     }
 
@@ -825,6 +832,7 @@ struct AllChannelsGridView: View {
     @Binding var statusFilter: ChannelStatusFilter
     @Binding var genderFilter: String?
     @Binding var selectedTagFilters: Set<String>
+    @Binding var favoritesOnly: Bool
     @Binding var sortOption: ChannelSortOption
     let lastRecordedAtByUsername: [String: Int64]
     var onOpenChannel: (() -> Void)? = nil
@@ -894,6 +902,11 @@ struct AllChannelsGridView: View {
                                 availableTags: availableTags,
                                 selectedTags: $selectedTagFilters
                             )
+
+                            Toggle(isOn: $favoritesOnly) {
+                                Label("Favorites Only", systemImage: favoritesOnly ? "star.fill" : "star")
+                            }
+                            .toggleStyle(.button)
 
                             Picker("Sort", selection: $sortOption) {
                                 ForEach(ChannelSortOption.allCases) { option in
@@ -1043,7 +1056,8 @@ struct AllChannelsGridView: View {
             genderFilter: genderFilter,
             tagFilters: selectedTagFilters,
             sortOption: sortOption,
-            lastRecordedAtByUsername: lastRecordedAtByUsername
+            lastRecordedAtByUsername: lastRecordedAtByUsername,
+            favoritesOnly: favoritesOnly
         )
     }
 
@@ -1635,6 +1649,7 @@ private struct RecordingLibraryItem: Identifiable {
     let path: String
     let filename: String
     let channelName: String
+    let isFavorite: Bool
     let recordingStatus: String
     let fileExtension: String
     let sizeBytes: Int64
@@ -1664,6 +1679,31 @@ private struct RecordingLibraryItem: Identifiable {
         let source = thumbnailSourcePath ?? "none"
         let channelThumb = channelThumbnailPath ?? "none"
         return "\(path)|\(source)|\(channelThumb)|\(sizeBytes)|\(modifiedStamp)|\(isInProgress)"
+    }
+
+    func settingFavorite(_ isFavorite: Bool) -> RecordingLibraryItem {
+        RecordingLibraryItem(
+            path: path,
+            filename: filename,
+            channelName: channelName,
+            isFavorite: isFavorite,
+            recordingStatus: recordingStatus,
+            fileExtension: fileExtension,
+            sizeBytes: sizeBytes,
+            durationSeconds: durationSeconds,
+            mediaDurationSeconds: mediaDurationSeconds,
+            mediaDurationCheckedAt: mediaDurationCheckedAt,
+            startedAt: startedAt,
+            endedAt: endedAt,
+            modifiedAt: modifiedAt,
+            thumbnailSourcePath: thumbnailSourcePath,
+            channelThumbnailPath: channelThumbnailPath,
+            isInProgress: isInProgress,
+            isActivelyFinalizing: isActivelyFinalizing,
+            isMissing: isMissing,
+            isPreviewable: isPreviewable,
+            isOpenable: isOpenable
+        )
     }
 }
 
@@ -2158,6 +2198,7 @@ struct RecordingsLibraryView: View {
     @Binding var selectedDateFilter: Date
     @Binding var repairFilter: RecordingRepairFilter
     @Binding var sortOption: RecordingSortOption
+    @Binding var favoritesOnly: Bool
     @Binding var currentPage: Int
     @Binding var libraryCount: Int
     @Binding var isGroupedByChannel: Bool
@@ -2246,6 +2287,11 @@ struct RecordingsLibraryView: View {
                         Toggle("Group by Channel", isOn: $isGroupedByChannel)
                             .toggleStyle(.switch)
                             .controlSize(.small)
+
+                        Toggle(isOn: $favoritesOnly) {
+                            Label("Favorites Only", systemImage: favoritesOnly ? "star.fill" : "star")
+                        }
+                        .toggleStyle(.button)
 
                         Picker("Channel", selection: $selectedChannelFilter) {
                             Text("All Channels").tag("All Channels")
@@ -2445,6 +2491,7 @@ struct RecordingsLibraryView: View {
                                 selectedDateFilter = Date()
                                 repairFilter = .all
                                 sortOption = .newest
+                                favoritesOnly = false
                                 currentPage = 0
                                 selectedChannelGroup = nil
                             } label: {
@@ -2555,6 +2602,18 @@ struct RecordingsLibraryView: View {
                                                     ),
                                                     onRetryRepair: {
                                                         manager.retryFailedRepair(path: item.path)
+                                                    },
+                                                    onToggleFavorite: {
+                                                        Task {
+                                                            guard await manager.setRecordingFavorite(
+                                                                path: item.path,
+                                                                isFavorite: !item.isFavorite
+                                                            ) else { return }
+                                                            updateRecordingFavorite(
+                                                                path: item.path,
+                                                                isFavorite: !item.isFavorite
+                                                            )
+                                                        }
                                                     }
                                                 )
 
@@ -2686,6 +2745,12 @@ struct RecordingsLibraryView: View {
             recomputeVisibleCaches()
         }
         .onChange(of: selectedTagFilters) { _, _ in
+            currentPage = 0
+            selectedChannelGroup = nil
+            exitSelectionMode()
+            recomputeVisibleCaches()
+        }
+        .onChange(of: favoritesOnly) { _, _ in
             currentPage = 0
             selectedChannelGroup = nil
             exitSelectionMode()
@@ -3062,7 +3127,7 @@ struct RecordingsLibraryView: View {
         let needsDateFilter = isDateFilterEnabled
         let needsQuery = !query.isEmpty
 
-        if !needsChannelFilter && !needsTagFilter && !needsDateFilter && !needsQuery {
+        if !needsChannelFilter && !needsTagFilter && !needsDateFilter && !needsQuery && !favoritesOnly {
             return sortedRecordings
         }
 
@@ -3070,6 +3135,10 @@ struct RecordingsLibraryView: View {
 
         return sortedRecordings.filter { item in
             if needsChannelFilter && item.channelName != selectedChannelFilter {
+                return false
+            }
+
+            if favoritesOnly && !item.isFavorite {
                 return false
             }
 
@@ -3100,7 +3169,7 @@ struct RecordingsLibraryView: View {
         let needsRepairFilter = repairFilter != .all
         let needsQuery = !query.isEmpty
 
-        if !needsChannelFilter && !needsTagFilter && !needsDateFilter && !needsRepairFilter && !needsQuery {
+        if !needsChannelFilter && !needsTagFilter && !needsDateFilter && !needsRepairFilter && !needsQuery && !favoritesOnly {
             return sortedRecordings
         }
 
@@ -3108,6 +3177,10 @@ struct RecordingsLibraryView: View {
 
         return sortedRecordings.filter { item in
             if needsChannelFilter && item.channelName != selectedChannelFilter {
+                return false
+            }
+
+            if favoritesOnly && !item.isFavorite {
                 return false
             }
 
@@ -3423,6 +3496,16 @@ struct RecordingsLibraryView: View {
         recomputeVisibleCaches()
     }
 
+    private func updateRecordingFavorite(path: String, isFavorite: Bool) {
+        allRecordings = allRecordings.map {
+            $0.path == path ? $0.settingFavorite(isFavorite) : $0
+        }
+        sortedRecordings = sortedRecordings.map {
+            $0.path == path ? $0.settingFavorite(isFavorite) : $0
+        }
+        recomputeVisibleCaches()
+    }
+
     private nonisolated static func shouldUseChannelThumbnail(_ entry: RecordingLedgerEntry) -> Bool {
         entry.isActive
             || entry.isFinalizing
@@ -3521,6 +3604,7 @@ struct RecordingsLibraryView: View {
                 path: finalPath,
                 filename: fileURL.lastPathComponent,
                 channelName: entry.channelUsername,
+                isFavorite: entry.isFavorite,
                 recordingStatus: entry.status,
                 fileExtension: entry.fileExtension,
                 sizeBytes: entry.fileSizeBytes,
@@ -3547,6 +3631,7 @@ struct RecordingsLibraryView: View {
 
         if selectedChannelFilter == "All Channels"
             && !isDateFilterEnabled
+            && !favoritesOnly
             && repairFilter == .all
             && searchText.trimmingCharacters(in: Self.queryTrimSet).isEmpty {
             cachedVisibleBytes = totalAllRecordingsBytes
@@ -3808,6 +3893,7 @@ private struct RecordingLibraryCardView: View {
     let hasDurationMismatch: Bool
     let repairState: RecordingRepairState
     var onRetryRepair: (() -> Void)? = nil
+    var onToggleFavorite: (() -> Void)? = nil
 
     private static let modifiedDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -3838,9 +3924,21 @@ private struct RecordingLibraryCardView: View {
                     .padding(8)
             }
 
-            Text(item.filename)
-                .font(.headline)
-                .lineLimit(1)
+            HStack(spacing: 6) {
+                Button {
+                    onToggleFavorite?()
+                } label: {
+                    Image(systemName: item.isFavorite ? "star.fill" : "star")
+                        .foregroundStyle(item.isFavorite ? Color.yellow : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(item.isFavorite ? "Remove from favorites" : "Add to favorites")
+                .accessibilityLabel(item.isFavorite ? "Remove from favorites" : "Add to favorites")
+
+                Text(item.filename)
+                    .font(.headline)
+                    .lineLimit(1)
+            }
 
             HStack(spacing: 6) {
                 Image(systemName: "person.crop.square")
@@ -4381,7 +4479,19 @@ struct ChannelPreviewCard: View {
                     }
                 }
                 .frame(width: 10, height: 10)
-                
+
+                Button {
+                    Task {
+                        await manager.toggleChannelFavorite(username: info.username)
+                    }
+                } label: {
+                    Image(systemName: info.isFavorite ? "star.fill" : "star")
+                        .foregroundStyle(info.isFavorite ? Color.yellow : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help(info.isFavorite ? "Remove from favorites" : "Add to favorites")
+                .accessibilityLabel(info.isFavorite ? "Remove from favorites" : "Add to favorites")
+
                 Text(info.username)
                     .font(.headline)
                     .lineLimit(1)
@@ -5531,7 +5641,6 @@ struct ChannelDetailView: View {
         VStack(alignment: .leading, spacing: 0) {
             channelBody
         }
-        .navigationTitle(username)
         .onAppear {
             updateInfo()
             refreshRecordingsCacheIfNeeded(force: true)
@@ -5657,8 +5766,25 @@ struct ChannelDetailView: View {
         VStack(alignment: .leading, spacing: 10) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Channel Details")
-                        .font(.headline)
+                    HStack(spacing: 6) {
+                        Button {
+                            Task {
+                                await manager.toggleChannelFavorite(username: username)
+                                updateInfo()
+                            }
+                        } label: {
+                            Image(systemName: info.isFavorite ? "star.fill" : "star")
+                                .foregroundStyle(info.isFavorite ? Color.yellow : Color.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(info.isFavorite ? "Remove from favorites" : "Add to favorites")
+                        .accessibilityLabel(info.isFavorite ? "Remove from favorites" : "Add to favorites")
+
+                        Text(username)
+                            .font(.headline)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
 
                     HStack(spacing: 8) {
                         Button(action: { onPrevious?() }) {
@@ -5807,20 +5933,6 @@ struct ChannelDetailView: View {
                     Label("Auto-Record", systemImage: "record.circle")
                 }
                 .toggleStyle(.switch)
-
-                Button {
-                    Task {
-                        await manager.toggleChannelFavorite(username: username)
-                        updateInfo()
-                    }
-                } label: {
-                    Label(
-                        info.isFavorite ? "Favorite — Protected From Retention" : "Protect From Retention",
-                        systemImage: info.isFavorite ? "star.fill" : "star"
-                    )
-                }
-                .buttonStyle(.bordered)
-                .tint(info.isFavorite ? .yellow : .accentColor)
             }
             .padding(.horizontal, sidebarHorizontalInset)
         }
@@ -6520,6 +6632,7 @@ struct RecordingDetailView: View {
     var onMoveToTrash: ((String) -> Void)? = nil
 
     @State private var detail: RecordingLedgerDetail?
+    @State private var favoriteOverride: Bool?
     @State private var siblingEntries: [RecordingLedgerEntry] = []
     @State private var isLoading = false
     @State private var loadError: String?
@@ -6715,12 +6828,33 @@ struct RecordingDetailView: View {
 
     @ViewBuilder
     private func header(_ detail: RecordingLedgerDetail) -> some View {
+        let isFavorite = favoriteOverride ?? detail.isFavorite
+
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(URL(fileURLWithPath: detail.path).lastPathComponent)
-                        .font(.title2.weight(.semibold))
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Button {
+                            let newFavorite = !isFavorite
+                            Task {
+                                guard await manager.setRecordingFavorite(
+                                    path: detail.path,
+                                    isFavorite: newFavorite
+                                ) else { return }
+                                favoriteOverride = newFavorite
+                            }
+                        } label: {
+                            Image(systemName: isFavorite ? "star.fill" : "star")
+                                .foregroundStyle(isFavorite ? Color.yellow : Color.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(isFavorite ? "Remove from favorites" : "Add to favorites")
+                        .accessibilityLabel(isFavorite ? "Remove from favorites" : "Add to favorites")
+
+                        Text(URL(fileURLWithPath: detail.path).lastPathComponent)
+                            .font(.title2.weight(.semibold))
+                            .lineLimit(1)
+                    }
 
                     HStack(spacing: 8) {
                         Text(detail.channelUsername)
@@ -6854,24 +6988,6 @@ struct RecordingDetailView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(!shouldAllowPlayback(detail))
-
-                Button {
-                    Task {
-                        guard await manager.setRecordingFavorite(
-                            path: detail.path,
-                            isFavorite: !detail.isFavorite
-                        ) else { return }
-                        await loadRecordingDetail()
-                    }
-                } label: {
-                    Label(
-                        detail.isFavorite ? "Favorited" : "Favorite",
-                        systemImage: detail.isFavorite ? "star.fill" : "star"
-                    )
-                }
-                .buttonStyle(.bordered)
-                .tint(detail.isFavorite ? .yellow : .accentColor)
-                .help("Protect this recording from automatic retention")
 
                 Button(role: .destructive) {
                     moveRecordingToTrash(detail)
@@ -7182,6 +7298,7 @@ struct RecordingDetailView: View {
     private func loadRecordingDetail() async {
         isLoading = true
         loadError = nil
+        favoriteOverride = nil
         breakScreenMessage = nil
         observedMediaDurationSeconds = nil
 
@@ -7414,6 +7531,7 @@ struct RecordingDetailView: View {
             path: detail.path,
             filename: URL(fileURLWithPath: detail.path).lastPathComponent,
             channelName: detail.channelUsername,
+            isFavorite: detail.isFavorite,
             recordingStatus: detail.status,
             fileExtension: detail.fileExtension,
             sizeBytes: detail.fileSizeBytes,
