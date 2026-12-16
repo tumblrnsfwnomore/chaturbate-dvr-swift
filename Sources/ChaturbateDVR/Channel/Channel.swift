@@ -3224,6 +3224,7 @@ actor Channel {
                     if !playlist.audioLikelyPresent {
                         addLog("Selected variant appears video-only; recording may have no audio track")
                     }
+                    lastThumbnailTime = Date()
 
                     if appConfig.singlePassRecordingEnabled {
                         do {
@@ -3872,7 +3873,7 @@ actor Channel {
         let startedAt = Date()
         var lastSize = -1
         var lastSizeChangedAt = Date()
-        var lastAnalysisAt = Date.distantPast
+        var lastAnalysisAt = startedAt
 
         while !Task.isCancelled && (config.isAutoRecordEnabled || isManualRecordingRequest) && !shouldBlockRecordingThisSession && (appConfig.recordingEnabled || isManualRecordingRequest) {
             if breakEnforced {
@@ -7042,15 +7043,22 @@ actor Channel {
             }
             return nil
         }
-        let startedAt = Date()
         do {
             return try await withAsyncDeadline(seconds: 8.0, cancelOperation: {}) {
                 await work.value
             }
-        } catch {
+        } catch is AsyncDeadlineExceeded {
             visionBackoffUntil = Date().addingTimeInterval(30)
-            let elapsed = Int(Date().timeIntervalSince(startedAt))
-            logVisionFailure("Break person analysis (Vision, not OCR) did not finish within \(elapsed)s; skipping sample and holding this channel's slot until it completes")
+            logVisionFailure("Break person analysis (Vision, not OCR) exceeded 8s; skipping this sample. Its Vision worker slot remains in use until the analysis finishes")
+            return nil
+        } catch is CancellationError {
+            return nil
+        } catch {
+            if Task.isCancelled {
+                return nil
+            }
+            visionBackoffUntil = Date().addingTimeInterval(30)
+            logVisionFailure("Break person analysis (Vision, not OCR) could not be completed; skipping this sample")
             return nil
         }
     }
@@ -7680,17 +7688,24 @@ actor Channel {
         
         do {
             // For large files, loading duration can be slow. Use a timeout.
-            let durationTask = Task {
-                try await asset.load(.duration)
-            }
-            
             let duration: CMTime
             do {
-                duration = try await withAsyncDeadline(seconds: 10.0, cancelOperation: {}) {
-                    try await durationTask.value
+                duration = try await withAsyncDeadline(
+                    seconds: 10.0,
+                    cancelOperation: { asset.cancelLoading() }
+                ) {
+                    try await asset.load(.duration)
                 }
+            } catch is AsyncDeadlineExceeded {
+                addLog("Thumbnail metadata load exceeded 10s; trying with a fixed 10s frame time")
+                duration = CMTime(seconds: 10.0, preferredTimescale: 600)
+            } catch is CancellationError {
+                return ThumbnailGenerationResult(success: false, breakDetected: false)
             } catch {
-                addLog("Thumbnail generation timeout for large file, trying with fixed time")
+                if Task.isCancelled {
+                    return ThumbnailGenerationResult(success: false, breakDetected: false)
+                }
+                // A newly created or still-growing file may not expose duration yet.
                 duration = CMTime(seconds: 10.0, preferredTimescale: 600)
             }
             
