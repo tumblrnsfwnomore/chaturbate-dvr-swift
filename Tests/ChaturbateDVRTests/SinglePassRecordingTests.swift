@@ -330,12 +330,19 @@ final class SinglePassRecordingTests: XCTestCase {
             case ("missed.m3u8", .sessionMissed),
                  ("stream-missed.m3u8", .sessionMissed),
                  ("restricted.m3u8", .streamAccessExpired),
-                 ("expired.m3u8", .networkError):
+                 ("expired.m3u8", .streamAccessExpired):
                 break
             default:
                 XCTFail("Unexpected recording failure for \(path)")
             }
         }
+    }
+
+    func testExpiredMediaAccessTriggersRecordingSourceRefresh() {
+        XCTAssertTrue(HTTPClient.isCacheExpired("w3: cache_expired\n"))
+        XCTAssertFalse(HTTPClient.isCacheExpired("w3: viewer_restricted"))
+        XCTAssertTrue(Channel.shouldRefreshRecordingSource(after: .streamAccessExpired))
+        XCTAssertFalse(Channel.shouldRefreshRecordingSource(after: .networkError("Media playlist cache expired")))
     }
 
     func testRecordingRelayDoesNotLatchTransientServerErrors() async throws {

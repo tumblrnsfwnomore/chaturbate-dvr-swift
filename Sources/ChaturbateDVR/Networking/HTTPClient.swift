@@ -295,6 +295,12 @@ actor HTTPClient {
             throw ChaturbateError.sessionMissed
         }
 
+        if httpResponse.statusCode == 410,
+           Self.isMediaURL(httpResponse.url),
+           Self.isCacheExpired(bodyString) {
+            throw ChaturbateError.streamAccessExpired
+        }
+
         if httpResponse.statusCode == 403 {
             if Self.isMediaURL(httpResponse.url) {
                 if Self.isViewerRestricted(bodyString) {
@@ -534,6 +540,10 @@ actor HTTPClient {
 
     nonisolated static func isSessionMissed(_ body: String) -> Bool {
         body.trimmingCharacters(in: .whitespacesAndNewlines) == "w3: session_missed"
+    }
+
+    nonisolated static func isCacheExpired(_ body: String) -> Bool {
+        body.trimmingCharacters(in: .whitespacesAndNewlines) == "w3: cache_expired"
     }
 
     nonisolated static func isStreamMissed(_ body: String) -> Bool {

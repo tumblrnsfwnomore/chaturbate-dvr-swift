@@ -3263,13 +3263,7 @@ actor Channel {
                 
                 return
             } catch let cbError as ChaturbateError {
-                let isRetryableSetupError: Bool
-                switch cbError {
-                case .privateStream, .channelAway, .channelHidden, .channelOffline, .streamAccessExpired, .sessionMissed:
-                    isRetryableSetupError = true
-                default:
-                    isRetryableSetupError = false
-                }
+                let isRetryableSetupError = Self.shouldRefreshRecordingSource(after: cbError)
 
                 if isRetryableSetupError, !breakEnforced, setupAttempt < 2, (config.isAutoRecordEnabled || isManualRecordingRequest) && !shouldBlockRecordingThisSession {
                     addLog("Stream setup returned offline/private, refreshing stream source and retrying once")
@@ -3297,6 +3291,15 @@ actor Channel {
                 
                 throw error
             }
+        }
+    }
+
+    static func shouldRefreshRecordingSource(after error: ChaturbateError) -> Bool {
+        switch error {
+        case .privateStream, .channelAway, .channelHidden, .channelOffline, .streamAccessExpired, .sessionMissed:
+            return true
+        default:
+            return false
         }
     }
 

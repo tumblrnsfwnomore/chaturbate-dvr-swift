@@ -167,11 +167,6 @@ final class LocalHLSRelay: @unchecked Sendable {
         do {
             let (data, response) = try await httpClient.getDataWithResponse(upstreamURL, range: range)
             guard (200..<300).contains(response.statusCode) else {
-                if response.statusCode == 410,
-                   URL(string: upstreamURL)?.pathExtension.lowercased() == "m3u8",
-                   String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) == "w3: cache_expired" {
-                    recordFailure(.networkError("Media playlist cache expired"))
-                }
                 await FileLogger.shared.log("[hls-relay] upstream returned HTTP \(response.statusCode) consumer=\(consumer.rawValue)", channel: channel, level: "WARN")
                 send(status: 502, contentType: "text/plain", body: Data(), connection: connection)
                 return
