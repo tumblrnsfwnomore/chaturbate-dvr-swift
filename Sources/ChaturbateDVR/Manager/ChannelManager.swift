@@ -626,6 +626,7 @@ class ChannelManager: ObservableObject {
     }
 
     @Published var channels: [String: Channel] = [:]
+    private var deletedChannelConfigs: [String: ChannelConfig] = [:]
     /// Source channel username -> existing channel its page redirects to. In-memory; rebuilt by periodic checks.
     @Published private(set) var mergeSuggestions: [String: String] = [:]
     @Published var appConfig = AppConfig()
@@ -733,6 +734,7 @@ class ChannelManager: ObservableObject {
             if appConfig.outputDirectory.isEmpty {
                 appConfig.outputDirectory = appFolder.appendingPathComponent("recordings").path
             }
+            restoreDeletedChannelConfigsFromDisk()
             restoreStreamSessionDiagnosticMode()
             isHydratingChannels = false
             return
@@ -2064,12 +2066,18 @@ class ChannelManager: ObservableObject {
 
         await FileLogger.shared.log("[manager] create channel requested", channel: sanitizedUsername)
 
+        let deletedOwner = deletedChannelConfigOwning(name: sanitizedUsername)
         if let owner = await canonicalUsername(for: sanitizedUsername) {
-            await FileLogger.shared.log("[manager] create channel rejected: already exists", channel: sanitizedUsername, level: "WARN")
-            if owner.lowercased() == sanitizedUsername.lowercased() {
-                throw ChaturbateError.networkError("Channel \(owner) already exists")
+            let isRestoringDeletedChannel = deletedOwner?.key.caseInsensitiveCompare(owner) == .orderedSame
+                && owner.caseInsensitiveCompare(sanitizedUsername) == .orderedSame
+                && !channels.keys.contains { $0.caseInsensitiveCompare(sanitizedUsername) == .orderedSame }
+            guard isRestoringDeletedChannel else {
+                await FileLogger.shared.log("[manager] create channel rejected: already exists", channel: sanitizedUsername, level: "WARN")
+                if owner.lowercased() == sanitizedUsername.lowercased() {
+                    throw ChaturbateError.networkError("Channel \(owner) already exists")
+                }
+                throw ChaturbateError.networkError("\(sanitizedUsername) is an alias of \(owner)")
             }
-            throw ChaturbateError.networkError("\(sanitizedUsername) is an alias of \(owner)")
         }
 
         let normalizedConfig = ChannelConfig(
@@ -2083,15 +2091,15 @@ class ChannelManager: ObservableObject {
             maxFilesize: config.maxFilesize,
             maxSessionDuration: config.maxSessionDuration,
             maxSessionFilesize: config.maxSessionFilesize,
-            createdAt: config.createdAt,
-            lastOnlineAt: config.lastOnlineAt,
-            recordingHistory: config.recordingHistory,
+            createdAt: deletedOwner?.config.createdAt ?? config.createdAt,
+            lastOnlineAt: config.lastOnlineAt ?? deletedOwner?.config.lastOnlineAt,
+            recordingHistory: deletedOwner.map { $0.config.recordingHistory } ?? config.recordingHistory,
             isInvalid: config.isInvalid,
             invalidReason: config.invalidReason,
-            bioMetadata: config.bioMetadata,
-            aliases: config.aliases,
-            breakScreenTemplate: config.breakScreenTemplate,
-            isFavorite: config.isFavorite
+            bioMetadata: config.bioMetadata ?? deletedOwner?.config.bioMetadata,
+            aliases: deletedOwner.map { $0.config.aliases + config.aliases } ?? config.aliases,
+            breakScreenTemplate: config.breakScreenTemplate ?? deletedOwner?.config.breakScreenTemplate,
+            isFavorite: config.isFavorite || deletedOwner?.config.isFavorite == true
         )
 
         // Validate channel existence (404 means it was deleted/never existed).
@@ -2108,6 +2116,9 @@ class ChannelManager: ObservableObject {
         
         let channel = makeChannel(config: normalizedConfig)
         channels[sanitizedUsername] = channel
+        if let deletedOwner {
+            deletedChannelConfigs.removeValue(forKey: deletedOwner.key)
+        }
         
         // Save immediately
         await saveConfig()
@@ -2174,7 +2185,9 @@ class ChannelManager: ObservableObject {
     }
 
     func retentionProtectedChannelNames() async -> [String] {
-        var names: [String] = []
+        var names = deletedChannelConfigs.values
+            .filter(\.isFavorite)
+            .map(\.username)
         for (username, channel) in channels {
             if await channel.config.isFavorite {
                 names.append(username)
@@ -2347,7 +2360,18 @@ class ChannelManager: ObservableObject {
                 return key
             }
         }
+        if let direct = deletedChannelConfigOwning(name: name) {
+            return direct.key
+        }
         return nil
+    }
+
+    private func deletedChannelConfigOwning(name: String) -> (key: String, config: ChannelConfig)? {
+        let lower = name.lowercased()
+        return deletedChannelConfigs.first { key, config in
+            key.lowercased() == lower
+                || config.aliases.contains(where: { $0.lowercased() == lower })
+        }.map { (key: $0.key, config: $0.value) }
     }
 
     /// Merges `source` into `target`. Ledger rows and recording history move to `target`; files stay on disk.
@@ -2395,10 +2419,18 @@ class ChannelManager: ObservableObject {
     
     func deleteChannel(username: String) async {
         guard let channel = channels[username] else { return }
+        var config = await channel.config
         await channel.stopForDeletion()
+        config.isAutoRecordEnabled = false
+        config.deletedAt = Int64(Date().timeIntervalSince1970)
+        deletedChannelConfigs[config.username] = config
         channels.removeValue(forKey: username)
         await saveConfig()
-        await FileLogger.shared.log("[manager] channel deleted", channel: username)
+        await FileLogger.shared.log("[manager] channel archived; recordings retained", channel: username)
+    }
+
+    func hasActiveChannel(username: String) -> Bool {
+        channels.keys.contains { $0.caseInsensitiveCompare(username) == .orderedSame }
     }
     
     func getChannelInfo(username: String) async -> ChannelInfo? {
@@ -4106,12 +4138,14 @@ class ChannelManager: ObservableObject {
         Task {
             await FileLogger.shared.log("[manager] loaded channels config (\(configs.count) channels)")
         }
+
+        restoreDeletedChannelConfigs(configs)
         
         Task {
             var unpausedChannels: [Channel] = []
 
             // Populate all channels first so UI list renders immediately.
-            for config in configs {
+            for config in configs where !config.isDeleted {
                 let channel = makeChannel(config: config)
                 channels[config.username] = channel
                 
@@ -4149,6 +4183,20 @@ class ChannelManager: ObservableObject {
                 }
                 await channel.resume()
             }
+        }
+    }
+
+    private func restoreDeletedChannelConfigsFromDisk() {
+        guard let data = try? Data(contentsOf: configURL),
+              let configs = try? JSONDecoder().decode([ChannelConfig].self, from: data) else {
+            return
+        }
+        restoreDeletedChannelConfigs(configs)
+    }
+
+    private func restoreDeletedChannelConfigs(_ configs: [ChannelConfig]) {
+        for config in configs where config.isDeleted {
+            deletedChannelConfigs[config.username] = config
         }
     }
 
@@ -4249,12 +4297,14 @@ class ChannelManager: ObservableObject {
     }
     
     private func getAllChannelConfigs() async -> [ChannelConfig] {
-        var configs: [ChannelConfig] = []
+        var configs = Array(deletedChannelConfigs.values)
         for (_, channel) in channels {
             let config = await channel.config
             configs.append(config)
         }
-        return configs
+        return configs.sorted {
+            $0.username.localizedCaseInsensitiveCompare($1.username) == .orderedAscending
+        }
     }
 
     func refreshBioMetadata(username: String) async {

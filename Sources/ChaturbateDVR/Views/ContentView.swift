@@ -1649,6 +1649,7 @@ private struct RecordingLibraryItem: Identifiable {
     let path: String
     let filename: String
     let channelName: String
+    let isChannelActive: Bool
     let isFavorite: Bool
     let recordingStatus: String
     let fileExtension: String
@@ -1686,6 +1687,7 @@ private struct RecordingLibraryItem: Identifiable {
             path: path,
             filename: filename,
             channelName: channelName,
+            isChannelActive: isChannelActive,
             isFavorite: isFavorite,
             recordingStatus: recordingStatus,
             fileExtension: fileExtension,
@@ -3299,9 +3301,15 @@ struct RecordingsLibraryView: View {
                     await manager.getRecordingLibraryEntries(includeMissing: true)
                 }
 
+                let activeChannelNames = Set(channelInfos.map { $0.username.lowercased() })
                 let recordings = await Task.detached(priority: .utility) {
                     // Map all entries with empty thumbnails/finalization - they'll be populated in background
-                    Self.mapRecordingEntries(entries, activeChannelThumbnails: [:], activelyFinalizingPaths: [])
+                    Self.mapRecordingEntries(
+                        entries,
+                        activeChannelNames: activeChannelNames,
+                        activeChannelThumbnails: [:],
+                        activelyFinalizingPaths: []
+                    )
                 }.value
 
                 if Task.isCancelled { return }
@@ -3366,8 +3374,14 @@ struct RecordingsLibraryView: View {
                         await loadActiveChannelThumbnails(entries: entries)
                     }
 
+                    let activeChannelNames = Set(channelInfos.map { $0.username.lowercased() })
                     let recordings = await Task.detached(priority: .utility) {
-                        Self.mapRecordingEntries(entries, activeChannelThumbnails: activeChannelThumbnails, activelyFinalizingPaths: activelyFinalizingPaths)
+                        Self.mapRecordingEntries(
+                            entries,
+                            activeChannelNames: activeChannelNames,
+                            activeChannelThumbnails: activeChannelThumbnails,
+                            activelyFinalizingPaths: activelyFinalizingPaths
+                        )
                     }.value
 
                     if !Task.isCancelled {
@@ -3421,8 +3435,14 @@ struct RecordingsLibraryView: View {
                         await loadActiveChannelThumbnails(entries: entries)
                     }
 
+                    let activeChannelNames = Set(channelInfos.map { $0.username.lowercased() })
                     let recordings = await Task.detached(priority: .utility) {
-                        Self.mapRecordingEntries(entries, activeChannelThumbnails: activeChannelThumbnails, activelyFinalizingPaths: activelyFinalizingPaths)
+                        Self.mapRecordingEntries(
+                            entries,
+                            activeChannelNames: activeChannelNames,
+                            activeChannelThumbnails: activeChannelThumbnails,
+                            activelyFinalizingPaths: activelyFinalizingPaths
+                        )
                     }.value
 
                     if !Task.isCancelled {
@@ -3575,6 +3595,7 @@ struct RecordingsLibraryView: View {
 
     private nonisolated static func mapRecordingEntries(
         _ entries: [RecordingLedgerEntry],
+        activeChannelNames: Set<String>,
         activeChannelThumbnails: [String: String],
         activelyFinalizingPaths: Set<String>
     ) -> [RecordingLibraryItem] {
@@ -3604,6 +3625,7 @@ struct RecordingsLibraryView: View {
                 path: finalPath,
                 filename: fileURL.lastPathComponent,
                 channelName: entry.channelUsername,
+                isChannelActive: activeChannelNames.contains(entry.channelUsername.lowercased()),
                 isFavorite: entry.isFavorite,
                 recordingStatus: entry.status,
                 fileExtension: entry.fileExtension,
@@ -3947,6 +3969,15 @@ private struct RecordingLibraryCardView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .lineLimit(1)
+                if !item.isChannelActive {
+                    Text("Deleted")
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(Capsule())
+                }
                 Spacer(minLength: 0)
             }
 
@@ -4146,6 +4177,15 @@ private struct RecordingChannelGroupCard: View {
                 Text(group.channelName)
                     .font(.headline)
                     .lineLimit(1)
+                if group.items.first?.isChannelActive == false {
+                    Text("Deleted")
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(Capsule())
+                }
                 Spacer(minLength: 0)
                 Text("\(group.items.count) \(group.items.count == 1 ? "recording" : "recordings")")
                     .font(.caption)
@@ -5675,7 +5715,7 @@ struct ChannelDetailView: View {
                 }
             }
         } message: {
-            Text("This removes the channel from the app. Existing recording files are kept on disk.")
+            Text("This removes the channel from active monitoring. Existing recordings remain available in the Recordings tab, and this channel will not be imported automatically.")
         }
         .sheet(isPresented: $showingChannelPage) {
             ChaturbateChannelPageSheet(username: username, cookies: manager.appConfig.inAppCookies, isPresented: $showingChannelPage)
@@ -6661,6 +6701,7 @@ struct RecordingDetailView: View {
     @State private var showingRemuxError = false
     @State private var isOptimizeSheetPresented = false
     @State private var breakScreenMessage: String?
+    @State private var isChannelActive = true
 
     private enum PlayerPreparationError: LocalizedError {
         case timedOut
@@ -6880,9 +6921,11 @@ struct RecordingDetailView: View {
                     Button {
                         onOpenChannel(detail.channelUsername)
                     } label: {
-                        Label("Open Channel", systemImage: "person.crop.square")
+                        Label(isChannelActive ? "Open Channel" : "Channel Deleted", systemImage: "person.crop.square")
                     }
                     .buttonStyle(.bordered)
+                    .disabled(!isChannelActive)
+                    .help(isChannelActive ? "Open this channel" : "This channel was deleted; its recordings remain available.")
 
                     Button {
                         selectSibling(offset: -1)
@@ -6930,7 +6973,7 @@ struct RecordingDetailView: View {
                         Label("Break", systemImage: "photo.badge.plus")
                     }
                     .buttonStyle(.bordered)
-                    .disabled(player == nil)
+                    .disabled(player == nil || !isChannelActive)
                     .help("Use the current video frame as this channel's break-screen template")
 
                     Button {
@@ -7329,6 +7372,8 @@ struct RecordingDetailView: View {
         async let channelThumbnailTask: String? = channelUsername.isEmpty
             ? nil
             : manager.getChannelThumbnailPath(username: channelUsername)
+        let channelIsActive = !channelUsername.isEmpty
+            && manager.hasActiveChannel(username: channelUsername)
 
         let siblings = await siblingsTask
         let resolvedChannelThumbnailPath = await channelThumbnailTask
@@ -7339,6 +7384,7 @@ struct RecordingDetailView: View {
         await MainActor.run {
             detail = loadedDetail
             siblingEntries = siblings
+            isChannelActive = channelIsActive
             channelThumbnailPath = resolvedChannelThumbnailPath
             observedMediaDurationSeconds = observedDuration ?? loadedDetail.mediaDurationSeconds
             isLoading = false
@@ -7531,6 +7577,7 @@ struct RecordingDetailView: View {
             path: detail.path,
             filename: URL(fileURLWithPath: detail.path).lastPathComponent,
             channelName: detail.channelUsername,
+            isChannelActive: isChannelActive,
             isFavorite: detail.isFavorite,
             recordingStatus: detail.status,
             fileExtension: detail.fileExtension,

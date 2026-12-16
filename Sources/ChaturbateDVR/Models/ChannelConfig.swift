@@ -65,6 +65,11 @@ struct ChannelConfig: Codable, Identifiable {
     var aliases: [String] // former or alternate usernames that redirect to this channel
     var breakScreenTemplate: BreakScreenTemplate?
     var isFavorite: Bool = false
+    var deletedAt: Int64?
+
+    var isDeleted: Bool {
+        deletedAt != nil
+    }
     
     init(
         isAutoRecordEnabled: Bool = true,
@@ -85,7 +90,8 @@ struct ChannelConfig: Codable, Identifiable {
         bioMetadata: BioMetadata? = nil,
         aliases: [String] = [],
         breakScreenTemplate: BreakScreenTemplate? = nil,
-        isFavorite: Bool = false
+        isFavorite: Bool = false,
+        deletedAt: Int64? = nil
     ) {
         self.isAutoRecordEnabled = isAutoRecordEnabled
         self.username = Self.sanitizeUsername(username)
@@ -106,6 +112,7 @@ struct ChannelConfig: Codable, Identifiable {
         self.aliases = Self.normalizeAliases(aliases, excluding: self.username)
         self.breakScreenTemplate = breakScreenTemplate
         self.isFavorite = isFavorite
+        self.deletedAt = deletedAt
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -129,6 +136,7 @@ struct ChannelConfig: Codable, Identifiable {
         case aliases
         case breakScreenTemplate
         case isFavorite
+        case deletedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -162,6 +170,7 @@ struct ChannelConfig: Codable, Identifiable {
         aliases = Self.normalizeAliases(try container.decodeIfPresent([String].self, forKey: .aliases) ?? [], excluding: username)
         breakScreenTemplate = try container.decodeIfPresent(BreakScreenTemplate.self, forKey: .breakScreenTemplate)
         isFavorite = try container.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+        deletedAt = try container.decodeIfPresent(Int64.self, forKey: .deletedAt)
     }
     
     func encode(to encoder: Encoder) throws {
@@ -185,6 +194,7 @@ struct ChannelConfig: Codable, Identifiable {
         try container.encode(aliases, forKey: .aliases)
         try container.encodeIfPresent(breakScreenTemplate, forKey: .breakScreenTemplate)
         try container.encode(isFavorite, forKey: .isFavorite)
+        try container.encodeIfPresent(deletedAt, forKey: .deletedAt)
     }
     
     private static func sanitizeUsername(_ username: String) -> String {
