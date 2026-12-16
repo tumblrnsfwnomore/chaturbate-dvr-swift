@@ -38,9 +38,10 @@ rewrites generated `dist/` content, so it is not required for routine source
 changes. There is no configured formatter or linter; preserve the surrounding
 Swift style and avoid unrelated formatting churn.
 
-Use the narrowest test command that covers a change, then run `swift test` when
-the change affects shared models, recording coordination, or persistence.
-Document any test that cannot run on the current macOS toolchain.
+Use the narrowest test command that covers a change. Do not run the full
+`swift test` suite for localized UI or other isolated changes; run it when the
+change affects shared models, recording coordination, or persistence. Document
+any test that cannot run on the current macOS toolchain.
 
 ## Architecture and source boundaries
 
